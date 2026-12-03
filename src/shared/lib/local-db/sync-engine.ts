@@ -7,6 +7,7 @@ import { ENCRYPTION_REQUIRED_NO_KEYS, type PcryptoRoomInstance } from "@/entitie
 import { buildTransferMessageBody } from "@/shared/lib/bastyon-link";
 import { withTimeout } from "@/shared/lib/with-timeout";
 import { describeSendError } from "./describe-send-error";
+import { mediaUploadTimeoutMs, runWithDeadline } from "./media-upload-deadline";
 
 type GetRoomCryptoFn = (roomId: string) => Promise<PcryptoRoomInstance | undefined>;
 type OnChangeCallback = (roomId: string) => void;
@@ -75,14 +76,17 @@ const WATCHDOG_INTERVAL_MS = 30_000;
  *  stranded "syncing" row — crashed sibling tab, unexpected rejection —
  *  blocks its whole room, not just itself, so the watchdog releases claims
  *  older than this back to "pending". Must comfortably exceed the slowest
- *  legitimate op: media encrypt (30s) + upload (4min) + send event (20s). */
+ *  step that does not renew it: media encrypt (30s) + send event (20s). The
+ *  upload phase can run for up to 30 min on a large file, so it renews the
+ *  lease every LEASE_RENEW_INTERVAL_MS while it runs. */
 const SYNCING_LEASE_MS = 6 * 60_000;
+const LEASE_RENEW_INTERVAL_MS = 60_000;
 
 /** Per-phase media pipeline timeouts. Splitting one 5-minute cap into
  *  per-phase caps lets retries surface phase-specific failures (e.g. crypto
  *  hang vs. upload stall) instead of a generic "timed out" after 5 min. */
 const MEDIA_ENCRYPT_TIMEOUT_MS = 30_000;
-const MEDIA_UPLOAD_TIMEOUT_MS = 4 * 60_000;
+// Upload phase deadline scales with file size: see media-upload-deadline.ts.
 const MEDIA_SEND_EVENT_TIMEOUT_MS = 20_000;
 
 /** Throttle for upload-progress Dexie writes. A 20MB upload over a slow
@@ -1157,23 +1161,30 @@ export class SyncEngine {
       // fire-and-forget; progress is advisory and must not stall upload
       void this.messageRepo.updateUploadProgress(op.clientId, percent);
     });
-    // The retry loop sits *inside* the timeout so the deadline covers the
-    // whole upload phase (including in-attempt retries) rather than being
-    // reset between attempts — protects against a runaway 4×4-min loop on
-    // a flaky link.
-    const url = await withTimeout(
-      uploadWithRetry(
-        () =>
-          matrixService.uploadContent(
-            fileToUpload,
-            onProgress,
-            controller.signal,
+    // The retry loop sits *inside* the deadline so it covers the whole
+    // upload phase (including in-attempt retries) rather than being reset
+    // between attempts. The deadline scales with the file size and aborts the
+    // request when it passes, so a retry never uploads beside a stale copy.
+    // While it runs, the claim lease is renewed: a large file may upload for
+    // longer than SYNCING_LEASE_MS.
+    const renewLease = setInterval(() => {
+      void this.db.pendingOps.update(op.id!, { lastAttemptAt: Date.now() }).catch(() => undefined);
+    }, LEASE_RENEW_INTERVAL_MS);
+    let url: string;
+    try {
+      url = await runWithDeadline(
+        (signal) =>
+          uploadWithRetry(
+            () => matrixService.uploadContent(fileToUpload, onProgress, signal),
+            signal,
           ),
         controller.signal,
-      ),
-      MEDIA_UPLOAD_TIMEOUT_MS,
-      "Media upload",
-    );
+        mediaUploadTimeoutMs(fileToUpload.size),
+        "Media upload",
+      );
+    } finally {
+      clearInterval(renewLease);
+    }
 
     await this.db.attachments.update(attachment.id!, {
       status: "uploaded",

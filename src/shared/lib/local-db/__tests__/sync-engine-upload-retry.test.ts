@@ -57,6 +57,16 @@ vi.mock("@/entities/matrix", () => ({
   getMatrixClientService: () => mockMatrix,
 }));
 
+// Short upload deadline so the stalled-upload test runs in real time.
+const uploadDeadline = vi.hoisted(() => ({ ms: 0 }));
+vi.mock("../media-upload-deadline", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../media-upload-deadline")>();
+  return {
+    ...actual,
+    mediaUploadTimeoutMs: (size: number) => uploadDeadline.ms || actual.mediaUploadTimeoutMs(size),
+  };
+});
+
 // --- Test DB -----------------------------------------------------------------
 
 class TestDb extends Dexie {
@@ -278,6 +288,90 @@ describe("SyncEngine.syncSendFile — upload retry (WEE-50)", () => {
     expect((content as { url: string }).url).toBe(
       "https://server/_matrix/media/r0/download/server/fresh",
     );
+  });
+
+  it("cancels a stalled upload when its deadline passes", async () => {
+    // Regression: the deadline only stopped waiting; the XHR kept uploading
+    // and the retry started a second copy of the file beside it.
+    h = makeHarness(`upload-deadline-${Date.now()}-${Math.random()}`);
+    await h.db.open();
+    uploadDeadline.ms = 300;
+
+    const signals: AbortSignal[] = [];
+    mockMatrix.uploadContent.mockImplementation(
+      (_blob, _progress, signal) =>
+        new Promise<string>((_, reject) => {
+          signals.push(signal!);
+          signal!.addEventListener("abort", () => reject(new DOMException("Upload cancelled", "AbortError")));
+        }),
+    );
+
+    const attachmentId = await seedAttachment(h.db);
+    await h.db.pendingOps.add({
+      type: "send_file",
+      roomId: "!room:server",
+      payload: { fileName: "photo.jpg", mimeType: "image/jpeg", msgtype: "m.image", attachmentId },
+      status: "pending",
+      retries: 0,
+      maxRetries: 1,
+      createdAt: Date.now(),
+      clientId: "cli_deadline",
+      nextAttemptAt: 0,
+    } as PendingOperation);
+
+    try {
+      await h.engine.processQueue();
+      await vi.waitFor(async () => {
+        const op = await h.db.pendingOps.where("clientId").equals("cli_deadline").first();
+        expect(op?.status).toBe("failed");
+      }, { timeout: 5_000 });
+
+      expect(signals).toHaveLength(1);
+      expect(signals[0].aborted).toBe(true);
+      const op = await h.db.pendingOps.where("clientId").equals("cli_deadline").first();
+      expect(op?.errorMessage).toContain("Media upload timed out after 300ms");
+    } finally {
+      uploadDeadline.ms = 0;
+    }
+  });
+
+  it("renews the claim lease while a long upload runs", async () => {
+    // A large file may upload for longer than the 6-minute claim lease; the
+    // watchdog of another tab must not hand the op out again meanwhile.
+    h = makeHarness(`upload-lease-${Date.now()}-${Math.random()}`);
+    await h.db.open();
+    // Only intervals are faked: Dexie and the engine's timeouts stay real.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+
+    let release!: (url: string) => void;
+    let started!: () => void;
+    const uploadStarted = new Promise<void>((r) => { started = r; });
+    mockMatrix.uploadContent.mockImplementation(
+      () => new Promise<string>((resolve) => { release = resolve; started(); }),
+    );
+
+    const attachmentId = await seedAttachment(h.db);
+    await seedFileOp(h.db, "cli_lease", attachmentId);
+
+    try {
+      await h.engine.processQueue();
+      await uploadStarted;
+      const claimed = (await h.db.pendingOps.where("clientId").equals("cli_lease").first())!;
+      expect(claimed.status).toBe("syncing");
+
+      await new Promise((r) => setTimeout(r, 5));
+      vi.advanceTimersByTime(60_000);
+      await vi.waitFor(async () => {
+        const op = await h.db.pendingOps.where("clientId").equals("cli_lease").first();
+        expect(op!.lastAttemptAt!).toBeGreaterThan(claimed.lastAttemptAt!);
+      });
+
+      release("https://server/_matrix/media/r0/download/server/lease");
+      await waitForProcessed(h.db);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does NOT retry a 'too large' upload failure", async () => {
