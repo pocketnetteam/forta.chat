@@ -1,5 +1,5 @@
 import { buildEditContent } from "./edit-content";
-import type { ChatDatabase, PendingOperation, LocalMessage } from "./schema";
+import type { ChatDatabase, PendingOperation, LocalMessage, LocalAttachment } from "./schema";
 import type { MessageRepository } from "./message-repository";
 import type { RoomRepository } from "./room-repository";
 import { getMatrixClientService } from "@/entities/matrix";
@@ -28,6 +28,17 @@ const MAX_CONCURRENT_ROOMS = 3;
  *  window queue up and flush once the client is ready instead of failing
  *  instantly or exhausting maxRetries during a slow boot (WEE-85). */
 const MATRIX_NOT_READY_RETRY_MS = 1_000;
+
+/** Re-poll interval when the SDK still holds an earlier attempt of the same
+ *  send (see isSendInFlight). */
+const SEND_IN_FLIGHT_RETRY_MS = 2_000;
+
+/** Matches the error MatrixClientService throws when a retry finds the SDK
+ *  still sending that txnId (SEND_IN_FLIGHT_ERROR in entities/matrix
+ *  send-transport.ts; matched by name so this layer needs no import from it). */
+function isSendInFlight(e: unknown): boolean {
+  return e instanceof Error && e.name === "SendInFlightError";
+}
 
 /** Outbound message-creating ops whose transport status is mirrored onto the
  *  room's `lastMessageLocalStatus` (chat-list preview, WEE-64). Edit/reaction/
@@ -181,6 +192,17 @@ async function uploadWithRetry(
     }
   }
   throw lastErr;
+}
+
+/** The upload an earlier attempt of this send already finished, if any: the
+ *  attachment is marked "uploaded" only after the media repo returned its URL,
+ *  and the secrets recorded at that point are the ones that file was
+ *  encrypted with. */
+function reusableUpload(
+  attachment: LocalAttachment,
+): { url: string; secrets: Record<string, unknown> | undefined } | null {
+  if (attachment.status !== "uploaded" || !attachment.remoteUrl) return null;
+  return { url: attachment.remoteUrl, secrets: attachment.encryptionSecrets };
 }
 
 /**
@@ -667,6 +689,23 @@ export class SyncEngine {
     } catch (e) {
       if (this.disposed) return;
 
+      // The SDK is still sending this txnId from an earlier attempt (rate
+      // limit wait, or a send still inside its network deadline). Not a
+      // failure: re-poll without counting a retry, like the not-ready gate,
+      // so a message the SDK is about to deliver is not marked failed.
+      if (isSendInFlight(e)) {
+        try {
+          await this.db.pendingOps.update(op.id!, {
+            status: "pending",
+            nextAttemptAt: Date.now() + SEND_IN_FLIGHT_RETRY_MS,
+          });
+        } catch (dbErr) {
+          if (this.disposed || isDbClosedError(dbErr)) return;
+          throw dbErr;
+        }
+        return;
+      }
+
       try {
         // Race guard: Matrix may have accepted the event server-side even
         // though the SDK threw (read timeout, CORS race, etc.). When the
@@ -945,7 +984,14 @@ export class SyncEngine {
 
     // --- Acquire blob -------------------------------------------------------
     const attachment = await this.db.attachments.get(payload.attachmentId);
-    if (!attachment?.localBlob) {
+    if (!attachment) {
+      throw new Error("Attachment blob not found");
+    }
+    // A previous attempt may have uploaded the file and failed only on the
+    // send-event step: reuse that upload instead of encrypting and uploading
+    // the whole file again on every retry.
+    const previousUpload = reusableUpload(attachment);
+    if (!previousUpload && !attachment.localBlob) {
       throw new Error("Attachment blob not found");
     }
 
@@ -959,62 +1005,8 @@ export class SyncEngine {
         throw new DOMException("Upload cancelled", "AbortError");
       }
 
-      // --- Phase 1: encrypt (fast, fails loudly) ----------------------------
-      const roomCrypto = await this.getRoomCrypto(op.roomId);
-      // Recipients are decided from the member list — complete it first (lazy-loaded members).
-      await roomCrypto?.ensureMembers?.();
-      let fileToUpload: Blob = attachment.localBlob;
-      let secrets: Record<string, unknown> | undefined;
-
-      if (roomCrypto?.canBeEncrypt()) {
-        const encrypted = await withTimeout(
-          roomCrypto.encryptFile(attachment.localBlob),
-          MEDIA_ENCRYPT_TIMEOUT_MS,
-          "Media encrypt",
-        );
-        fileToUpload = encrypted.file;
-        secrets = encrypted.secrets;
-      } else if (roomCrypto?.requiresEncryption()) {
-        // Defense in depth: refuse to upload a plaintext attachment into a
-        // private room. Same rationale as syncSendMessage.
-        throw new Error(`${ENCRYPTION_REQUIRED_NO_KEYS} — syncSendFile upload`);
-      }
-
-      await this.db.attachments.update(attachment.id!, {
-        status: "uploading",
-        encryptionSecrets: secrets,
-      });
-
-      // --- Phase 2: upload (longest — big files on slow links) --------------
-      if (controller.signal.aborted) {
-        throw new DOMException("Upload cancelled", "AbortError");
-      }
-      const onProgress = makeThrottledProgress((percent) => {
-        // fire-and-forget; progress is advisory and must not stall upload
-        void this.messageRepo.updateUploadProgress(op.clientId, percent);
-      });
-      // The retry loop sits *inside* the timeout so the deadline covers the
-      // whole upload phase (including in-attempt retries) rather than being
-      // reset between attempts — protects against a runaway 4×4-min loop on
-      // a flaky link.
-      const url = await withTimeout(
-        uploadWithRetry(
-          () =>
-            matrixService.uploadContent(
-              fileToUpload,
-              onProgress,
-              controller.signal,
-            ),
-          controller.signal,
-        ),
-        MEDIA_UPLOAD_TIMEOUT_MS,
-        "Media upload",
-      );
-
-      await this.db.attachments.update(attachment.id!, {
-        status: "uploaded",
-        remoteUrl: url,
-      });
+      const { url, secrets } = previousUpload
+        ?? (await this.encryptAndUpload(op, attachment, attachment.localBlob!, controller));
 
       // --- Phase 3: send event (short, just a Matrix PUT) --------------------
       if (controller.signal.aborted) {
@@ -1119,6 +1111,75 @@ export class SyncEngine {
       const current = this.activeUploads.get(op.clientId);
       if (current === controller) this.activeUploads.delete(op.clientId);
     }
+  }
+
+  /** Phases 1-2 of syncSendFile: encrypt the blob for the room (if it is
+   *  encrypted) and upload it. Records the result on the attachment so a
+   *  retry after a failed send-event step can reuse it (reusableUpload). */
+  private async encryptAndUpload(
+    op: PendingOperation,
+    attachment: LocalAttachment,
+    blob: Blob,
+    controller: AbortController,
+  ): Promise<{ url: string; secrets: Record<string, unknown> | undefined }> {
+    const matrixService = getMatrixClientService();
+    // --- Phase 1: encrypt (fast, fails loudly) ----------------------------
+    const roomCrypto = await this.getRoomCrypto(op.roomId);
+    // Recipients are decided from the member list — complete it first (lazy-loaded members).
+    await roomCrypto?.ensureMembers?.();
+    let fileToUpload: Blob = blob;
+    let secrets: Record<string, unknown> | undefined;
+
+    if (roomCrypto?.canBeEncrypt()) {
+      const encrypted = await withTimeout(
+        roomCrypto.encryptFile(blob),
+        MEDIA_ENCRYPT_TIMEOUT_MS,
+        "Media encrypt",
+      );
+      fileToUpload = encrypted.file;
+      secrets = encrypted.secrets;
+    } else if (roomCrypto?.requiresEncryption()) {
+      // Defense in depth: refuse to upload a plaintext attachment into a
+      // private room. Same rationale as syncSendMessage.
+      throw new Error(`${ENCRYPTION_REQUIRED_NO_KEYS} — syncSendFile upload`);
+    }
+
+    await this.db.attachments.update(attachment.id!, {
+      status: "uploading",
+      encryptionSecrets: secrets,
+    });
+
+    // --- Phase 2: upload (longest — big files on slow links) --------------
+    if (controller.signal.aborted) {
+      throw new DOMException("Upload cancelled", "AbortError");
+    }
+    const onProgress = makeThrottledProgress((percent) => {
+      // fire-and-forget; progress is advisory and must not stall upload
+      void this.messageRepo.updateUploadProgress(op.clientId, percent);
+    });
+    // The retry loop sits *inside* the timeout so the deadline covers the
+    // whole upload phase (including in-attempt retries) rather than being
+    // reset between attempts — protects against a runaway 4×4-min loop on
+    // a flaky link.
+    const url = await withTimeout(
+      uploadWithRetry(
+        () =>
+          matrixService.uploadContent(
+            fileToUpload,
+            onProgress,
+            controller.signal,
+          ),
+        controller.signal,
+      ),
+      MEDIA_UPLOAD_TIMEOUT_MS,
+      "Media upload",
+    );
+
+    await this.db.attachments.update(attachment.id!, {
+      status: "uploaded",
+      remoteUrl: url,
+    });
+    return { url, secrets };
   }
 
   private async syncEditMessage(op: PendingOperation): Promise<void> {

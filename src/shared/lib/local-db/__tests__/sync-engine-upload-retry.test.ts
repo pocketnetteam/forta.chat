@@ -197,6 +197,89 @@ describe("SyncEngine.syncSendFile — upload retry (WEE-50)", () => {
     expect(h.messageRepo.confirmMediaSent).toHaveBeenCalledTimes(1);
   });
 
+  it("reuses the finished upload when only the send-event step failed", async () => {
+    // Regression: every queue retry encrypted and uploaded the whole file
+    // again, even when the upload had succeeded and only the event PUT timed
+    // out — on a slow link the retries never got past the upload.
+    h = makeHarness(`upload-reuse-${Date.now()}-${Math.random()}`);
+    await h.db.open();
+
+    mockMatrix.uploadContent.mockResolvedValue("https://server/_matrix/media/r0/download/server/once");
+    mockMatrix.sendEncryptedText
+      .mockRejectedValueOnce(new Error("Send event timed out after 15000ms"))
+      .mockResolvedValue("$sent");
+
+    const attachmentId = await seedAttachment(h.db);
+    await seedFileOp(h.db, "cli_reuse", attachmentId);
+
+    await h.engine.processQueue();
+    await waitForProcessed(h.db);
+
+    expect(mockMatrix.uploadContent).toHaveBeenCalledTimes(1);
+    expect(mockMatrix.sendEncryptedText).toHaveBeenCalledTimes(2);
+    const urls = mockMatrix.sendEncryptedText.mock.calls.map(
+      ([, content]) => (content as { url: string }).url,
+    );
+    expect(urls).toEqual([
+      "https://server/_matrix/media/r0/download/server/once",
+      "https://server/_matrix/media/r0/download/server/once",
+    ]);
+    expect(h.messageRepo.confirmMediaSent).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not spend a retry while the SDK is still sending the same txnId", async () => {
+    // Regression: an SDK rate-limit wait kept the event "sending"; every
+    // SyncEngine retry hit it, burned the budget and showed a false failed
+    // badge on a message the SDK then delivered.
+    h = makeHarness(`in-flight-${Date.now()}-${Math.random()}`);
+    await h.db.open();
+
+    mockMatrix.uploadContent.mockResolvedValue("https://server/_matrix/media/r0/download/server/x");
+    const inFlight = Object.assign(new Error("earlier attempt is sending"), { name: "SendInFlightError" });
+    mockMatrix.sendEncryptedText.mockRejectedValueOnce(inFlight).mockResolvedValue("$sent");
+
+    const attachmentId = await seedAttachment(h.db);
+    await h.db.pendingOps.add({
+      type: "send_file",
+      roomId: "!room:server",
+      payload: { fileName: "photo.jpg", mimeType: "image/jpeg", msgtype: "m.image", attachmentId },
+      status: "pending",
+      retries: 0,
+      // One real failure would already mark it failed.
+      maxRetries: 1,
+      createdAt: Date.now(),
+      clientId: "cli_in_flight",
+      nextAttemptAt: 0,
+    } as PendingOperation);
+
+    await h.engine.processQueue();
+    await waitForProcessed(h.db);
+
+    expect(mockMatrix.sendEncryptedText).toHaveBeenCalledTimes(2);
+    expect(h.messageRepo.confirmMediaSent).toHaveBeenCalledTimes(1);
+    expect(h.messageRepo.updateStatus).not.toHaveBeenCalledWith(expect.anything(), "failed");
+  });
+
+  it("uploads again when the earlier attempt did not finish the upload", async () => {
+    h = makeHarness(`upload-unfinished-${Date.now()}-${Math.random()}`);
+    await h.db.open();
+
+    mockMatrix.uploadContent.mockResolvedValue("https://server/_matrix/media/r0/download/server/fresh");
+    const attachmentId = await seedAttachment(h.db);
+    // A crash mid-upload leaves the attachment "uploading" without a URL.
+    await h.db.attachments.update(attachmentId, { status: "uploading" });
+    await seedFileOp(h.db, "cli_unfinished", attachmentId);
+
+    await h.engine.processQueue();
+    await waitForProcessed(h.db);
+
+    expect(mockMatrix.uploadContent).toHaveBeenCalledTimes(1);
+    const [, content] = mockMatrix.sendEncryptedText.mock.calls[0];
+    expect((content as { url: string }).url).toBe(
+      "https://server/_matrix/media/r0/download/server/fresh",
+    );
+  });
+
   it("does NOT retry a 'too large' upload failure", async () => {
     h = makeHarness(`upload-413-${Date.now()}-${Math.random()}`);
     await h.db.open();
