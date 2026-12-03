@@ -549,7 +549,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
             });
           } catch (e) {
             console.error("[pcrypto] getUsersInfo error:", e);
-            return ids.map((id) => ({ id, keys: [] as string[] }));
+            throw e;
           }
         },
         isTetatetChat: (room: unknown) =>
@@ -593,6 +593,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
             console.warn("[auth] decryption key preload failed:", e);
           });
         },
+        () => matrixService.getUserId(),
       );
       chatStore.setChatDbKit(chatDbKit);
       useAiChatStore().setChatDbKit(chatDbKit);

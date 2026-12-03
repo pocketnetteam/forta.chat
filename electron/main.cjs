@@ -25,13 +25,15 @@ const {
   registerProtocolClient,
 } = require("./deep-links.cjs");
 const { createAppTray } = require("./tray.cjs");
+const { registerCallMediaPermissions } = require("./display-capture.cjs");
 const { initAutoUpdater } = require("./auto-updater.cjs");
 const {
   isElectronSmokeMode,
   resolveTorModeForBoot,
 } = require("./smoke-env.cjs");
 
-const isDev = !!process.env.VITE_DEV_SERVER_URL;
+const devServerUrl = app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL;
+const isDev = !!devServerUrl;
 const isSmoke = isElectronSmokeMode();
 const wantDevTools =
   !isSmoke &&
@@ -315,39 +317,9 @@ function bootElectronApp() {
       return { action: "deny" };
     });
 
-    // Mic / camera for calls
-    win.webContents.session.setPermissionRequestHandler(
-      (_wc, permission, callback) => {
-        const allowed = ["media", "notifications", "display-capture"];
-        callback(allowed.includes(permission));
-      },
-    );
-
-    // Screen share in calls: without a handler Electron rejects every
-    // getDisplayMedia, so the call's share button always failed on desktop.
-    // macOS 15+ shows its own picker; elsewhere the primary screen is shared
-    // (the user just pressed "Share screen" in the call).
-    win.webContents.session.setDisplayMediaRequestHandler(
-      (_request, callback) => {
-        desktopCapturer
-          .getSources({ types: ["screen"] })
-          .then((sources) => {
-            if (sources.length === 0) return callback({});
-            callback({ video: sources[0] });
-          })
-          .catch((e) => {
-            console.warn("[main] screen share: no capture source", e);
-            callback({});
-          });
-      },
-      { useSystemPicker: true },
-    );
-
-    if (isDev) {
-      win.loadURL(process.env.VITE_DEV_SERVER_URL);
-    } else {
-      win.loadURL("app://chat/index.html");
-    }
+    const appUrl = devServerUrl || "app://chat/index.html";
+    registerCallMediaPermissions(win, appUrl, { desktopCapturer, dialog, locale: app.getLocale() });
+    win.loadURL(appUrl);
 
     if (wantDevTools) {
       win.webContents.openDevTools({ mode: "detach" });

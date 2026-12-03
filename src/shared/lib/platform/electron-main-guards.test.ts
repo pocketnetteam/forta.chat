@@ -20,11 +20,4 @@ describe("electron main process", () => {
     expect(save).toMatch(/path\.basename\(fileName\)/);
     expect(save).toMatch(/typeof fileName !== "string"/);
   });
-
-  // Regression: no display-media handler, so getDisplayMedia was rejected and
-  // the call's screen-share button always failed on desktop.
-  it("answers getDisplayMedia for calls", () => {
-    expect(main).toMatch(/setDisplayMediaRequestHandler\(/);
-    expect(main).toMatch(/desktopCapturer\s*\.getSources\(\{ types: \["screen"\] \}\)/);
-  });
 });

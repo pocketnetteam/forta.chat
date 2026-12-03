@@ -81,6 +81,7 @@ export interface NativeWebRTCPlugin {
   }>;
 
   // Remote video state
+  confirmLocalVideoState(options: { callId: string; requestId: number; muted: boolean }): Promise<void>;
   updateRemoteVideoState(options: { muted: boolean }): Promise<void>;
 
   // Native Call UI
@@ -147,7 +148,7 @@ export interface NativeWebRTCPlugin {
 
   addListener(
     event: "onNativeVideoToggle",
-    handler: (data: { enabled: boolean }) => void
+    handler: (data: { callId: string; requestId: number; enabled: boolean }) => void
   ): Promise<PluginListenerHandle>;
 
   addListener(

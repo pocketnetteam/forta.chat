@@ -389,7 +389,7 @@ interface BridgeCallService {
    */
   currentCall: () => NativeCallEventTarget & { state?: string };
   /** Android only — the native CallActivity's video toggle. */
-  setLocalVideoMuted?: (muted: boolean) => void;
+  setLocalVideoMuted?: (muted: boolean) => Promise<boolean | undefined>;
   /**
    * Native answered a call that never reached JS (the caller hung up as the
    * user tapped Accept): release its Telecom connection and screens.
@@ -611,9 +611,18 @@ class NativeCallBridge {
       });
 
       // Native CallActivity video toggle → SDK renegotiation
-      await NativeWebRTC.addListener('onNativeVideoToggle', ({ enabled }) => {
-        console.log('[NativeCallBridge] Native video toggle:', enabled);
-        this.callService?.setLocalVideoMuted?.(!enabled);
+      await NativeWebRTC.addListener('onNativeVideoToggle', async ({ callId, requestId, enabled }) => {
+        const service = this.callService;
+        if (!callId || service?.currentCall().callId !== callId || typeof enabled !== 'boolean') return;
+        if (!Number.isSafeInteger(requestId) || requestId <= 0) return;
+        try {
+          const muted = await service.setLocalVideoMuted?.(!enabled);
+          if (typeof muted === 'boolean' && this.callService === service && service.currentCall().callId === callId) {
+            await NativeWebRTC.confirmLocalVideoState({ callId, requestId, muted });
+          }
+        } catch (error) {
+          console.warn('[NativeCallBridge] Could not confirm camera state', error);
+        }
       });
     }
   }

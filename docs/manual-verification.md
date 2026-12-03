@@ -24,6 +24,45 @@
 
 ## Ожидают проверки
 
+### Soft keyboard ownership (bulk forward / caption / search overlays)
+- Коммит: (коммит с `src/shared/lib/keyboard/` + ForwardPicker/MessageInput/Modal)
+- Почему нужен человек: IME open/close и inset lift видны только на реальном WebView;
+  unit-тесты покрывают policy и отсутствие autofocus, но не анимацию клавиатуры OEM.
+- На чём: Android Capacitor (желательно Samsung + Xiaomi) и iOS.
+- Шаги:
+  1. Мультиселект нескольких файлов → Переслать.
+     - **Ожидается:** ForwardPicker открывается **без** выезда клавиатуры; список чатов
+       полностью виден; поиск открывает IME только после тапа в поле поиска.
+  2. Выбрать целевой чат.
+     - **Ожидается:** один спокойный переход; клавиатура открывается у caption-композера
+       (не мигает open→close→open); bulk-preview виден.
+  3. Edit / Reply в обычном чате — IME открывается на поле ввода.
+  4. Emoji → вкладка GIF: сетка не перекрыта клавиатурой; поиск GIF — только по тапу.
+  5. Donate / Bug report: поле ввода получает фокус (формам разрешён autofocus).
+  6. Invite link modal: IME **не** открывается на readonly-поле.
+- Статус: ☐ не проверено
+### Desktop screen sharing consent and display selection
+- Commit lookup: `git log -1 -- electron/display-capture.cjs`
+- Devices: macOS with the system picker and a Windows or Linux desktop using the fallback dialog, with two displays.
+- Steps: start a test call, select the second display and confirm the peer sees only that display. Stop sharing, request it again, and cancel. Confirm no new video reaches the peer and voice continues. Repeat after reloading the call window while the picker is open.
+- Status: ☐ Native desktop picker checks pending.
+
+### Camera recovery during an established voice call
+- Commit lookup: `git log -1 -- patches/matrix-js-sdk-bastyon+23.2.5.patch`
+- Hardware coverage: Android Camera2 and iOS WKWebView can handle competing capture sessions differently from synthetic cameras.
+- Devices: an Android phone with the native call screen and an iPhone, paired with a test peer.
+- Steps:
+  1. Establish a voice call. On Android with camera permission initially absent, enable video and grant permission. Observe remote moving frames after the first tap and check that voice continues.
+  2. Enable the other participant's camera. Repeat with both participants tapping together. Confirm two-way audio and moving video on both screens.
+  3. Temporarily deny the camera, restore access, then retry on the same call. Verify that the button reflects the actual camera state and that the next call also has working audio and video.
+  4. End the call while camera acquisition is pending. Verify that the camera indicator clears and that the next call can capture immediately.
+  5. On Android, hold Camera2 open from a competing capture session, then request video in the voice call. Confirm the app reports the failed start, the remote party keeps receiving audio, and releasing the competing session allows an in-call retry to produce moving frames.
+- Emulator coverage (2026-11-30): in an established API 35 Camera2-to-Chrome voice call, Chrome enabled video first. Tapping the Android call screen button and granting the first system camera permission issued one enable request. Both peers continued receiving audio and decoding video.
+- Failure and retry (same emulator): CameraService refused the first capture while both peers continued receiving audio. After access was restored, tapping the same button again enabled two-way video on the existing call.
+- Integration retest (2026-12-03): on Android API 35 and Chrome both camera orders kept two-way audio and advancing decoded video after a room negotiation reached the peer but its HTTP response failed 16 seconds later. The Android-first run and the Chrome-first run both ended the negotiation in stable state. The latter also included a real Camera2 denial and an in-call retry. These calls used local Matrix event delivery.
+- A two-Chromium test delivered simultaneous offers. The peer performing SDP rollback kept its established call after successfully negotiating the alternative offer and receiving a late error for its superseded offer.
+- Status: ☐ Physical device checks pending.
+
 ### Выключенные входящие остаются выключенными после потери хранилища WebView
 - Коммит: см. `git log -1 -S "resolveIncomingCallsEnabled" -- src/shared/lib/push/incoming-calls-setting.ts`
 - Почему нужен человек: потеря только хранилища WebView при живых SharedPreferences/UserDefaults воспроизводится
@@ -1889,6 +1928,24 @@
      `api.bastyon.com` в hosts на 0.0.0.0 после старта).
      - **Ожидается:** следующие запросы к нему идут через Tor (щит показывает Tor-трафик), без
        30-минутного ожидания.
+- Статус: ☐ не проверено
+
+### Медиа и голосовые не висят часами после смены сети
+- Коммит: (коммит с `src/entities/matrix/model/send-transport.ts`)
+- Почему нужен человек: зависший PUT отправки события возникает на «полуоткрытом» сокете при
+  переключении Wi‑Fi ↔ мобильная сеть; unit-тесты проверяют таймаут, повтор по txnId и повторное
+  использование загрузки на моках, но не реальный сетевой стек WebView.
+- На чём: реальный Android-аппарат с Wi‑Fi и мобильной сетью.
+- Шаги:
+  1. Отправить в чат фото, сразу за ним голосовое; в момент, когда фото дошло до 100 %,
+     выключить Wi‑Fi (телефон переходит на мобильную сеть).
+     - **Ожидается:** не позже чем через ~1 мин фото уходит (без повторной загрузки с 0 %),
+       за ним голосовое. Раньше оба висели с часиками и 0 % до перезапуска.
+  2. Повторить, но вместо переключения включить режим полёта на 30 с и выключить.
+     - **Ожидается:** после возврата сети оба сообщения уходят; в logcat нет
+       `addPendingEvent called on an event with known txnId`.
+  3. Пока в чате A сообщение висит без сети, отправить текст в чат B после возврата сети.
+     - **Ожидается:** чат B не ждёт чат A.
 - Статус: ☐ не проверено
 
 ---

@@ -25,6 +25,7 @@ import {
   trackSyncStoreWorker,
 } from "./sync-store-worker";
 import { deleteIndexedDb, startSyncStoreWithReset } from "./sync-store-reset";
+import { createSendTimeoutFetch, queueMessagesPerRoom, retryRateLimitOnly, sendInFlightError } from "./send-transport";
 import {
   pickLiveMatrixHost,
   nextMatrixHost,
@@ -422,6 +423,15 @@ export class MatrixClientService {
       refreshToken: RELOGIN_REFRESH_TOKEN,
       tokenRefreshFunction: () => this.reloginForExpiredToken(),
       request: this.request.bind(this),
+      // The SDK sends through fetch (the `request` option above is not used by
+      // this SDK version): bound the event-send PUT and queue sends per room,
+      // so one dead socket cannot hold every outgoing message (send-transport.ts).
+      fetchFn: createSendTimeoutFetch(undefined, undefined, (roomId, txnId) =>
+        userClient.getRoom(roomId)?.getEventForTxnId(txnId)?.getType()),
+      scheduler: new sdk.MatrixScheduler(
+        retryRateLimitOnly(sdk.MatrixScheduler.RETRY_BACKOFF_RATELIMIT),
+        queueMessagesPerRoom,
+      ),
       /*iceCandidatePoolSize: 20,
       // Session 02 — explicit public STUN fallback.
       //
@@ -1164,19 +1174,54 @@ export class MatrixClientService {
   async sendText(roomId: string, text: string, txnId?: string): Promise<string> {
     if (!this.client) throw new Error("Client not initialized");
     const content = sdk.ContentHelpers.makeTextMessage(text);
-    const res = txnId !== undefined
-      // matrix-js-sdk routes sendEvent through the same txnId dedup path that
-      // sendMessage uses, so we can go through sendEvent when we have an ID.
-      ? await this.client.sendEvent(roomId, "m.room.message", content, txnId)
-      : await this.client.sendMessage(roomId, content);
+    if (txnId !== undefined) return this.sendRoomMessage(roomId, content, txnId);
+    const res = await this.client.sendMessage(roomId, content);
     return (res as { event_id: string }).event_id;
   }
 
   /** Send encrypted text message. Returns server event_id. */
   async sendEncryptedText(roomId: string, content: Record<string, unknown>, txnId?: string): Promise<string> {
     if (!this.client) throw new Error("Client not initialized");
-    const res = await this.client.sendEvent(roomId, "m.room.message", content, txnId);
-    return (res as { event_id: string }).event_id;
+    return this.sendRoomMessage(roomId, content, txnId);
+  }
+
+  /** sendEvent for an m.room.message, safe to call again with the same txnId.
+   *  The SDK keeps a local echo per txnId until the server echo arrives and
+   *  rejects a second sendEvent with that txnId ("known txnId"), so a SyncEngine
+   *  retry after a failed or timed-out attempt could never succeed. A retry
+   *  instead picks up the attempt the SDK already holds: resends it if it
+   *  failed (the server dedupes by txnId, so a send that did land returns the
+   *  same event), returns its id if it was sent, and fails fast while it is
+   *  still in flight, leaving SyncEngine to try again after its backoff. */
+  private async sendRoomMessage(
+    roomId: string,
+    content: object,
+    txnId: string | undefined,
+  ): Promise<string> {
+    const prior = txnId ? this.client.getRoom(roomId)?.getEventForTxnId?.(txnId) : undefined;
+    if (!prior) {
+      const res = await this.client.sendEvent(roomId, "m.room.message", content, txnId);
+      return (res as { event_id: string }).event_id;
+    }
+    const status = prior.status as string | null;
+    const priorId = prior.getId() as string | undefined;
+    if ((status === sdk.EventStatus.SENT || status === null) && priorId && !priorId.startsWith("~")) {
+      return priorId;
+    }
+    if (status === sdk.EventStatus.NOT_SENT) {
+      const res = await this.client.resendEvent(prior, this.client.getRoom(roomId));
+      return (res as { event_id: string }).event_id;
+    }
+    if (
+      status === sdk.EventStatus.SENDING
+      || status === sdk.EventStatus.QUEUED
+      || status === sdk.EventStatus.ENCRYPTING
+    ) {
+      throw sendInFlightError(txnId!, status);
+    }
+    // CANCELLED or an unexpected state: a plain failure, so SyncEngine's
+    // retry budget still ends in the failed badge rather than polling forever.
+    throw new Error(`[matrix] send ${txnId} cannot be retried: earlier attempt is ${status ?? "unknown"}`);
   }
 
   /** Matrix media upload endpoint for native TorFile streaming uploads. */

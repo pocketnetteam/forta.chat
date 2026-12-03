@@ -61,6 +61,16 @@ describe('call-service: call events', () => {
       expect(mockHangup).not.toHaveBeenCalled();
     });
 
+    it('preserves an established voice call when the camera fails during ICE recovery', async () => {
+      const { onError, onState, call } = await placed();
+      onState('connected', 'connecting');
+      call.state = 'connecting';
+      onState('connecting', 'connected');
+      onError({ code: 'no_user_media', message: 'camera' });
+      await flush();
+      expect(mockHangup).not.toHaveBeenCalled();
+    });
+
     it('hangs up properly when the call is left alive after another error', async () => {
       const { onError, call } = await placed();
       call.state = 'ringing';

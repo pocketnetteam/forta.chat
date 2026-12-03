@@ -121,6 +121,42 @@ describe('PushService on iOS', () => {
     }
   });
 
+  it('keeps a PushKit rotation that arrived while its initial token snapshot was pending', async () => {
+    let finish!: () => void;
+    voipGetToken.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ token: 'outdated-snapshot' });
+    }));
+    const client = { setPusher: vi.fn().mockResolvedValue({}), getPushers: vi.fn().mockResolvedValue({ pushers: [] }) };
+    const { pushService } = await import('./push-service');
+    const init = pushService.init(client);
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    const onToken = voipAddListener.mock.calls.find(([name]) => name === 'voipTokenReceived')?.[1];
+    await onToken({ token: 'new-token' });
+    finish();
+    await init;
+    expect(client.setPusher).not.toHaveBeenCalledWith(expect.objectContaining({ pushkey: 'outdated-snapshot' }));
+  });
+
+  it('takes back an in-flight invalidated PushKit token and registers its replacement', async () => {
+    const { pushService } = await import('./push-service');
+    let finish!: () => void;
+    const client = {
+      setPusher: vi.fn().mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; })).mockResolvedValue({}),
+      getPushers: vi.fn().mockResolvedValue({ pushers: [] }),
+    };
+    await pushService.init(client);
+    const receive = voipAddListener.mock.calls.find(([name]) => name === 'voipTokenReceived')?.[1];
+    const invalidate = voipAddListener.mock.calls.find(([name]) => name === 'voipTokenInvalidated')?.[1];
+    const first = receive({ token: 'revoked' });
+    invalidate();
+    finish();
+    await first;
+    expect(client.setPusher).toHaveBeenCalledWith(expect.objectContaining({ pushkey: 'revoked', kind: null }));
+    await receive({ token: 'replacement' });
+    expect(client.setPusher).toHaveBeenCalledWith(expect.objectContaining({ pushkey: 'replacement', kind: 'http' }));
+    expect(client.setPusher).not.toHaveBeenCalledWith(expect.objectContaining({ pushkey: 'replacement', kind: null }));
+  });
+
   // Each APNs server has its own Sygnal pushkin: a token from an Xcode build
   // registered as fortaios.voip would be sent to the production server and fail.
   it('registers the VoIP pusher under the app_id of the APNs server of its token', async () => {

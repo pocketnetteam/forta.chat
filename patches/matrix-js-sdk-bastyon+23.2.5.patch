@@ -1,0 +1,533 @@
+diff --git a/node_modules/matrix-js-sdk-bastyon/src/webrtc/mediaHandler.ts b/node_modules/matrix-js-sdk-bastyon/src/webrtc/mediaHandler.ts
+--- a/node_modules/matrix-js-sdk-bastyon/src/webrtc/mediaHandler.ts
++++ b/node_modules/matrix-js-sdk-bastyon/src/webrtc/mediaHandler.ts
+@@ -20,6 +20,7 @@
+ import { TypedEventEmitter } from "../models/typed-event-emitter";
+ import { GroupCallType, GroupCallState } from "../webrtc/groupCall";
+ import { logger } from "../logger";
++import type { MatrixCall } from "./call";
+ import { MatrixClient } from "../client";
+
+ export enum MediaHandlerEvent {
+@@ -60,8 +61,8 @@
+     public userMediaStreams: MediaStream[] = [];
+     public screensharingStreams: MediaStream[] = [];
+
+-    // Promise chain to serialise calls to getMediaStream
+-    private getMediaStreamPromise?: Promise<MediaStream>;
++    // Fulfilled completion signal, without retaining the last captured stream.
++    private getMediaStreamPromise?: Promise<void>;
+
+     public constructor(private client: MatrixClient) {
+         super();
+@@ -213,27 +214,38 @@
+      * @param reusable - is allowed to be reused by the MediaHandler
+      * @returns based on passed parameters
+      */
+-    public async getUserMediaStream(audio: boolean, video: boolean, reusable = true): Promise<MediaStream> {
+-        // Serialise calls, othertwise we can't sensibly re-use the stream
+-        if (this.getMediaStreamPromise) {
+-            this.getMediaStreamPromise = this.getMediaStreamPromise.then(() => {
+-                return this.getUserMediaStreamInternal(audio, video, reusable);
+-            });
+-        } else {
+-            this.getMediaStreamPromise = this.getUserMediaStreamInternal(audio, video, reusable);
+-        }
+-
+-        return this.getMediaStreamPromise;
+-    }
+-
+-    private async getUserMediaStreamInternal(audio: boolean, video: boolean, reusable: boolean): Promise<MediaStream> {
++    public async getUserMediaStream(
++        audio: boolean,
++        video: boolean,
++        reusable = true,
++        owner?: MatrixCall,
++    ): Promise<MediaStream> {
++        // Keep the queue ordered after a failure. Each caller still receives its own result.
++        const acquire = () => this.getUserMediaStreamInternal(audio, video, reusable, owner);
++        const capture = this.getMediaStreamPromise ? this.getMediaStreamPromise.then(acquire) : acquire();
++        this.getMediaStreamPromise = capture.then(() => undefined, () => undefined);
++        return capture;
++    }
++
++    private async getUserMediaStreamInternal(
++        audio: boolean,
++        video: boolean,
++        reusable: boolean,
++        owner?: MatrixCall,
++    ): Promise<MediaStream> {
+         const shouldRequestAudio = audio && (await this.hasAudioDevice());
+         const shouldRequestVideo = video && (await this.hasVideoDevice());
+
+         let stream: MediaStream;
+
++        if (owner?.callHasEnded()) throw new DOMException("Call ended during media capture", "AbortError");
++        const peer = owner?.peerConn as (RTCPeerConnection & {
++            getUserMediaForCall?: typeof navigator.mediaDevices.getUserMedia;
++        }) | undefined;
++        const scopedCapture = peer?.getUserMediaForCall?.bind(peer);
++        if (scopedCapture) reusable = false;
+         let canReuseStream = true;
+-        if (this.localUserMediaStream) {
++        if (!scopedCapture && this.localUserMediaStream) {
+             // This figures out if we can reuse the current localUsermediaStream
+             // based on whether or not the "mute state" (presence of tracks of a
+             // given kind) matches what is being requested
+@@ -265,7 +277,7 @@
+
+         if (!canReuseStream) {
+             const constraints = this.getUserMediaContraints(shouldRequestAudio, shouldRequestVideo);
+-            stream = await navigator.mediaDevices.getUserMedia(constraints);
++            stream = await (scopedCapture ? scopedCapture(constraints) : navigator.mediaDevices.getUserMedia(constraints));
+             logger.log(
+                 `MediaHandler getUserMediaStreamInternal() calling getUserMediaStream (streamId=${
+                     stream.id
+diff --git a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/mediaHandler.js b/node_modules/matrix-js-sdk-bastyon/lib/webrtc/mediaHandler.js
+--- a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/mediaHandler.js
++++ b/node_modules/matrix-js-sdk-bastyon/lib/webrtc/mediaHandler.js
+@@ -190,25 +190,26 @@
+       _this6 = this;
+     return _asyncToGenerator(function* () {
+       var reusable = _arguments.length > 2 && _arguments[2] !== undefined ? _arguments[2] : true;
+-      // Serialise calls, othertwise we can't sensibly re-use the stream
+-      if (_this6.getMediaStreamPromise) {
+-        _this6.getMediaStreamPromise = _this6.getMediaStreamPromise.then(() => {
+-          return _this6.getUserMediaStreamInternal(audio, video, reusable);
+-        });
+-      } else {
+-        _this6.getMediaStreamPromise = _this6.getUserMediaStreamInternal(audio, video, reusable);
+-      }
+-      return _this6.getMediaStreamPromise;
+-    })();
+-  }
+-  getUserMediaStreamInternal(audio, video, reusable) {
++      // Keep the queue ordered after a failure. Each caller still receives its own result.
++      var owner = _arguments[3];
++      var acquire = () => _this6.getUserMediaStreamInternal(audio, video, reusable, owner);
++      var capture = _this6.getMediaStreamPromise ? _this6.getMediaStreamPromise.then(acquire) : acquire();
++      _this6.getMediaStreamPromise = capture.then(() => undefined, () => undefined);
++      return capture;
++    })();
++  }
++  getUserMediaStreamInternal(audio, video, reusable, owner) {
+     var _this7 = this;
+     return _asyncToGenerator(function* () {
+       var shouldRequestAudio = audio && (yield _this7.hasAudioDevice());
+       var shouldRequestVideo = video && (yield _this7.hasVideoDevice());
+       var stream;
++      if (owner && owner.callHasEnded()) throw new DOMException("Call ended during media capture", "AbortError");
++      var peer = owner && owner.peerConn;
++      var scopedCapture = peer && peer.getUserMediaForCall && peer.getUserMediaForCall.bind(peer);
++      if (scopedCapture) reusable = false;
+       var canReuseStream = true;
+-      if (_this7.localUserMediaStream) {
++      if (!scopedCapture && _this7.localUserMediaStream) {
+         var _this7$localUserMedia, _this7$localUserMedia2, _this7$localUserMedia3, _this7$localUserMedia4;
+         // This figures out if we can reuse the current localUsermediaStream
+         // based on whether or not the "mute state" (presence of tracks of a
+@@ -234,7 +235,7 @@
+       }
+       if (!canReuseStream) {
+         var constraints = _this7.getUserMediaContraints(shouldRequestAudio, shouldRequestVideo);
+-        stream = yield navigator.mediaDevices.getUserMedia(constraints);
++        stream = yield (scopedCapture ? scopedCapture(constraints) : navigator.mediaDevices.getUserMedia(constraints));
+         logger.log("MediaHandler getUserMediaStreamInternal() calling getUserMediaStream (streamId=".concat(stream.id, ", shouldRequestAudio=").concat(shouldRequestAudio, ", shouldRequestVideo=").concat(shouldRequestVideo, ", constraints=").concat(JSON.stringify(constraints), ")"));
+         for (var track of stream.getTracks()) {
+           var settings = track.getSettings();
+diff --git a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/mediaHandler.d.ts b/node_modules/matrix-js-sdk-bastyon/lib/webrtc/mediaHandler.d.ts
+--- a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/mediaHandler.d.ts
++++ b/node_modules/matrix-js-sdk-bastyon/lib/webrtc/mediaHandler.d.ts
+@@ -1,3 +1,4 @@
++import type { MatrixCall } from "./call";
+ import { TypedEventEmitter } from "../models/typed-event-emitter";
+ import { MatrixClient } from "../client";
+ export declare enum MediaHandlerEvent {
+@@ -63,7 +64,7 @@
+      * @param reusable - is allowed to be reused by the MediaHandler
+      * @returns based on passed parameters
+      */
+-    getUserMediaStream(audio: boolean, video: boolean, reusable?: boolean): Promise<MediaStream>;
++    getUserMediaStream(audio: boolean, video: boolean, reusable?: boolean, owner?: MatrixCall): Promise<MediaStream>;
+     private getUserMediaStreamInternal;
+     /**
+      * Stops all tracks on the provided usermedia stream
+diff --git a/node_modules/matrix-js-sdk-bastyon/src/webrtc/call.ts b/node_modules/matrix-js-sdk-bastyon/src/webrtc/call.ts
+--- a/node_modules/matrix-js-sdk-bastyon/src/webrtc/call.ts
++++ b/node_modules/matrix-js-sdk-bastyon/src/webrtc/call.ts
+@@ -53,6 +53,11 @@
+ import { IScreensharingOpts } from "./mediaHandler";
+ import { MatrixError } from "../http-api";
+ import { GroupCallStats } from "./stats/groupCallStats";
++
++interface PendingNegotiation {
++    answered: boolean;
++    replacement?: Promise<boolean>;
++}
+
+ interface CallOpts {
+     // The room ID for this call.
+@@ -414,6 +419,8 @@
+     private makingOffer = false;
+     private ignoreOffer = false;
+     private isSettingRemoteAnswerPending = false;
++    private opponentUserId?: string;
++    private pendingNegotiation?: PendingNegotiation;
+
+     private responsePromiseChain?: Promise<void>;
+
+@@ -1218,9 +1225,14 @@
+
+             // updateLocalUsermediaStream() will take the tracks, use them as
+             // replacement and throw the stream away, so it isn't reusable
+-            const stream = await this.client.getMediaHandler().getUserMediaStream(getAudio, getVideo, false);
++            const stream = await this.client.getMediaHandler().getUserMediaStream(getAudio, getVideo, false, this);
++            if (this.callHasEnded()) {
++                this.client.getMediaHandler().stopUserMediaStream(stream);
++                return;
++            }
+             await this.updateLocalUsermediaStream(stream, audio, video);
+         } catch (error) {
++            if (this.callHasEnded()) return;
+             logger.error(`Call ${this.callId} upgradeCall() failed to upgrade the call`, error);
+             this.emit(
+                 CallEvent.Error,
+@@ -1442,7 +1454,7 @@
+             this.stopVideoTrackTimer = undefined;
+         }
+
+-        if (!(await this.client.getMediaHandler().hasVideoDevice())) {
++        if (!(muted && this.hasLocalUserMediaVideoTrack) && !(await this.client.getMediaHandler().hasVideoDevice())) {
+             return this.isLocalVideoMuted();
+         }
+
+@@ -1454,7 +1466,11 @@
+
+         // we may not have a video track - if not, re-request usermedia
+         if (!muted && this.localUsermediaStream!.getVideoTracks().length === 0) {
+-            const stream = await this.client.getMediaHandler().getUserMediaStream(true, true);
++            const stream = await this.client.getMediaHandler().getUserMediaStream(true, true, true, this);
++            if (this.callHasEnded()) {
++                this.client.getMediaHandler().stopUserMediaStream(stream);
++                return true;
++            }
+             await this.updateLocalUsermediaStream(stream);
+         }
+
+@@ -1968,6 +1984,7 @@
+
+     public async onNegotiateReceived(event: MatrixEvent): Promise<void> {
+         const content = event.getContent<MCallInviteNegotiate>();
++        if (this.callHasEnded() || !this.negotiationFromOpponent(event, content)) return;
+         const description = content.description;
+         if (!description || !description.sdp || !description.type) {
+             logger.info(`Call ${this.callId} onNegotiateReceived() ignoring invalid m.call.negotiate event`);
+@@ -1991,6 +2008,14 @@
+                 `Call ${this.callId} onNegotiateReceived() ignoring colliding negotiate event because we're impolite`,
+             );
+             return;
++        }
++
++        const local = this.peerConn!.signalingState === "have-local-offer" ? this.pendingNegotiation : undefined;
++        let finishReplacement: ((sent: boolean) => void) | undefined;
++        if (local && polite && offerCollision && !local.replacement) {
++            // Reserve this exact glare exchange before SRD, so a failed local PUT
++            // can wait for the other offer's answer even while it is being created.
++            local.replacement = new Promise((resolve) => { finishReplacement = resolve; });
+         }
+
+         const prevLocalOnHold = this.isLocalOnHold();
+@@ -2007,6 +2032,8 @@
+         try {
+             this.isSettingRemoteAnswerPending = description.type == "answer";
+             await this.peerConn!.setRemoteDescription(description); // SRD rolls back as needed
++            if (this.callHasEnded()) return;
++            if (description.type === "answer" && local && !local.replacement) local.answered = true;
+             this.isSettingRemoteAnswerPending = false;
+
+             logger.debug(`Call ${this.callId} onNegotiateReceived() set remote description: ${description.type}`);
+@@ -2025,15 +2052,19 @@
+                 await this.peerConn!.setLocalDescription(answer);
+                 logger.debug(`Call ${this.callId} onNegotiateReceived() create an answer`);
+
+-                this.sendVoipEvent(EventType.CallNegotiate, {
++                if (this.callHasEnded()) return;
++                await this.sendVoipEvent(EventType.CallNegotiate, {
+                     lifetime: CALL_TIMEOUT_MS,
+                     description: this.peerConn!.localDescription?.toJSON() as RTCSessionDescription,
+                     [SDPStreamMetadataKey]: this.getLocalSDPStreamMetadata(true),
+                 });
++                finishReplacement?.(!this.callHasEnded());
+             }
+         } catch (err) {
+             this.isSettingRemoteAnswerPending = false;
+             logger.warn(`Call ${this.callId} onNegotiateReceived() failed to complete negotiation`, err);
++        } finally {
++            finishReplacement?.(false);
+         }
+
+         const newLocalOnHold = this.isLocalOnHold();
+@@ -2102,6 +2133,7 @@
+             this.getLocalOfferFailed(e as Error);
+             return;
+         } finally {
++            this.pendingNegotiation = undefined;
+             this.makingOffer = false;
+         }
+     }
+@@ -2126,8 +2158,13 @@
+             return;
+         }
+
++        const established = this.state === CallState.Connected || this.callStartTime !== undefined;
++        const local: PendingNegotiation | undefined = established ? { answered: false } : undefined;
++        this.pendingNegotiation = local;
+         try {
+             await this.peerConn!.setLocalDescription(offer);
++            // From here signalingState owns glare detection, even while the HTTP receipt is pending.
++            this.makingOffer = false;
+         } catch (err) {
+             logger.debug(`Call ${this.callId} gotLocalOffer() error setting local description!`, err);
+             this.terminate(CallParty.Local, CallErrorCode.SetLocalDescription, true);
+@@ -2175,11 +2212,24 @@
+         );
+
+         try {
+-            await this.sendVoipEvent(eventType, content);
++            if (local?.replacement) {
++                // Rolled back while gathering candidates. Our local SDP is no longer an offer.
++                if (!(await local.replacement)) throw new Error("Could not send glare answer");
++            } else {
++                await this.sendVoipEvent(eventType, content);
++            }
+         } catch (error) {
+-            logger.error(`Call ${this.callId} gotLocalOffer() failed to send invite`, error);
+-            if (error instanceof MatrixError && error.event) this.client.cancelPendingEvent(error.event);
+-
++            logger.warn(`Call ${this.callId} gotLocalOffer() failed to confirm offer delivery`, error);
++            if (error instanceof MatrixError && error.event?.status === "not_sent") this.client.cancelPendingEvent(error.event);
++
++            if (this.callHasEnded()) return;
++            // Keep only this negotiation's successful SDP exchange. A crossed offer
++            // replaces ours only after its answer was applied locally and sent.
++            if (local && (local.answered || await local.replacement)) {
++                if (!this.callHasEnded()) this.sendCandidateQueue();
++                return;
++            }
++            if (this.callHasEnded()) return;
+             let code = CallErrorCode.SignallingFailed;
+             let message = "Signalling failed";
+             if (this.state === CallState.CreateOffer) {
+@@ -2960,6 +3010,16 @@
+         return pc;
+     }
+
++    private negotiationFromOpponent(event: MatrixEvent, msg: MCallBase): boolean {
++        if (!this.opponentUserId || event.getSender() !== this.opponentUserId
++            || msg.call_id !== this.callId || !this.partyIdMatches(msg)) return false;
++        const roomId = event.getRoomId();
++        if (roomId) return roomId === this.roomId;
++        // Room-less group signalling is addressed to a specific device and session.
++        return !!this.opponentDeviceId && event.getContent().device_id === this.opponentDeviceId
++            && msg.conf_id === this.groupCallId && msg.sender_session_id === this.opponentSessionId;
++    }
++
+     private partyIdMatches(msg: MCallBase): boolean {
+         // They must either match or both be absent (in which case opponentPartyId will be null)
+         // Also we ignore party IDs on the invite/offer if the version is 0, so we must do the same
+@@ -2977,6 +3037,7 @@
+
+         logger.debug(`Call ${this.callId} chooseOpponent() running (partyId=${msg.party_id})`);
+
++        this.opponentUserId = ev.getSender();
+         this.opponentVersion = msg.version;
+         if (this.opponentVersion === 0) {
+             // set to null to indicate that we've chosen an opponent, but because
+diff --git a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.js b/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.js
+--- a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.js
++++ b/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.js
+@@ -230,6 +230,8 @@
+     _defineProperty(this, "makingOffer", false);
+     _defineProperty(this, "ignoreOffer", false);
+     _defineProperty(this, "isSettingRemoteAnswerPending", false);
++    _defineProperty(this, "opponentUserId", void 0);
++    _defineProperty(this, "pendingNegotiation", void 0);
+     _defineProperty(this, "responsePromiseChain", void 0);
+     // If candidates arrive before we've picked an opponent (which, in particular,
+     // will happen if the opponent sends candidates eagerly before the user answers
+@@ -1113,9 +1115,14 @@
+
+         // updateLocalUsermediaStream() will take the tracks, use them as
+         // replacement and throw the stream away, so it isn't reusable
+-        var stream = yield _this10.client.getMediaHandler().getUserMediaStream(getAudio, getVideo, false);
++        var stream = yield _this10.client.getMediaHandler().getUserMediaStream(getAudio, getVideo, false, _this10);
++        if (_this10.callHasEnded()) {
++          _this10.client.getMediaHandler().stopUserMediaStream(stream);
++          return;
++        }
+         yield _this10.updateLocalUsermediaStream(stream, audio, video);
+       } catch (error) {
++        if (_this10.callHasEnded()) return;
+         logger.error("Call ".concat(_this10.callId, " upgradeCall() failed to upgrade the call"), error);
+         _this10.emit(CallEvent.Error, new CallError(CallErrorCode.NoUserMedia, "Failed to get camera access: ", error), _this10);
+       }
+@@ -1305,7 +1312,7 @@
+         clearTimeout(_this14.stopVideoTrackTimer);
+         _this14.stopVideoTrackTimer = undefined;
+       }
+-      if (!(yield _this14.client.getMediaHandler().hasVideoDevice())) {
++      if (!(muted && _this14.hasLocalUserMediaVideoTrack) && !(yield _this14.client.getMediaHandler().hasVideoDevice())) {
+         return _this14.isLocalVideoMuted();
+       }
+       if (!_this14.hasUserMediaVideoSender && !muted) {
+@@ -1317,7 +1324,11 @@
+
+       // we may not have a video track - if not, re-request usermedia
+       if (!muted && _this14.localUsermediaStream.getVideoTracks().length === 0) {
+-        var stream = yield _this14.client.getMediaHandler().getUserMediaStream(true, true);
++        var stream = yield _this14.client.getMediaHandler().getUserMediaStream(true, true, true, _this14);
++        if (_this14.callHasEnded()) {
++          _this14.client.getMediaHandler().stopUserMediaStream(stream);
++          return true;
++        }
+         yield _this14.updateLocalUsermediaStream(stream);
+       }
+       (_this14$localUsermedi2 = _this14.localUsermediaFeed) === null || _this14$localUsermedi2 === void 0 ? void 0 : _this14$localUsermedi2.setAudioVideoMuted(null, muted);
+@@ -1747,6 +1758,7 @@
+     var _this24 = this;
+     return _asyncToGenerator(function* () {
+       var content = event.getContent();
++      if (_this24.callHasEnded() || !_this24.negotiationFromOpponent(event, content)) return;
+       var description = content.description;
+       if (!description || !description.sdp || !description.type) {
+         logger.info("Call ".concat(_this24.callId, " onNegotiateReceived() ignoring invalid m.call.negotiate event"));
+@@ -1766,6 +1778,11 @@
+         logger.info("Call ".concat(_this24.callId, " onNegotiateReceived() ignoring colliding negotiate event because we're impolite"));
+         return;
+       }
++      var local = _this24.peerConn.signalingState === "have-local-offer" ? _this24.pendingNegotiation : undefined;
++      var finishReplacement;
++      if (local && polite && offerCollision && !local.replacement) {
++        local.replacement = new Promise(resolve => { finishReplacement = resolve; });
++      }
+       var prevLocalOnHold = _this24.isLocalOnHold();
+       var sdpStreamMetadata = content[SDPStreamMetadataKey];
+       if (sdpStreamMetadata) {
+@@ -1776,6 +1793,8 @@
+       try {
+         _this24.isSettingRemoteAnswerPending = description.type == "answer";
+         yield _this24.peerConn.setRemoteDescription(description); // SRD rolls back as needed
++        if (_this24.callHasEnded()) return;
++        if (description.type === "answer" && local && !local.replacement) local.answered = true;
+         _this24.isSettingRemoteAnswerPending = false;
+         logger.debug("Call ".concat(_this24.callId, " onNegotiateReceived() set remote description: ").concat(description.type));
+         if (description.type === "offer") {
+@@ -1791,15 +1810,19 @@
+           }
+           yield _this24.peerConn.setLocalDescription(answer);
+           logger.debug("Call ".concat(_this24.callId, " onNegotiateReceived() create an answer"));
+-          _this24.sendVoipEvent(EventType.CallNegotiate, {
++          if (_this24.callHasEnded()) return;
++          yield _this24.sendVoipEvent(EventType.CallNegotiate, {
+             lifetime: CALL_TIMEOUT_MS,
+             description: (_localDescription = _this24.peerConn.localDescription) === null || _localDescription === void 0 ? void 0 : _localDescription.toJSON(),
+             [SDPStreamMetadataKey]: _this24.getLocalSDPStreamMetadata(true)
+           });
++          if (finishReplacement) finishReplacement(!_this24.callHasEnded());
+         }
+       } catch (err) {
+         _this24.isSettingRemoteAnswerPending = false;
+         logger.warn("Call ".concat(_this24.callId, " onNegotiateReceived() failed to complete negotiation"), err);
++      } finally {
++        if (finishReplacement) finishReplacement(false);
+       }
+       var newLocalOnHold = _this24.isLocalOnHold();
+       if (prevLocalOnHold !== newLocalOnHold) {
+@@ -1866,6 +1889,7 @@
+         _this26.getLocalOfferFailed(e);
+         return;
+       } finally {
++        _this26.pendingNegotiation = undefined;
+         _this26.makingOffer = false;
+       }
+     })();
+@@ -1887,8 +1911,12 @@
+         _this27.terminate(CallParty.Local, CallErrorCode.CreateOffer, true);
+         return;
+       }
++      var established = _this27.state === CallState.Connected || _this27.callStartTime !== undefined;
++      var local = established ? { answered: false } : undefined;
++      _this27.pendingNegotiation = local;
+       try {
+         yield _this27.peerConn.setLocalDescription(offer);
++        _this27.makingOffer = false;
+       } catch (err) {
+         logger.debug("Call ".concat(_this27.callId, " gotLocalOffer() error setting local description!"), err);
+         _this27.terminate(CallParty.Local, CallErrorCode.SetLocalDescription, true);
+@@ -1928,10 +1956,20 @@
+       var discardCount = _this27.discardDuplicateCandidates();
+       logger.info("Call ".concat(_this27.callId, " gotLocalOffer() discarding ").concat(discardCount, " candidates that will be sent in offer"));
+       try {
+-        yield _this27.sendVoipEvent(eventType, content);
++        if (local && local.replacement) {
++          if (!(yield local.replacement)) throw new Error("Could not send glare answer");
++        } else {
++          yield _this27.sendVoipEvent(eventType, content);
++        }
+       } catch (error) {
+-        logger.error("Call ".concat(_this27.callId, " gotLocalOffer() failed to send invite"), error);
+-        if (error instanceof MatrixError && error.event) _this27.client.cancelPendingEvent(error.event);
++        logger.warn("Call ".concat(_this27.callId, " gotLocalOffer() failed to confirm offer delivery"), error);
++        if (error instanceof MatrixError && error.event && error.event.status === "not_sent") _this27.client.cancelPendingEvent(error.event);
++        if (_this27.callHasEnded()) return;
++        if (local && (local.answered || (yield local.replacement))) {
++          if (!_this27.callHasEnded()) _this27.sendCandidateQueue();
++          return;
++        }
++        if (_this27.callHasEnded()) return;
+         var code = CallErrorCode.SignallingFailed;
+         var message = "Signalling failed";
+         if (_this27.state === CallState.CreateOffer) {
+@@ -2437,6 +2475,14 @@
+     (_this$stats = this.stats) === null || _this$stats === void 0 ? void 0 : _this$stats.addStatsReportGatherer(this.callId, opponentMemberId, pc);
+     return pc;
+   }
++  negotiationFromOpponent(event, msg) {
++    if (!this.opponentUserId || event.getSender() !== this.opponentUserId
++      || msg.call_id !== this.callId || !this.partyIdMatches(msg)) return false;
++    var roomId = event.getRoomId();
++    if (roomId) return roomId === this.roomId;
++    return !!this.opponentDeviceId && event.getContent().device_id === this.opponentDeviceId
++      && msg.conf_id === this.groupCallId && msg.sender_session_id === this.opponentSessionId;
++  }
+   partyIdMatches(msg) {
+     // They must either match or both be absent (in which case opponentPartyId will be null)
+     // Also we ignore party IDs on the invite/offer if the version is 0, so we must do the same
+@@ -2453,6 +2499,7 @@
+     // I choo-choo-choose you
+     var msg = ev.getContent();
+     logger.debug("Call ".concat(this.callId, " chooseOpponent() running (partyId=").concat(msg.party_id, ")"));
++    this.opponentUserId = ev.getSender();
+     this.opponentVersion = msg.version;
+     if (this.opponentVersion === 0) {
+       // set to null to indicate that we've chosen an opponent, but because
+diff --git a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.d.ts b/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.d.ts
+--- a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.d.ts
++++ b/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.d.ts
+@@ -226,6 +226,8 @@
+     private makingOffer;
+     private ignoreOffer;
+     private isSettingRemoteAnswerPending;
++    private opponentUserId?;
++    private pendingNegotiation?;
+     private responsePromiseChain?;
+     private remoteCandidateBuffer;
+     private remoteAssertedIdentity?;
+@@ -538,6 +540,7 @@
+     placeCallWithCallFeeds(callFeeds: CallFeed[], requestScreenshareFeed?: boolean): Promise<void>;
+     private pickServersForId;
+     private createPeerConnection;
++    private negotiationFromOpponent;
+     private partyIdMatches;
+     private chooseOpponent;
+     private addBufferedIceCandidates;

@@ -108,6 +108,22 @@ describe('PushService.registerPusher retry behaviour', () => {
     expect(parsed.error).toContain('server unreachable');
   });
 
+  it('does not write a dead letter when the final failed attempt belongs to a signed-out client', async () => {
+    const { pushService } = await import('./push-service');
+    const client = {
+      setPusher: vi.fn().mockRejectedValueOnce(new Error('offline')).mockRejectedValueOnce(new Error('offline'))
+        .mockImplementationOnce(async () => {
+          (pushService as unknown as { matrixClient: unknown }).matrixClient = null;
+          throw new Error('expired');
+        }),
+      getPushers: vi.fn(),
+    };
+    const pending = callRegisterPusher(client);
+    await vi.advanceTimersByTimeAsync(3000);
+    await pending;
+    expect(localStorage.getItem('push_pusher_dead_letter')).toBeNull();
+  });
+
   it('does not abort registration when stale-pusher cleanup fails', async () => {
     // Primary setPusher succeeds; getPushers (used by cleanup) throws.
     localStorage.setItem('push_own_pushkey', 'old-own-token');
@@ -157,6 +173,42 @@ describe('PushService.registerPusher retry behaviour', () => {
     expect(client.setPusher).toHaveBeenCalledTimes(2);
     expect(client.setPusher.mock.calls[1][0]).toMatchObject({ pushkey: 'token-abc', kind: null });
     expect(client.getPushers).not.toHaveBeenCalled();
+  });
+
+  // C04 (calls review 2026-10-04): a registration event that reaches the old
+  // account's client after logout (or after a switch to another account) must
+  // not PUT anything: registering and taking it back leaves the pusher alive
+  // whenever the take-back fails.
+  it('does not register a pusher for a client that logged out before the registration ran', async () => {
+    const client = {
+      setPusher: vi.fn().mockResolvedValue(undefined),
+      getPushers: vi.fn().mockResolvedValue({ pushers: [] }),
+    };
+    const mod = await import('./push-service');
+    const svc = mod.pushService as unknown as {
+      matrixClient: unknown;
+      registerPusher: (c: typeof client, t: string) => Promise<void>;
+    };
+    svc.matrixClient = null; // unregisterForLogout ran before the token event
+    await svc.registerPusher(client, 'token-abc');
+    expect(client.setPusher).not.toHaveBeenCalled();
+    expect(client.getPushers).not.toHaveBeenCalled();
+  });
+
+  it('does not register a pusher for the previous account after a switch to another one', async () => {
+    const oldClient = {
+      setPusher: vi.fn().mockResolvedValue(undefined),
+      getPushers: vi.fn().mockResolvedValue({ pushers: [] }),
+    };
+    const newClient = { setPusher: vi.fn(), getPushers: vi.fn() };
+    const mod = await import('./push-service');
+    const svc = mod.pushService as unknown as {
+      matrixClient: unknown;
+      registerPusher: (c: typeof oldClient, t: string) => Promise<void>;
+    };
+    svc.matrixClient = newClient;
+    await svc.registerPusher(oldClient, 'token-abc');
+    expect(oldClient.setPusher).not.toHaveBeenCalled();
   });
 
   // Review 2026-10-08: a logout and a fresh login to the same account on this
@@ -347,6 +399,52 @@ describe('PushService pusher cleanup leaves other devices of the account alone',
   }
 
   const otherPhone = { app_id: 'fortaandroid', pushkey: 'other-phone-token', kind: 'http' };
+
+  it.each([
+    ['registerPusher', 'push_own_pushkey', 'fortaandroid'],
+    ['registerVoipPusher', 'push_own_voip_pushkey', 'fortaios.voip'],
+  ] as const)('keeps a rotated token when an older %s cleanup resumes', async (method, storageKey, appId) => {
+    const wanted = { app_id: appId, pushkey: 'rotated', kind: 'http' };
+    localStorage.setItem(storageKey, wanted.pushkey);
+    let finish!: () => void;
+    const client = {
+      setPusher: vi.fn().mockResolvedValue(undefined),
+      getPushers: vi.fn().mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve({ pushers: [wanted] });
+      })).mockResolvedValue({ pushers: [] }),
+    };
+    const svc = await service(client);
+    const old = svc[method](client, 'old');
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    await svc[method](client, wanted.pushkey);
+    finish();
+    await old;
+    expect(client.setPusher).not.toHaveBeenCalledWith({ ...wanted, kind: null });
+    expect(localStorage.getItem(storageKey)).toBe(wanted.pushkey);
+  });
+
+  it('restores a rotated token when an already-sent DELETE lands after its new PUT', async () => {
+    const target = { app_id: 'fortaandroid', pushkey: 'wanted', kind: 'http' };
+    localStorage.setItem('push_own_pushkey', target.pushkey);
+    let finish!: () => void;
+    let live = false;
+    const client = {
+      setPusher: vi.fn(async (p: typeof target) => {
+        if (p.pushkey !== target.pushkey) return;
+        if (p.kind === null) await new Promise<void>(resolve => { finish = resolve; });
+        live = p.kind !== null;
+      }),
+      getPushers: vi.fn().mockResolvedValueOnce({ pushers: [target] }).mockResolvedValue({ pushers: [] }),
+    };
+    const svc = await service(client);
+    const old = svc.registerPusher(client, 'old');
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    await svc.registerPusher(client, target.pushkey);
+    expect(live).toBe(true);
+    finish();
+    await old;
+    expect(live).toBe(true);
+  });
 
   it('keeps the pusher of another phone with the same app_id', async () => {
     const client: Client = {

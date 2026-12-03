@@ -51,7 +51,7 @@ export async function applySavedDevicesExact(call: MatrixCall) {
     }
 
     // Check video
-    if (savedVideo) {
+    if (savedVideo && ownsLiveCamera(call)) {
       const currentVideoTrack = localStream.getVideoTracks()[0];
       if (currentVideoTrack) {
         const currentVideoId = currentVideoTrack.getSettings()?.deviceId ?? "";
@@ -74,13 +74,14 @@ export function getClient(): any {
   return getMatrixClientService().client;
 }
 
-// ---------------------------------------------------------------------------
-// Toggle camera lock (#2)
-// ---------------------------------------------------------------------------
+// One capture operation at a time per SDK call. An old permission prompt can
+// still be pending when the next call takes the slot.
+const cameraChanges = new WeakMap<MatrixCall, Promise<boolean | undefined>>();
 
-let toggleCameraLock = false;
+function ownsLiveCamera(call: MatrixCall): boolean {
+  return useCallStore().matrixCall === call && call.state !== "ended";
+}
 
-// Module-level like the lock above: every useCallService() caller shares one call.
 let stopScreenShareWatch: (() => void) | null = null;
 
 export async function toggleMute() {
@@ -97,46 +98,56 @@ export async function toggleMute() {
   }
 }
 
-/** Toggle camera — trust SDK, single setLocalVideoMuted call (#2) */
+async function applyCameraMute(call: MatrixCall, muted: boolean, restoreDevice: boolean) {
+  if (!ownsLiveCamera(call)) return;
+  let actualMuted: boolean;
+  try {
+    actualMuted = await call.setLocalVideoMuted(muted);
+  } catch (e) {
+    console.error("[call-service] setLocalVideoMuted error:", e);
+    if (!ownsLiveCamera(call)) return;
+    actualMuted = call.isLocalVideoMuted();
+  }
+  if (!ownsLiveCamera(call)) return;
+
+  const callStore = useCallStore();
+  callStore.videoMuted = actualMuted;
+  if (!actualMuted && callStore.activeCall?.type === "voice") {
+    callStore.setActiveCall({ ...callStore.activeCall, type: "video" });
+  }
+  updateFeeds(call);
+
+  if (restoreDevice && !actualMuted) {
+    const saved = localStorage.getItem("bastyon_call_video_device");
+    const current = call.localUsermediaStream?.getVideoTracks()[0]?.getSettings().deviceId;
+    if (saved && current && current !== saved) {
+      await setVideoDevice(saved);
+    }
+  }
+  return ownsLiveCamera(call) ? actualMuted : undefined;
+}
+
+async function changeCameraMute(call: MatrixCall, muted: boolean, fromToggle: boolean) {
+  const previous = cameraChanges.get(call);
+  // Web taps toggle the displayed state, which hasn't changed yet. Native taps
+  // carry an explicit desired state, and need to run in order.
+  if (previous && fromToggle) return;
+  const apply = () => applyCameraMute(call, muted, fromToggle);
+  const change = previous ? previous.then(apply, apply) : apply();
+  cameraChanges.set(call, change);
+  try {
+    return await change;
+  } catch (e) {
+    console.error("[call-service] camera control failed:", e);
+  } finally {
+    if (cameraChanges.get(call) === change) cameraChanges.delete(call);
+  }
+}
+
 export async function toggleCamera() {
   const callStore = useCallStore();
   const call = callStore.matrixCall as MatrixCall | null;
-  if (!call) return;
-
-  if (toggleCameraLock) {
-    console.warn("[call-service] toggleCamera already in progress");
-    return;
-  }
-  toggleCameraLock = true;
-
-  try {
-    const wantMuted = !callStore.videoMuted;
-
-    await call.setLocalVideoMuted(wantMuted);
-    callStore.videoMuted = wantMuted;
-
-    if (!wantMuted && callStore.activeCall?.type === "voice") {
-      callStore.setActiveCall({ ...callStore.activeCall, type: "video" });
-    }
-    updateFeeds(call);
-
-    // Re-apply saved video device when turning camera back on —
-    // SDK may have acquired the default device instead of the saved one
-    if (!wantMuted) {
-      const savedVideo = localStorage.getItem("bastyon_call_video_device") ?? "";
-      if (savedVideo) {
-        const newTrack = call.localUsermediaStream?.getVideoTracks()[0];
-        const currentId = newTrack?.getSettings()?.deviceId ?? "";
-        if (currentId && currentId !== savedVideo) {
-          await setVideoDevice(savedVideo);
-        }
-      }
-    }
-  } catch (e) {
-    console.error("[call-service] toggleCamera error:", e);
-  } finally {
-    toggleCameraLock = false;
-  }
+  if (call) await changeCameraMute(call, !callStore.videoMuted, true);
 }
 
 export async function toggleScreenShare() {
@@ -244,76 +255,55 @@ export async function setAudioDevice(deviceId: string) {
  * Same bypass as setAudioDevice — uses {exact} constraint directly.
  */
 export async function setVideoDevice(deviceId: string) {
-  const callStore = useCallStore();
+  const call = useCallStore().matrixCall as MatrixCall | null;
+  const pc = call?.peerConn;
+  if (!call || !pc || !ownsLiveCamera(call)) return;
+  // The native peer accepts only hasVideo and returns a placeholder track.
+  // A WebView device ID cannot select its camera; starting capture here
+  // would reopen the camera even when muted. CallActivity owns camera flips.
+  if ("getUserMediaForCall" in pc) return;
+  let unadopted: MediaStreamTrack | undefined;
   try {
-    const call = callStore.matrixCall as MatrixCall | null;
-    if (!call) return;
-
-    // 1. Acquire new track with {exact} constraint
-    const newStream = await navigator.mediaDevices.getUserMedia({
-      video: { deviceId: { exact: deviceId } },
-    });
-    const newTrack = newStream.getVideoTracks()[0];
-    if (!newTrack) {
-      newStream.getTracks().forEach(t => t.stop());
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: deviceId } } });
+    const track = stream.getVideoTracks()[0];
+    if (!track) {
+      stream.getTracks().forEach(t => t.stop());
       console.error("[call-service] setVideoDevice: no video track obtained");
       return;
     }
-    // Same as the mic: a camera turned off must stay off on the new device.
-    newTrack.enabled = !call.isLocalVideoMuted();
-
-    // 2. Replace track on the WebRTC sender
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const pc: RTCPeerConnection | undefined = (call as any).peerConn;
-    if (pc) {
-      const videoSender = pc.getSenders().find((s) => s.track?.kind === "video");
-      if (videoSender) {
-        await videoSender.replaceTrack(newTrack);
-      } else {
-        console.warn("[call-service] No video sender found on peer connection");
-      }
-    }
-    // Same for a camera turned off while replaceTrack ran (TS4).
-    newTrack.enabled = !call.isLocalVideoMuted();
-
-    // 3. Swap track in local MediaStream so UI reflects new device
+    unadopted = track;
     const localStream = call.localUsermediaStream;
-    if (localStream) {
-      const oldTrack = localStream.getVideoTracks()[0];
-      if (oldTrack) {
-        localStream.removeTrack(oldTrack);
-        oldTrack.stop();
-      }
-      localStream.addTrack(newTrack);
-    }
+    if (!ownsLiveCamera(call) || !localStream) return;
 
-    // 4. Sync mediaHandler's stored ID
-    const client = getClient();
-    const mediaHandler = client?.getMediaHandler?.();
+    track.enabled = !call.isLocalVideoMuted();
+    const sender = pc.getSenders().find(candidate => candidate.track?.kind === "video");
+    if (sender) await sender.replaceTrack(track);
+    else console.warn("[call-service] No video sender found on peer connection");
+    if (!ownsLiveCamera(call)) return;
+
+    // A mute pressed during replaceTrack disabled the old track.
+    track.enabled = !call.isLocalVideoMuted();
+    const oldTrack = localStream.getVideoTracks()[0];
+    if (oldTrack) {
+      localStream.removeTrack(oldTrack);
+      oldTrack.stop();
+    }
+    localStream.addTrack(track);
+    unadopted = undefined;
+    const mediaHandler = getClient()?.getMediaHandler?.();
     if (mediaHandler?.restoreMediaSettings) {
-      const savedAudio = localStorage.getItem("bastyon_call_audio_device") ?? "";
-      mediaHandler.restoreMediaSettings(savedAudio, deviceId);
+      mediaHandler.restoreMediaSettings(localStorage.getItem("bastyon_call_audio_device") ?? "", deviceId);
     }
-
     updateFeeds(call);
   } catch (e) {
     console.error("[call-service] setVideoDevice error:", e);
+  } finally {
+    unadopted?.stop();
   }
 }
 
 /** Called from native CallActivity video toggle — triggers SDK renegotiation */
 export async function setLocalVideoMuted(muted: boolean) {
-  const callStore = useCallStore();
-  const call = callStore.matrixCall as MatrixCall | null;
-  if (!call) return;
-  try {
-    await call.setLocalVideoMuted(muted);
-    callStore.videoMuted = muted;
-    if (!muted && callStore.activeCall?.type === "voice") {
-      callStore.setActiveCall({ ...callStore.activeCall, type: "video" });
-    }
-    updateFeeds(call);
-  } catch (e) {
-    console.error("[call-service] setLocalVideoMuted error:", e);
-  }
+  const call = useCallStore().matrixCall as MatrixCall | null;
+  if (call) return changeCameraMute(call, muted, false);
 }

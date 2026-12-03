@@ -501,7 +501,7 @@ var pSDK = function ({ app, api, actions }) {
                             reject(e)
                         }
                         else{
-                            resolve(r)
+                            resolve(r.concat(dbr))
                         }
                     }).catch(e2 => {
                         console.error(e2)
@@ -605,6 +605,7 @@ var pSDK = function ({ app, api, actions }) {
                     else{
                         if (r && r.key){
                             baddata[key][r.key] = true
+                            if (r.verifiedMissing) filtered.push(r)
                         }
                         
                     }
@@ -642,7 +643,9 @@ var pSDK = function ({ app, api, actions }) {
             temp[key][k] = promise
         })
 
+        var verifiedMissing = new Set()
         return Promise.all(_.map([promise].concat(_.toArray(loading)))).catch(e => {
+            if (p.requireVerified) throw e
 
             return null
         }).then((rpack) => {
@@ -650,12 +653,18 @@ var pSDK = function ({ app, api, actions }) {
             _.each(rpack, (result) => {
                 if (result) {
                     _.each(result, (r) => {
-                        loaded[r.key] = r.data
+                        if (r.verifiedMissing) verifiedMissing.add(r.key)
+                        else loaded[r.key] = r.data
                     })
                 }
             })
 
         }).then(() => {
+            // A shared full-profile request can resolve with an empty offline
+            // fallback. Verify the result of this request, including explicit misses.
+            if (p.requireVerified && keys.some(k => !loaded[k] && !verifiedMissing.has(k))) {
+                throw new Error('Participant profile lookup incomplete')
+            }
             return loaded
         })
     }
@@ -799,6 +808,7 @@ var pSDK = function ({ app, api, actions }) {
 
     self.userInfo = {
         keys: ['userInfoFull', 'userInfoLight'],
+        supportsVerifiedProfiles: true,
 
         /** Last getuserprofile rows before cleanData (numeric id, k/keys, …). Keyed by address from RPC. */
         _rawProfileByAddress: {},
@@ -819,7 +829,7 @@ var pSDK = function ({ app, api, actions }) {
 
                 try {
 
-                    c.name = clearStringXss(decodeURIComponent(c.name || ''));
+                    c.name = clearStringXss(trydecode(c.name || ''));
                     c.i = checkIfAllowedImageApply(clearStringXss(trydecode(c.i || '')));
                     c.s = clearStringXss(trydecode(c.s || ''));
                     c.l = clearStringXss(trydecode(c.l || ''));
@@ -839,7 +849,7 @@ var pSDK = function ({ app, api, actions }) {
             }), c => c)
         },
 
-        load: function (addresses, light, update) {
+        load: function (addresses, light, update, requireVerified) {
 
             return loadList(light ? 'userInfoLight' : 'userInfoFull', addresses, (addresses) => {
 
@@ -856,18 +866,18 @@ var pSDK = function ({ app, api, actions }) {
                 return api.rpc('getuserprofile', parameters).then((data) => {
 
                     var self = this;
-                    if (data && _.isArray(data)) {
-                        _.each(data, function (row) {
-                            if (row && row.address) {
-                                self._rawProfileByAddress[row.address] = _.clone(row);
-                            }
-                        });
+                    if (!Array.isArray(data) || data.some(row => !row || typeof row.address !== 'string' || !row.address)) {
+                        throw new Error('Invalid getuserprofile response')
                     }
+                    _.each(data, function (row) {
+                        self._rawProfileByAddress[row.address] = _.clone(row);
+                    });
 
-                    data = this.cleanData(data)
+                    var cleaned = this.cleanData(data)
+                    if (cleaned.length !== data.length) throw new Error('Could not read participant profile')
 
                     return _.map(addresses, (address) => {
-                        var info = _.find(data, (row) => { return row.address == address })
+                        var info = _.find(cleaned, (row) => { return row.address == address })
                         // Never cache empty-name profiles (pre-registration / miss).
                         // Treat as cache miss so the next load hits the network.
                         if (info && !(info.name || info.n)) {
@@ -875,7 +885,8 @@ var pSDK = function ({ app, api, actions }) {
                         }
                         return {
                             key: address,
-                            data: info
+                            data: info,
+                            verifiedMissing: !info
                         }
                     })
 
@@ -883,6 +894,7 @@ var pSDK = function ({ app, api, actions }) {
 
             }, {
                 queue: light ? true : false,
+                requireVerified,
                 update,
                 indexedDb: light ? 'userInfoLight' : 'userInfoFull',
                 fallbackIndexedDB: !light ? 'userInfoFullFB' : null,

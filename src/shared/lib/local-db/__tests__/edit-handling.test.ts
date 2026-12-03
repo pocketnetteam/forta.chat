@@ -22,6 +22,7 @@ function makeMsg(overrides: Partial<LocalMessage> = {}): LocalMessage {
     clientId: overrides.clientId ?? `cli_${Math.random().toString(36).slice(2)}`,
     roomId: overrides.roomId ?? ROOM_ID,
     senderId: overrides.senderId ?? "user1",
+    senderMatrixId: "@user1:server",
     content: overrides.content ?? "hello",
     timestamp: overrides.timestamp ?? Date.now(),
     type: overrides.type ?? MessageType.text,
@@ -164,7 +165,7 @@ describe("edit-handling", () => {
       await db.messages.add(msg);
 
       await eventWriter.writeEdit(ROOM_ID, {
-        senderId: "user1",
+        senderMatrixId: "@user1:server",
         targetEventId: "$msg1",
         newContent: "edited text",
       });
@@ -190,7 +191,7 @@ describe("edit-handling", () => {
       await db.messages.add(msg2);
 
       await eventWriter.writeEdit(ROOM_ID, {
-        senderId: "user1",
+        senderMatrixId: "@user1:server",
         targetEventId: "$msg1",
         newContent: "edited older",
       });
@@ -210,7 +211,7 @@ describe("edit-handling", () => {
 
       // Edit arrives before base message
       await eventWriter.writeEdit(ROOM_ID, {
-        senderId: "user1",
+        senderMatrixId: "@user1:server",
         targetEventId: "$future_msg",
         newContent: "edited before arrival",
       });
@@ -229,7 +230,7 @@ describe("edit-handling", () => {
 
       // 1. Edit arrives first
       await eventWriter.writeEdit(ROOM_ID, {
-        senderId: "user1",
+        senderMatrixId: "@user1:server",
         targetEventId: "$future_msg",
         newContent: "edited text",
       });
@@ -239,6 +240,7 @@ describe("edit-handling", () => {
         eventId: "$future_msg",
         roomId: ROOM_ID,
         senderId: "user1",
+        senderMatrixId: "@user1:server",
         content: "original",
         timestamp: Date.now(),
         type: MessageType.text,
@@ -259,10 +261,86 @@ describe("edit-handling", () => {
   // of another room found by its event id.
   // -------------------------------------------------------------------------
   describe("EventWriter.writeEdit — only the author, in the target's room", () => {
+    it.each<[string, boolean]>([
+      ["@user1:legacy.example", true],
+      ["@user1:other.example", false],
+      ["user1", false],
+      ["", false],
+    ])("checks %s against the original full Matrix sender", async (senderMatrixId, accepted) => {
+      await db.messages.add(makeMsg({ eventId: "$original", senderMatrixId: "@user1:legacy.example" }));
+      const applied = await eventWriter.writeEdit(ROOM_ID, {
+        senderMatrixId, targetEventId: "$original", newContent: "revision",
+      });
+      expect(applied).toBe(accepted);
+      expect((await msgRepo.getByEventId("$original"))?.content).toBe(accepted ? "revision" : "hello");
+    });
+
+    it("defers a legacy row without author evidence until its original is read again", async () => {
+      await db.messages.add(makeMsg({ eventId: "$old", senderMatrixId: undefined }));
+      const edit = { senderMatrixId: "@user1:old.example", targetEventId: "$old", newContent: "revision" };
+      expect(await eventWriter.writeEdit(ROOM_ID, edit)).toBe(false);
+      expect((await msgRepo.getByEventId("$old"))?.content).toBe("hello");
+
+      await eventWriter.writeMessages([{
+        eventId: "$old", roomId: ROOM_ID, senderId: "user1", senderMatrixId: "@user1:old.example",
+        content: "hello", timestamp: Date.now(), type: MessageType.text,
+      }]);
+      const row = await msgRepo.getByEventId("$old");
+      expect(row?.senderMatrixId).toBe("@user1:old.example");
+      expect(row?.content).toBe("revision");
+    });
+
+    it.each<[string, string, boolean]>([
+      ["$old", ROOM_ID, true], ["$other", ROOM_ID, false], ["$old", "!else:s", false],
+    ])("uses the retained raw event for the matching legacy row only", async (event_id, room_id, accepted) => {
+      await db.messages.add(makeMsg({
+        eventId: "$old", senderMatrixId: undefined,
+        encryptedBody: JSON.stringify({ event_id, room_id, sender: "@user1:historic" }),
+      }));
+      expect(await eventWriter.writeEdit(ROOM_ID, {
+        senderMatrixId: "@user1:historic", targetEventId: "$old", newContent: "revision",
+      })).toBe(accepted);
+    });
+
+    it("rejects conflicting original sender evidence", async () => {
+      await db.messages.add(makeMsg({ eventId: "$old", senderMatrixId: "@user1:first" }));
+      expect(await eventWriter.writeEdit(ROOM_ID, {
+        senderMatrixId: "@user1:second", targetEventId: "$old", newContent: "revision",
+      }, "@user1:second")).toBe(false);
+      expect((await msgRepo.getByEventId("$old"))?.content).toBe("hello");
+    });
+
+    it.each(["single", "bulk"])("keeps a legacy row in another room isolated during %s repair", async (mode) => {
+      const row = makeMsg({
+        roomId: "!other:s", eventId: "$original", clientId: "srv_$original",
+        content: "[encrypted]", decryptionStatus: "pending", senderMatrixId: undefined,
+      });
+      const rowId = await db.messages.add(row);
+      const incoming = {
+        eventId: "$original", roomId: ROOM_ID, senderId: "user1", senderMatrixId: "@user1:server",
+        content: "plaintext", timestamp: Date.now(), type: MessageType.text,
+      };
+      if (mode === "single") await eventWriter.writeMessage(incoming, "me", null);
+      else await eventWriter.writeMessages([incoming]);
+      expect(await db.messages.get(rowId)).toMatchObject({ roomId: "!other:s", content: "[encrypted]", decryptionStatus: "pending" });
+      expect((await db.messages.get(rowId))?.senderMatrixId).toBeUndefined();
+      expect(await db.messages.where("eventId").equals("$original").count()).toBe(2);
+    });
+
+    it("preserves the latest edit in the message and room preview", async () => {
+      await db.rooms.add(makeRoom({ lastMessageEventId: "$ordered", lastMessagePreview: "latest" }));
+      await db.messages.add(makeMsg({ eventId: "$ordered", content: "latest", lastEditTs: 30 }));
+      await eventWriter.writeEdit(ROOM_ID, {
+        senderMatrixId: "@user1:server", targetEventId: "$ordered", newContent: "earlier", editTs: 20,
+      });
+      expect((await msgRepo.getByEventId("$ordered"))?.content).toBe("latest");
+      expect((await roomRepo.getRoom(ROOM_ID))?.lastMessagePreview).toBe("latest");
+    });
+
     it("ignores an edit from another sender", async () => {
       await db.messages.add(makeMsg({ eventId: "$theirs", senderId: "user1", content: "original" }));
 
-      await eventWriter.writeEdit(ROOM_ID, { senderId: "user2", targetEventId: "$theirs", newContent: "forged" });
+      await eventWriter.writeEdit(ROOM_ID, { senderMatrixId: "@user2:server", targetEventId: "$theirs", newContent: "forged" });
 
       const stored = await db.messages.where("eventId").equals("$theirs").first();
       expect(stored!.content).toBe("original");
@@ -272,7 +350,7 @@ describe("edit-handling", () => {
     it("ignores an edit sent in another room", async () => {
       await db.messages.add(makeMsg({ eventId: "$elsewhere", roomId: "!other:server", senderId: "user1", content: "original" }));
 
-      await eventWriter.writeEdit(ROOM_ID, { senderId: "user1", targetEventId: "$elsewhere", newContent: "forged" });
+      await eventWriter.writeEdit(ROOM_ID, { senderMatrixId: "@user1:server", targetEventId: "$elsewhere", newContent: "forged" });
 
       const stored = await db.messages.where("eventId").equals("$elsewhere").first();
       expect(stored!.content).toBe("original");
@@ -280,10 +358,10 @@ describe("edit-handling", () => {
 
     it("drops a stashed edit from another sender when its target lands", async () => {
       await db.rooms.add(makeRoom());
-      await eventWriter.writeEdit(ROOM_ID, { senderId: "user2", targetEventId: "$later", newContent: "forged" });
+      await eventWriter.writeEdit(ROOM_ID, { senderMatrixId: "@user2:server", targetEventId: "$later", newContent: "forged" });
 
       await eventWriter.writeMessage(
-        { eventId: "$later", roomId: ROOM_ID, senderId: "user1", content: "original", timestamp: Date.now(), type: MessageType.text },
+        { eventId: "$later", roomId: ROOM_ID, senderId: "user1", senderMatrixId: "@user1:server", content: "original", timestamp: Date.now(), type: MessageType.text },
         "me",
         null,
       );
@@ -294,11 +372,11 @@ describe("edit-handling", () => {
 
     it("a forged stashed edit does not push out the author's stashed edit", async () => {
       await db.rooms.add(makeRoom());
-      await eventWriter.writeEdit(ROOM_ID, { senderId: "user1", targetEventId: "$both", newContent: "author's edit" });
-      await eventWriter.writeEdit(ROOM_ID, { senderId: "user2", targetEventId: "$both", newContent: "forged" });
+      await eventWriter.writeEdit(ROOM_ID, { senderMatrixId: "@user1:server", targetEventId: "$both", newContent: "author's edit" });
+      await eventWriter.writeEdit(ROOM_ID, { senderMatrixId: "@user2:server", targetEventId: "$both", newContent: "forged" });
 
       await eventWriter.writeMessage(
-        { eventId: "$both", roomId: ROOM_ID, senderId: "user1", content: "original", timestamp: Date.now(), type: MessageType.text },
+        { eventId: "$both", roomId: ROOM_ID, senderId: "user1", senderMatrixId: "@user1:server", content: "original", timestamp: Date.now(), type: MessageType.text },
         "me",
         null,
       );
@@ -309,10 +387,10 @@ describe("edit-handling", () => {
 
     it("drops a stashed edit sent in another room when its target lands", async () => {
       await db.rooms.add(makeRoom({ id: "!other:server" }));
-      await eventWriter.writeEdit(ROOM_ID, { senderId: "user1", targetEventId: "$later2", newContent: "forged" });
+      await eventWriter.writeEdit(ROOM_ID, { senderMatrixId: "@user1:server", targetEventId: "$later2", newContent: "forged" });
 
       await eventWriter.writeMessage(
-        { eventId: "$later2", roomId: "!other:server", senderId: "user1", content: "original", timestamp: Date.now(), type: MessageType.text },
+        { eventId: "$later2", roomId: "!other:server", senderId: "user1", senderMatrixId: "@user1:server", content: "original", timestamp: Date.now(), type: MessageType.text },
         "me",
         null,
       );
@@ -331,7 +409,7 @@ describe("edit-handling", () => {
       await db.messages.add(msg);
 
       await eventWriter.writeEdit(ROOM_ID, {
-        senderId: "user1",
+        senderMatrixId: "@user1:server",
         targetEventId: "$msg1",
         newContent: "edited",
       });

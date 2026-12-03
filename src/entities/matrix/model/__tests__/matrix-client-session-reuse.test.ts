@@ -61,6 +61,8 @@ vi.mock("matrix-js-sdk-bastyon/lib/browser-index.js", () => ({
     fromJson: (userId: string, filterId: string, definition: unknown) => ({ userId, filterId, definition }),
   },
   MatrixError: class MatrixError extends Error {},
+  // init() builds a per-room send scheduler (send-transport.ts).
+  MatrixScheduler: Object.assign(class MatrixScheduler {}, { RETRY_BACKOFF_RATELIMIT: () => -1 }),
 }));
 
 vi.mock("@/shared/lib/matrix/chat-storage", () => ({

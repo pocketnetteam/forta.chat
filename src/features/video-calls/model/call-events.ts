@@ -365,7 +365,9 @@ export function wireCallEvents(call: MatrixCall, direction: "outgoing" | "incomi
     queueMicrotask(() => {
       if (!errorEnding || call.callHasEnded?.() === true) return;
       errorEnding = false;
-      if (code === CallErrorCode.NoUserMedia && call.state === SDKCallState.Connected) {
+      const cameraUpgrade = call.state === SDKCallState.Connected ||
+        (connectedOnce && call.state === SDKCallState.Connecting);
+      if (code === CallErrorCode.NoUserMedia && cameraUpgrade) {
         useToast().toast(tRaw("call.error.cameraUnavailable"), "error", 4000);
         return;
       }

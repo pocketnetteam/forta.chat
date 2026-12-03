@@ -24,21 +24,6 @@ import { SyncEngine } from "../sync-engine";
 import type { PendingOperation, LocalMessage, LocalRoom, LocalAttachment } from "../schema";
 import { disposeSyncEngineHarness } from "./sync-engine-test-helpers";
 
-// Lets one test fire the media-upload deadline at once instead of after 4 min.
-const timeoutControl = vi.hoisted(() => ({ forceUploadTimeout: false }));
-vi.mock("@/shared/lib/with-timeout", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/shared/lib/with-timeout")>();
-  return {
-    withTimeout: <T,>(promise: Promise<T>, ms: number, label: string): Promise<T> => {
-      if (timeoutControl.forceUploadTimeout && label === "Media upload") {
-        promise.catch(() => {});
-        return Promise.reject(new Error(`${label} timed out after ${ms}ms`));
-      }
-      return actual.withTimeout(promise, ms, label);
-    },
-  };
-});
-
 // --- Mocks -------------------------------------------------------------------
 
 const mockMatrix = {
@@ -71,6 +56,16 @@ const mockMatrix = {
 vi.mock("@/entities/matrix", () => ({
   getMatrixClientService: () => mockMatrix,
 }));
+
+// Short upload deadline so the stalled-upload test runs in real time.
+const uploadDeadline = vi.hoisted(() => ({ ms: 0 }));
+vi.mock("../media-upload-deadline", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../media-upload-deadline")>();
+  return {
+    ...actual,
+    mediaUploadTimeoutMs: (size: number) => uploadDeadline.ms || actual.mediaUploadTimeoutMs(size),
+  };
+});
 
 // --- Test DB -----------------------------------------------------------------
 
@@ -212,24 +207,170 @@ describe("SyncEngine.syncSendFile — upload retry (WEE-50)", () => {
     expect(h.messageRepo.confirmMediaSent).toHaveBeenCalledTimes(1);
   });
 
-  // Regression: the deadline rejected but the upload went on in the
-  // background, and its progress writes landed on a failed message.
-  it("aborts the upload when the media-upload deadline fires", async () => {
-    h = makeHarness(`upload-timeout-${Date.now()}-${Math.random()}`);
+  it("reuses the finished upload when only the send-event step failed", async () => {
+    // Regression: every queue retry encrypted and uploaded the whole file
+    // again, even when the upload had succeeded and only the event PUT timed
+    // out — on a slow link the retries never got past the upload.
+    h = makeHarness(`upload-reuse-${Date.now()}-${Math.random()}`);
     await h.db.open();
-    let seen: AbortSignal | undefined;
-    mockMatrix.uploadContent.mockImplementation((_blob: Blob, _p?: unknown, signal?: AbortSignal) => {
-      seen = signal;
-      return new Promise<string>(() => {});
-    });
-    timeoutControl.forceUploadTimeout = true;
+
+    mockMatrix.uploadContent.mockResolvedValue("https://server/_matrix/media/r0/download/server/once");
+    mockMatrix.sendEncryptedText
+      .mockRejectedValueOnce(new Error("Send event timed out after 15000ms"))
+      .mockResolvedValue("$sent");
+
+    const attachmentId = await seedAttachment(h.db);
+    await seedFileOp(h.db, "cli_reuse", attachmentId);
+
+    await h.engine.processQueue();
+    await waitForProcessed(h.db);
+
+    expect(mockMatrix.uploadContent).toHaveBeenCalledTimes(1);
+    expect(mockMatrix.sendEncryptedText).toHaveBeenCalledTimes(2);
+    const urls = mockMatrix.sendEncryptedText.mock.calls.map(
+      ([, content]) => (content as { url: string }).url,
+    );
+    expect(urls).toEqual([
+      "https://server/_matrix/media/r0/download/server/once",
+      "https://server/_matrix/media/r0/download/server/once",
+    ]);
+    expect(h.messageRepo.confirmMediaSent).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not spend a retry while the SDK is still sending the same txnId", async () => {
+    // Regression: an SDK rate-limit wait kept the event "sending"; every
+    // SyncEngine retry hit it, burned the budget and showed a false failed
+    // badge on a message the SDK then delivered.
+    h = makeHarness(`in-flight-${Date.now()}-${Math.random()}`);
+    await h.db.open();
+
+    mockMatrix.uploadContent.mockResolvedValue("https://server/_matrix/media/r0/download/server/x");
+    const inFlight = Object.assign(new Error("earlier attempt is sending"), { name: "SendInFlightError" });
+    mockMatrix.sendEncryptedText.mockRejectedValueOnce(inFlight).mockResolvedValue("$sent");
+
+    const attachmentId = await seedAttachment(h.db);
+    await h.db.pendingOps.add({
+      type: "send_file",
+      roomId: "!room:server",
+      payload: { fileName: "photo.jpg", mimeType: "image/jpeg", msgtype: "m.image", attachmentId },
+      status: "pending",
+      retries: 0,
+      // One real failure would already mark it failed.
+      maxRetries: 1,
+      createdAt: Date.now(),
+      clientId: "cli_in_flight",
+      nextAttemptAt: 0,
+    } as PendingOperation);
+
+    await h.engine.processQueue();
+    await waitForProcessed(h.db);
+
+    expect(mockMatrix.sendEncryptedText).toHaveBeenCalledTimes(2);
+    expect(h.messageRepo.confirmMediaSent).toHaveBeenCalledTimes(1);
+    expect(h.messageRepo.updateStatus).not.toHaveBeenCalledWith(expect.anything(), "failed");
+  });
+
+  it("uploads again when the earlier attempt did not finish the upload", async () => {
+    h = makeHarness(`upload-unfinished-${Date.now()}-${Math.random()}`);
+    await h.db.open();
+
+    mockMatrix.uploadContent.mockResolvedValue("https://server/_matrix/media/r0/download/server/fresh");
+    const attachmentId = await seedAttachment(h.db);
+    // A crash mid-upload leaves the attachment "uploading" without a URL.
+    await h.db.attachments.update(attachmentId, { status: "uploading" });
+    await seedFileOp(h.db, "cli_unfinished", attachmentId);
+
+    await h.engine.processQueue();
+    await waitForProcessed(h.db);
+
+    expect(mockMatrix.uploadContent).toHaveBeenCalledTimes(1);
+    const [, content] = mockMatrix.sendEncryptedText.mock.calls[0];
+    expect((content as { url: string }).url).toBe(
+      "https://server/_matrix/media/r0/download/server/fresh",
+    );
+  });
+
+  it("cancels a stalled upload when its deadline passes", async () => {
+    // Regression: the deadline only stopped waiting; the XHR kept uploading
+    // and the retry started a second copy of the file beside it.
+    h = makeHarness(`upload-deadline-${Date.now()}-${Math.random()}`);
+    await h.db.open();
+    uploadDeadline.ms = 300;
+
+    const signals: AbortSignal[] = [];
+    mockMatrix.uploadContent.mockImplementation(
+      (_blob, _progress, signal) =>
+        new Promise<string>((_, reject) => {
+          signals.push(signal!);
+          signal!.addEventListener("abort", () => reject(new DOMException("Upload cancelled", "AbortError")));
+        }),
+    );
+
+    const attachmentId = await seedAttachment(h.db);
+    await h.db.pendingOps.add({
+      type: "send_file",
+      roomId: "!room:server",
+      payload: { fileName: "photo.jpg", mimeType: "image/jpeg", msgtype: "m.image", attachmentId },
+      status: "pending",
+      retries: 0,
+      maxRetries: 1,
+      createdAt: Date.now(),
+      clientId: "cli_deadline",
+      nextAttemptAt: 0,
+    } as PendingOperation);
+
     try {
-      const attachmentId = await seedAttachment(h.db);
-      await seedFileOp(h.db, "cli_deadline", attachmentId);
       await h.engine.processQueue();
-      await vi.waitFor(() => expect(seen?.aborted).toBe(true), { timeout: 3000 });
+      await vi.waitFor(async () => {
+        const op = await h.db.pendingOps.where("clientId").equals("cli_deadline").first();
+        expect(op?.status).toBe("failed");
+      }, { timeout: 5_000 });
+
+      expect(signals).toHaveLength(1);
+      expect(signals[0].aborted).toBe(true);
+      const op = await h.db.pendingOps.where("clientId").equals("cli_deadline").first();
+      expect(op?.errorMessage).toContain("Media upload timed out after 300ms");
     } finally {
-      timeoutControl.forceUploadTimeout = false;
+      uploadDeadline.ms = 0;
+    }
+  });
+
+  it("renews the claim lease while a long upload runs", async () => {
+    // A large file may upload for longer than the 6-minute claim lease; the
+    // watchdog of another tab must not hand the op out again meanwhile.
+    h = makeHarness(`upload-lease-${Date.now()}-${Math.random()}`);
+    await h.db.open();
+    // Only intervals are faked: Dexie and the engine's timeouts stay real.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+
+    let release!: (url: string) => void;
+    let started!: () => void;
+    const uploadStarted = new Promise<void>((r) => { started = r; });
+    mockMatrix.uploadContent.mockImplementation(
+      () => new Promise<string>((resolve) => { release = resolve; started(); }),
+    );
+
+    const attachmentId = await seedAttachment(h.db);
+    await seedFileOp(h.db, "cli_lease", attachmentId);
+
+    try {
+      await h.engine.processQueue();
+      await uploadStarted;
+      const claimed = (await h.db.pendingOps.where("clientId").equals("cli_lease").first())!;
+      expect(claimed.status).toBe("syncing");
+
+      await new Promise((r) => setTimeout(r, 5));
+      vi.advanceTimersByTime(60_000);
+      await vi.waitFor(async () => {
+        const op = await h.db.pendingOps.where("clientId").equals("cli_lease").first();
+        expect(op!.lastAttemptAt!).toBeGreaterThan(claimed.lastAttemptAt!);
+      });
+
+      release("https://server/_matrix/media/r0/download/server/lease");
+      await waitForProcessed(h.db);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
     }
   });
 

@@ -9,6 +9,7 @@ import { describe, it, expect, vi } from 'vitest';
 type Handler = (payload: Record<string, unknown>) => void;
 
 async function setup() {
+  const confirmLocalVideoState = vi.fn().mockResolvedValue(undefined);
   const added: Array<{ event: string; handler: Handler }> = [];
   const addListener = vi.fn((event: string, handler: Handler) => {
     added.push({ event, handler });
@@ -35,7 +36,7 @@ async function setup() {
     currentPlatform: 'android' as const,
   }));
   vi.doMock('@/shared/lib/native-webrtc/native-webrtc-bridge', () => ({
-    NativeWebRTC: { addListener },
+    NativeWebRTC: { addListener, confirmLocalVideoState },
   }));
   vi.doMock('@/entities/call', () => ({
     useCallStore: () => ({ matrixCall: null }),
@@ -44,7 +45,7 @@ async function setup() {
     getMatrixClientService: () => ({ client: { callEventHandler: { calls: new Map() }, getRooms: () => [] } }),
   }));
   const { nativeCallBridge } = await import('./native-call-bridge');
-  return { nativeCallBridge, added };
+  return { nativeCallBridge, added, confirmLocalVideoState };
 }
 
 function service() {
@@ -53,7 +54,7 @@ function service() {
     rejectCall: vi.fn(),
     hangup: vi.fn(),
     setLocalVideoMuted: vi.fn(),
-    currentCall: () => ({ callId: undefined }),
+    currentCall: () => ({ callId: 'active' }),
   };
 }
 
@@ -74,10 +75,24 @@ describe('nativeCallBridge.wire() called again', () => {
     await nativeCallBridge.wire(first);
     await nativeCallBridge.wire(second);
     added.filter((a) => a.event === 'onNativeHangup').forEach((a) => a.handler({}));
-    added.filter((a) => a.event === 'onNativeVideoToggle').forEach((a) => a.handler({ enabled: true }));
+    added.filter((a) => a.event === 'onNativeVideoToggle').forEach((a) => a.handler({ enabled: true, callId: 'active', requestId: 1 }));
     expect(second.hangup).toHaveBeenCalledTimes(1);
     expect(second.setLocalVideoMuted).toHaveBeenCalledTimes(1);
     expect(first.hangup).not.toHaveBeenCalled();
+  });
+
+  it('confirms actual camera state and ignores commands from an earlier call', async () => {
+    const { nativeCallBridge, added, confirmLocalVideoState } = await setup();
+    const svc = service();
+    svc.setLocalVideoMuted.mockResolvedValue(true);
+    await nativeCallBridge.wire(svc);
+    const toggle = added.find(a => a.event === 'onNativeVideoToggle')!.handler;
+    await toggle({ enabled: true, callId: 'ended', requestId: 1 });
+    await toggle({ enabled: true, callId: 'active', requestId: 2 });
+    expect(svc.setLocalVideoMuted).toHaveBeenCalledTimes(1);
+    expect(confirmLocalVideoState).toHaveBeenCalledExactlyOnceWith({
+      callId: 'active', requestId: 2, muted: true,
+    });
   });
 
   // Regression (Samsung 2026-10-05): Accept tapped just as the caller hung up

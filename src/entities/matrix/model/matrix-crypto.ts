@@ -359,6 +359,7 @@ export class Pcrypto {
     // received yet" apart from "the peer has no keys" — canBeEncrypt() is
     // false in both cases.
     let keysLoadState: KeysLoadState = "idle";
+    let recipientLookup: Promise<void> | undefined;
 
     const version = 2;
     // Bumped (10 -> 11) to invalidate any decrypted-plaintext entries cached
@@ -936,23 +937,21 @@ export class Pcrypto {
       },
 
       async ensureMembers(): Promise<void> {
-        // Rooms Pcrypto never encrypts need no recipients (same gate as prepare()).
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        if (((chat as any).getJoinedMemberCount?.() ?? 0) >= 50) return;
-        // fresh: a list possibly stale after a limited sync is reloaded first.
+        const joined = (chat as LazyMembersRoom).getJoinedMemberCount?.() ?? 0;
+        if (joined >= 50 || pcrypto.getIsChatPublic?.(chat)) return;
         await ensureRoomMembers(chat as LazyMembersRoom, { fresh: true });
-        // Local recompute from room state — members may also have arrived
-        // through sync or another caller since the last prepare(). Again after
-        // each key load: a member who joined while it ran was left out of the
-        // recipients (review 2026-10-08, H3). Bounded, so a room whose
-        // membership churns faster than three loads sends with what it has.
-        for (let pass = 0; pass < 3; pass++) {
-          const before = Object.keys(users).sort().join(",");
+        for (let pass = 0; ; pass++) {
           getusershistory();
-          if (Object.keys(users).sort().join(",") === before) return;
-          await getusersinfo(forcedRefreshesInFlight > 0);
-          // canBeEncrypt() reads usersinfo: after a failed request it still
-          // holds the old participants and would encrypt without the new ones.
+          const ids = Object.keys(users);
+          // Each resolved profile has an entry, including accounts without keys.
+          // The member list itself changes before the async profile lookup finishes.
+          if (keysLoadState === "loaded" && ids.length === Object.keys(usersinfo).length &&
+            ids.every(id => Object.prototype.hasOwnProperty.call(usersinfo, id))) return;
+          if (pass === 3) throw new Error("participant keys not loaded");
+          recipientLookup ??= getusersinfo(forcedRefreshesInFlight > 0).finally(() => {
+            recipientLookup = undefined;
+          });
+          await recipientLookup;
           if (keysLoadState === "failed") throw new Error("participant keys not loaded");
         }
       },

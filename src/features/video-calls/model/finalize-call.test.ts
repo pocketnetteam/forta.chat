@@ -445,4 +445,3 @@ describe("waitForFinalizeSettled — the dial path waits for the previous call",
     expect(settled).toBe(false);
   });
 });
-

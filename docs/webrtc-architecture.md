@@ -922,52 +922,11 @@ async function handleIncomingCall(matrixCall: MatrixCall) {
 }
 ```
 
-### Пример 3: Toggle камеры с восстановлением устройства
+### Camera upgrades during a voice call
 
-```typescript
-async function toggleCamera() {
-    const call = callStore.matrixCall as MatrixCall | null;
-    if (!call) return;
+The toggle in [call-media.ts](../src/features/video-calls/model/call-media.ts) awaits the SDK's actual muted state. A failed camera start leaves the existing voice call available and allows another attempt. The Android screen matches the result to the call and request that initiated it. Native Camera2 confirms a new capture after its first frame. When capture finishes after hangup, the SDK stops the late tracks.
 
-    // Защита от повторных вызовов
-    if (toggleCameraLock) {
-        console.warn("[call-service] toggleCamera already in progress");
-        return;
-    }
-    toggleCameraLock = true;
-
-    try {
-        const wantMuted = !callStore.videoMuted;
-        console.log("[call-service] toggleCamera → %s", wantMuted ? "off" : "on");
-
-        // SDK управляет track.enabled и может запросить новый stream
-        await call.setLocalVideoMuted(wantMuted);
-        callStore.videoMuted = wantMuted;
-
-        // Апгрейд voice → video если включаем камеру
-        if (!wantMuted && callStore.activeCall?.type === "voice") {
-            callStore.setActiveCall({ ...callStore.activeCall, type: "video" });
-        }
-        updateFeeds(call);
-
-        // При включении камеры SDK может выбрать не то устройство
-        // Восстанавливаем сохранённое
-        if (!wantMuted) {
-            const savedVideo = localStorage.getItem("bastyon_call_video_device") ?? "";
-            if (savedVideo) {
-                const newTrack = call.localUsermediaStream?.getVideoTracks()[0];
-                const currentId = newTrack?.getSettings()?.deviceId ?? "";
-                if (currentId && currentId !== savedVideo) {
-                    console.log("[call-service] toggleCamera: re-applying saved video device");
-                    await setVideoDevice(savedVideo);
-                }
-            }
-        }
-    } finally {
-        toggleCameraLock = false;
-    }
-}
-```
+The room transport preserves the SDK's call-signalling policy when audio is upgraded to video. The short deadline for sending chat messages still applies to chat. An HTTP acknowledgement and the peer's SDP answer can arrive in either order. The SDK regression tests cover this independently of camera acquisition.
 
 ---
 

@@ -107,13 +107,10 @@ describe("SyncEngine.setOnline — retryAllFailed on transition to online", () =
     engine.setOnline(false);
     engine.setOnline(true);
 
-    // Allow one microtask tick for processQueue() to start and mutate
-    await new Promise((r) => setTimeout(r, 0));
-
-    const all = await db.pendingOps.toArray();
-    // All previously-failed ops MUST be back to pending (or in-flight "syncing"),
-    // NOT still "failed". The user should not have to tap Retry manually.
-    const stillFailed = all.filter((op) => op.status === "failed");
-    expect(stillFailed).toHaveLength(0);
+    // The reconnect handler starts an IndexedDB retry asynchronously.
+    await vi.waitFor(async () => {
+      const remaining = await db.pendingOps.where("status").equals("failed").count();
+      expect(remaining).toBe(0);
+    });
   });
 });
