@@ -1,0 +1,120 @@
+import { describe, it, expect, vi, afterEach } from "vitest";
+import {
+  SEND_EVENT_NETWORK_TIMEOUT_MS,
+  createSendTimeoutFetch,
+  isEventSendRequest,
+  queueMessagesPerRoom,
+  retryRateLimitOnly,
+} from "./send-transport";
+
+const SEND_URL = "https://matrix.example/_matrix/client/v3/rooms/!r%3Aexample/send/m.room.message/cli_1";
+
+/** A fetch that never answers until its signal aborts — a dead socket. */
+function hangingFetch() {
+  return vi.fn((_resource: RequestInfo | URL, init?: RequestInit) =>
+    new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () =>
+        reject(new DOMException("The operation was aborted.", "AbortError")),
+      );
+    }),
+  );
+}
+
+describe("isEventSendRequest", () => {
+  it("matches the event-send PUT only", () => {
+    expect(isEventSendRequest(new URL(SEND_URL), { method: "PUT" })).toBe(true);
+    expect(isEventSendRequest(SEND_URL, { method: "put" })).toBe(true);
+    expect(isEventSendRequest(SEND_URL, { method: "GET" })).toBe(false);
+    expect(
+      isEventSendRequest("https://matrix.example/_matrix/client/v3/rooms/!r/redact/%24ev/m1", { method: "PUT" }),
+    ).toBe(true);
+    expect(isEventSendRequest("https://matrix.example/_matrix/client/v3/sync?timeout=30000", {})).toBe(false);
+    expect(
+      isEventSendRequest("https://matrix.example/_matrix/client/v3/rooms/!r/state/m.room.name/", { method: "PUT" }),
+    ).toBe(false);
+  });
+});
+
+describe("createSendTimeoutFetch", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("rejects a hanging event send after the deadline and aborts the request", async () => {
+    vi.useFakeTimers();
+    const base = hangingFetch();
+    const timedFetch = createSendTimeoutFetch(base, 1_000);
+
+    const result = timedFetch(new URL(SEND_URL), { method: "PUT", body: "{}" });
+    const assertion = expect(result).rejects.toThrow("Send event timed out after 1000ms");
+    await vi.advanceTimersByTimeAsync(1_000);
+    await assertion;
+
+    const signal = base.mock.calls[0][1]?.signal;
+    expect(signal?.aborted).toBe(true);
+  });
+
+  it("does not time out an answered send", async () => {
+    vi.useFakeTimers();
+    const response = new Response("{}", { status: 200 });
+    const timedFetch = createSendTimeoutFetch(vi.fn(async () => response), 1_000);
+
+    await expect(timedFetch(SEND_URL, { method: "PUT" })).resolves.toBe(response);
+    await vi.advanceTimersByTimeAsync(5_000);
+  });
+
+  it("passes other requests through untouched, without a deadline", async () => {
+    const base = vi.fn(async () => new Response("{}"));
+    const timedFetch = createSendTimeoutFetch(base, 1);
+    const init = { method: "GET" };
+
+    await timedFetch("https://matrix.example/_matrix/client/v3/sync", init);
+
+    expect(base).toHaveBeenCalledWith("https://matrix.example/_matrix/client/v3/sync", init);
+  });
+
+  it("keeps an abort from the SDK an AbortError", async () => {
+    const base = hangingFetch();
+    const timedFetch = createSendTimeoutFetch(base, 60_000);
+    const sdkAbort = new AbortController();
+
+    const result = timedFetch(SEND_URL, { method: "PUT", signal: sdkAbort.signal });
+    sdkAbort.abort();
+
+    await expect(result).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("uses a deadline shorter than SyncEngine's 20 s send-event timeout", () => {
+    expect(SEND_EVENT_NETWORK_TIMEOUT_MS).toBeLessThan(20_000);
+  });
+});
+
+describe("queueMessagesPerRoom", () => {
+  const event = (type: string, roomId: string, association = false) => ({
+    getType: () => type,
+    getRoomId: () => roomId,
+    hasAssociation: () => association,
+  });
+
+  it("gives each room its own message queue", () => {
+    expect(queueMessagesPerRoom(event("m.room.message", "!a"))).toBe("message:!a");
+    expect(queueMessagesPerRoom(event("m.room.message", "!b"))).toBe("message:!b");
+    expect(queueMessagesPerRoom(event("m.reaction", "!a", true))).toBe("message:!a");
+  });
+
+  it("does not queue other events", () => {
+    expect(queueMessagesPerRoom(event("m.call.invite", "!a"))).toBeNull();
+  });
+});
+
+describe("retryRateLimitOnly", () => {
+  it("waits out a rate limit and gives up on anything else", () => {
+    const rateLimit = vi.fn(() => 3_000);
+    const retry = retryRateLimitOnly(rateLimit);
+
+    expect(retry(null, 1, { name: "M_LIMIT_EXCEEDED" })).toBe(3_000);
+    expect(retry(null, 1, { name: "ConnectionError" })).toBe(-1);
+    expect(retry(null, 1, { name: "M_UNKNOWN" })).toBe(-1);
+    expect(rateLimit).toHaveBeenCalledTimes(1);
+  });
+});
