@@ -41,6 +41,7 @@ export interface NativeWebRTCPlugin {
 
   startLocalMedia(options: { peerId?: string; hasVideo: boolean }): Promise<void>;
   setAudioEnabled(options: { enabled: boolean }): Promise<void>;
+  releaseLocalCamera(options: { peerId: string }): Promise<void>;
   setVideoEnabled(options: { enabled: boolean }): Promise<void>;
   switchCamera(): Promise<void>;
 

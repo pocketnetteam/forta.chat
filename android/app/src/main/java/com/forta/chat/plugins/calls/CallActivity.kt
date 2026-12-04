@@ -23,6 +23,7 @@ import android.util.Log
 import android.util.Rational
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.FrameLayout
@@ -225,11 +226,13 @@ class CallActivity : Activity(), SensorEventListener {
     }
 
     // Auto-hide controls
+    private data class RevealTap(val button: View, val x: Float, val y: Float, val upTime: Long)
+    private var revealTap: RevealTap? = null
+    private var consumeRepeat = false
+    private val actionButtons by lazy { listOf(btnMute, btnVideo, btnFlip, btnAudioRoute, btnHangup) }
+    private var controlsShown = true
     private val hideControlsRunnable = Runnable {
-        if (isConnected && callType == "video") {
-            topBar.animate().alpha(0f).setDuration(300).start()
-            controlsBar.animate().alpha(0f).setDuration(300).start()
-        }
+        if (isConnected && callType == "video") setControlsVisible(false)
     }
 
     // -----------------------------------------------------------------------
@@ -442,6 +445,7 @@ class CallActivity : Activity(), SensorEventListener {
         // SINGLE_TOP: JS launches the screen again once the call is answered.
         val id = intent.getStringExtra(EXTRA_CALL_ID).orEmpty()
         if (id.isNotEmpty() && id != shownCallId) {
+            revealTap = null
             setIntent(intent)
             shownCallId = id
             callType = intent.getStringExtra(EXTRA_CALL_TYPE) ?: "voice"
@@ -517,8 +521,20 @@ class CallActivity : Activity(), SensorEventListener {
         btnAudioRoute.setOnClickListener { showAudioRouteSheet() }
         btnHangup.setOnClickListener { hangup() }
 
-        // Tap anywhere to toggle controls visibility
-        remoteVideoView.setOnClickListener { toggleControlsVisibility() }
+        // The call surface remains available when the peer replaces video with the voice background.
+        val surface = findViewById<View>(R.id.call_surface)
+        surface.setOnTouchListener { _, event ->
+            if (!controlsShown && event.actionMasked == MotionEvent.ACTION_UP) {
+                val button = actionButtons.firstOrNull { it.visibility == View.VISIBLE && it.containsTouch(event) }
+                revealTap = button?.let { RevealTap(it, event.rawX, event.rawY, event.eventTime) }
+            }
+            false // Let the surface perform its normal click, including accessibility handling.
+        }
+        surface.setOnClickListener {
+            if (!controlsShown || callType == "video" || isVideoEnabled || remoteVideoView.isShown) {
+                setControlsVisible(!controlsShown)
+            }
+        }
     }
 
     private var renderersInitialized = false
@@ -826,16 +842,50 @@ class CallActivity : Activity(), SensorEventListener {
     // Controls visibility
     // -----------------------------------------------------------------------
 
-    private fun toggleControlsVisibility() {
-        val isVisible = topBar.alpha > 0.5f
-        if (isVisible) {
-            topBar.animate().alpha(0f).setDuration(300).start()
-            controlsBar.animate().alpha(0f).setDuration(300).start()
-        } else {
-            topBar.animate().alpha(1f).setDuration(300).start()
-            controlsBar.animate().alpha(1f).setDuration(300).start()
-            scheduleHideControls()
+    private fun View.containsTouch(event: MotionEvent): Boolean {
+        val origin = IntArray(2)
+        getLocationOnScreen(origin)
+        val x = event.rawX - origin[0]
+        val y = event.rawY - origin[1]
+        return x >= 0 && x < width && y >= 0 && y < height
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            // With animations disabled the old location can already contain a live Hangup button.
+            val first = revealTap
+            revealTap = null
+            consumeRepeat = first != null && controlsShown && first.button.isShown && first.button.containsTouch(event) &&
+                event.eventTime - first.upTime in 0..ViewConfiguration.getDoubleTapTimeout().toLong() &&
+                isWithinDoubleTapSlop(event.rawX - first.x, event.rawY - first.y)
         }
+        if (!consumeRepeat) return super.dispatchTouchEvent(event)
+        if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) consumeRepeat = false
+        return true
+    }
+
+    private fun isWithinDoubleTapSlop(dx: Float, dy: Float): Boolean {
+        val slop = ViewConfiguration.get(this).scaledDoubleTapSlop.toFloat()
+        return dx * dx + dy * dy <= slop * slop
+    }
+
+    private fun setControlsVisible(visible: Boolean) {
+        if (controlsShown == visible) return
+        controlsShown = visible
+        handler.removeCallbacks(hideControlsRunnable)
+        actionButtons.forEach { it.isEnabled = false }
+        for (bar in listOf(topBar, controlsBar)) {
+            bar.animate().cancel()
+            if (visible) bar.visibility = View.VISIBLE
+            bar.animate().alpha(if (visible) 1f else 0f).setDuration(300).withEndAction {
+                // A transparent button still receives taps, including the hangup button.
+                if (!visible && bar.visibility == View.VISIBLE) bar.visibility = View.INVISIBLE
+                if (visible && controlsShown && bar === controlsBar) {
+                    actionButtons.forEach { it.isEnabled = true }
+                }
+            }.start()
+        }
+        if (visible) scheduleHideControls()
     }
 
     private fun scheduleHideControls() {
@@ -902,8 +952,9 @@ class CallActivity : Activity(), SensorEventListener {
             controlsBar.visibility = View.GONE
             localVideoView.visibility = View.GONE
         } else {
-            topBar.visibility = View.VISIBLE
-            controlsBar.visibility = View.VISIBLE
+            val visibility = if (controlsShown) View.VISIBLE else View.INVISIBLE
+            topBar.visibility = visibility
+            controlsBar.visibility = visibility
             if (isVideoEnabled) {
                 localVideoView.visibility = View.VISIBLE
             }

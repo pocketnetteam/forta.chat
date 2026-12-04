@@ -1001,7 +1001,7 @@ class NativeCallBridge {
    * a short backoff so a single transient hiccup does not silently kill
    * audio for the whole call.
    */
-  async startAudioRouting(options: { callType: string; callId?: string }): Promise<void> {
+  async startAudioRouting(options: { callType: string; callId?: string; outgoingGeneration?: number }): Promise<void> {
     if (!isNative) return;
     // Abort any in-flight retry from a previous call cycle so we don't
     // double-arm AudioRouter. Then create a fresh controller scoped to

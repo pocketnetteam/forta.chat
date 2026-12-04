@@ -166,6 +166,7 @@ class NativeRTCPeerConnection extends EventTarget {
 
   private listeners: PluginListenerHandle[] = [];
   private _closed = false;
+  private _cameraRelease?: Promise<void>;
   private _iceGatheringTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Session 03 — ICE watchdog timers.
@@ -402,9 +403,18 @@ class NativeRTCPeerConnection extends EventTarget {
     }
   }
 
+  /** Release physical capture for this connection after the SDK removes its video stand-in. */
+  releaseCameraForCall(): void {
+    if (this._closed) return;
+    this._cameraRelease = NativeWebRTC.releaseLocalCamera({ peerId: this._peerId }).catch(() => {
+      console.warn("[NativeRTCProxy] Could not release the call camera");
+    });
+  }
+
   /** Used by the Matrix media handler for an existing call, after its capture queue advances. */
   async getUserMediaForCall(constraints: MediaStreamConstraints): Promise<MediaStream> {
     await this._waitReady();
+    if (this._cameraRelease) await this._cameraRelease;
     if (this._closed) throw new DOMException("Peer connection has closed", "InvalidStateError");
     return nativeGetUserMedia(constraints, this._peerId);
   }

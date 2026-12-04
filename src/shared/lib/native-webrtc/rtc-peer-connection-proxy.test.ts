@@ -121,8 +121,34 @@ describe("NativeRTCPeerConnection proxy", () => {
 
   describe("call-owned camera acquisition", () => {
     type CameraPeer = RTCPeerConnection & {
+      releaseCameraForCall(): void;
       getUserMediaForCall(constraints: MediaStreamConstraints): Promise<MediaStream>;
     };
+
+    it("orders the owning peer's release ahead of its next capture and ignores a closed peer", async () => {
+      const first = new window.RTCPeerConnection() as CameraPeer;
+      const second = new window.RTCPeerConnection() as CameraPeer;
+      const owner = (getBridgeMethod("createPeerConnection").mock.calls[0][0] as { peerId: string }).peerId;
+      const retired = Promise.withResolvers<void>();
+      const release = getBridgeMethod("releaseLocalCamera").mockReturnValueOnce(retired.promise);
+      const capture = getBridgeMethod("startLocalMedia");
+      try {
+        first.releaseCameraForCall();
+        const enabled = first.getUserMediaForCall({ video: true });
+        await tick();
+        expect(release).toHaveBeenCalledExactlyOnceWith({ peerId: owner });
+        expect(capture).not.toHaveBeenCalled();
+        retired.resolve();
+        await enabled;
+        expect(capture).toHaveBeenCalledExactlyOnceWith({ hasVideo: true, peerId: owner });
+        second.close();
+        second.releaseCameraForCall();
+        expect(release).toHaveBeenCalledTimes(1);
+      } finally {
+        first.close();
+        second.close();
+      }
+    });
 
     it("passes the requesting peer id to native even when another connection exists", async () => {
       const first = new window.RTCPeerConnection() as CameraPeer;

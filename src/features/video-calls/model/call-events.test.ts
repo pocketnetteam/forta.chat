@@ -116,7 +116,12 @@ describe('local media release on call teardown (WEE-89)', () => {
     const stream = { id: 'late-stream' };
     const handler = { restoreMediaSettings: vi.fn(), userMediaStreams: [] as unknown[], stopUserMediaStream: vi.fn() };
     matrixState.client!.getMediaHandler.mockReturnValue(handler as never);
-    const pc = { close: vi.fn() };
+    const pc = {
+      close: vi.fn(),
+      addIceCandidate: vi.fn().mockResolvedValue(undefined),
+      setRemoteDescription: vi.fn().mockResolvedValue(undefined),
+      addEventListener: vi.fn(),
+    };
     mockPlaceVoiceCall.mockImplementationOnce(function (this: Record<string, unknown>) {
       handler.userMediaStreams.push(stream);
       this.peerConn = pc;
@@ -124,14 +129,21 @@ describe('local media release on call teardown (WEE-89)', () => {
       return Promise.resolve();
     });
 
-    const { useCallService } = await import('./call-service');
-    await useCallService().startCall('!room:matrix.org', 'voice');
+    vi.useFakeTimers();
+    try {
+      const { useCallService } = await import('./call-service');
+      await useCallService().startCall('!room:matrix.org', 'voice');
 
-    expect(handler.stopUserMediaStream).toHaveBeenCalledWith(stream);
-    expect(pc.close).toHaveBeenCalled();
-    // Samsung 2026-10-08: the late native audio start raised MODE_IN_COMMUNICATION
-    // after the teardown; a stop keyed by this call resets that stranded mode.
-    expect(mockStopAudioRouting).toHaveBeenCalledWith({ callId: expect.any(String) });
+      expect(handler.stopUserMediaStream).toHaveBeenCalledWith(stream);
+      expect(pc.close).toHaveBeenCalled();
+      // Samsung 2026-10-08: the late native audio start raised MODE_IN_COMMUNICATION
+      // after the teardown; a stop keyed by this call resets that stranded mode.
+      expect(mockStopAudioRouting).toHaveBeenCalledWith({ callId: expect.any(String) });
+      // The SDK exposes its late peer to the diagnostics fallback after teardown.
+      await vi.advanceTimersByTimeAsync(300);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // Samsung 2026-10-08: after the hangup placeVoiceCall went on and failed

@@ -34,4 +34,15 @@ class CameraDeviceSlotTest {
             caller.shutdownNow()
         }
     }
+    @Test fun anUnavailableCameraDoesNotReserveTheSlotAndRetryPreservesTheSelectedFacing() {
+        val slot = CameraDeviceSlot { it.run() }
+        val error = runCatching { slot.acquireForCamera(emptyArray(), false) { false } }.exceptionOrNull()
+        assertTrue(error is IllegalStateException)
+        val (name, lease) = slot.acquireForCamera(arrayOf("front", "rear"), false) { it == "front" }
+        assertEquals("rear", name)
+        assertNull(slot.acquire())
+        lease.retire {}
+        assertNotNull(slot.acquire())
+    }
+
 }

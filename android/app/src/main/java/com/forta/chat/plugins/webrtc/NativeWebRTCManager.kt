@@ -12,6 +12,7 @@ import org.webrtc.*
 import org.webrtc.audio.JavaAudioDeviceModule
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Signals that libwebrtc refused to create the AudioSource/AudioTrack used for
@@ -570,21 +571,29 @@ class NativeWebRTCManager(private val context: Context) {
 
     /** A delayed upgrade can only acquire media for the connection that requested it. */
     fun startCallMedia(peerId: String, hasVideo: Boolean): Boolean {
-        val readiness = synchronized(mediaLock) {
+        // A rapid re-enable can arrive while Camera2 is still closing the previous input.
+        // Never hold the media lock or the UI thread waiting on the camera driver.
+        val closing = synchronized(mediaLock) {
+            if (peerId !in peerConnections.keys || !hasVideo || !upgradedCamera.canAttach(peerId) ||
+                videoCapturer != null || localVideoTrack == null) null else lastCameraRelease
+        }
+        closing?.get(3, TimeUnit.SECONDS)
+        val (readiness, resuming) = synchronized(mediaLock) {
             if (peerId !in peerConnections.keys || (hasVideo && !upgradedCamera.canAttach(peerId))) return false
             if (localAudioTrack == null) startLocalAudioLocked(peerId)
             if (!hasVideo) return true
             if (cameraReadiness?.failed == true) discardFailedCameraLocked()
-            upgradedCamera.start(peerId, peerConnections.keys) {
-                try {
+            val retainedTrack = localVideoTrack != null && videoCapturer == null
+            try {
+                upgradedCamera.start(peerId, peerConnections.keys) {
                     startLocalVideoLocked(peerId, null, deferAttach = true)
-                    checkNotNull(localVideoTrack) { "Camera track unavailable" }
-                } catch (e: Exception) {
-                    discardFailedCameraLocked()
-                    throw e
                 }
+                checkNotNull(localVideoTrack) { "Camera track unavailable" }
+                checkNotNull(cameraReadiness) { "Camera input unavailable" } to retainedTrack
+            } catch (e: Exception) {
+                if (retainedTrack) releaseCameraInputLocked() else discardFailedCameraLocked()
+                throw e
             }
-            checkNotNull(cameraReadiness)
         }
 
         try {
@@ -596,7 +605,9 @@ class NativeWebRTCManager(private val context: Context) {
             }
         } catch (e: Exception) {
             synchronized(mediaLock) {
-                if (cameraReadiness === readiness) discardFailedCameraLocked()
+                if (cameraReadiness === readiness) {
+                    if (resuming) releaseCameraInputLocked() else discardFailedCameraLocked()
+                }
             }
             throw e
         }
@@ -730,7 +741,7 @@ class NativeWebRTCManager(private val context: Context) {
     }
 
     private fun startLocalVideoLocked(peerId: String, renderer: SurfaceViewRenderer?, deferAttach: Boolean = false) {
-        localVideoTrack?.let { track ->
+        localVideoTrack?.takeIf { videoCapturer != null }?.let { track ->
             // Already started — attach renderer if provided (e.g. CallActivity opened after track creation)
             if (renderer != null && renderer != localRenderer) {
                 localRenderer?.let { track.removeSink(it) }
@@ -742,25 +753,20 @@ class NativeWebRTCManager(private val context: Context) {
             return
         }
 
-        cameraLease = checkNotNull(cameraDevice.acquire()) { "Camera is busy or still closing" }
         val enumerator = Camera2Enumerator(context)
-        val cameraName = enumerator.deviceNames.firstOrNull { enumerator.isFrontFacing(it) }
-            ?: enumerator.deviceNames.firstOrNull()
-            ?: run {
-                Log.e(TAG, "No camera found")
-                return
-            }
+        val (cameraName, lease) = cameraDevice.acquireForCamera(enumerator.deviceNames, cameraFrontFacing ?: true, enumerator::isFrontFacing)
+        cameraLease = lease
 
         val readiness = CameraReadiness()
         cameraReadiness = readiness
         videoCapturer = checkNotNull(enumerator.createCapturer(cameraName, readiness)) { "Camera capturer unavailable" }
         cameraFrontFacing = enumerator.isFrontFacing(cameraName)
         surfaceTextureHelper = SurfaceTextureHelper.create("CaptureThread", eglBase!!.eglBaseContext)
-        localVideoSource = factory?.createVideoSource(videoCapturer!!.isScreencast)
+        if (localVideoSource == null) localVideoSource = factory?.createVideoSource(videoCapturer!!.isScreencast)
         videoCapturer?.initialize(surfaceTextureHelper, context, localVideoSource?.capturerObserver)
         videoCapturer?.startCapture(VIDEO_WIDTH, VIDEO_HEIGHT, VIDEO_FPS)
 
-        val track = factory?.createVideoTrack("video0", localVideoSource)
+        val track = localVideoTrack ?: factory?.createVideoTrack("video0", localVideoSource)
         localVideoTrack = track
         if (track != null && localMediaCreatedAt == null) localMediaCreatedAt = System.currentTimeMillis()
         synchronized(videoEnabledLock) { track?.setEnabled(captureEnabled) }
@@ -1046,37 +1052,56 @@ class NativeWebRTCManager(private val context: Context) {
         }
     }
 
-    private fun stopLocalMediaLocked(videoOnly: Boolean = false, resetVideoMute: Boolean = true) {
-        upgradedCamera.clear()
+    /** Close only this peer's Camera2 input. Keep its negotiated video track, source and preview sink. */
+    fun releaseCallCamera(peerId: String) = synchronized(mediaLock) {
+        if (videoCapturer == null || localVideoTrack == null) return@synchronized
+        upgradedCamera.pause(peerId, peerConnections.keys) {
+            synchronized(videoEnabledLock) { localVideoTrack?.setEnabled(false) }
+            releaseCameraInputLocked()
+        }
+        Unit
+    }
+
+    private fun releaseCameraInputLocked(afterClose: () -> Unit = {}) {
         cameraReadiness?.onCameraError("Camera capture released")
         cameraReadiness = null
         val lease = cameraLease
         val capturer = videoCapturer
-        val track = localVideoTrack
         val helper = surfaceTextureHelper
-        val source = localVideoSource
-        val renderer = localRenderer
         cameraLease = null
         videoCapturer = null
         surfaceTextureHelper = null
+        if (lease == null) {
+            // A previous mute may still be stopping this input against its retained video source.
+            val closing = lastCameraRelease
+            if (closing != null) lastCameraRelease = closing.thenRun(afterClose).thenApply { Unit }
+            else afterClose()
+            return
+        }
+        lastCameraRelease = lease.released
+        lease.retire {
+            releaseCameraResource { capturer?.stopCapture() }
+            releaseCameraResource { capturer?.dispose() }
+            releaseCameraResource { helper?.dispose() }
+            afterClose()
+        }
+    }
+
+    private fun stopLocalMediaLocked(videoOnly: Boolean = false, resetVideoMute: Boolean = true) {
+        upgradedCamera.clear()
+        val track = localVideoTrack
+        val source = localVideoSource
+        val renderer = localRenderer
         localVideoSource = null
         cameraFrontFacing = null
         synchronized(videoEnabledLock) {
             localVideoTrack = null
             if (resetVideoMute) captureEnabled = true
         }
-        if (lease != null) {
-            lastCameraRelease = lease.released
-            lease.retire {
-                // Driver stop may wait indefinitely for Camera2 to finish opening.
-                // The release worker owns only references detached from this manager.
-                releaseCameraResource { if (renderer != null) track?.removeSink(renderer) }
-                releaseCameraResource { capturer?.stopCapture() }
-                releaseCameraResource { capturer?.dispose() }
-                releaseCameraResource { helper?.dispose() }
-                releaseCameraResource { track?.dispose() }
-                releaseCameraResource { source?.dispose() }
-            }
+        releaseCameraInputLocked {
+            releaseCameraResource { if (renderer != null) track?.removeSink(renderer) }
+            releaseCameraResource { track?.dispose() }
+            releaseCameraResource { source?.dispose() }
         }
         if (videoOnly) return
 

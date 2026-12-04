@@ -72,6 +72,10 @@ enum IncomingCallsSetting {
 /// and ends the call in the same breath. Its own provider, so the app's call
 /// provider (the CallKit plugin) never sees the call; kept out of Recents.
 final class SignedOutCallSink: NSObject, CXProviderDelegate {
+    private static let reports = CallKitReportOwnership()
+
+    static func ownsReportedCall(_ uuid: UUID) -> Bool { reports.contains(uuid) }
+
     private lazy var provider: CXProvider = {
         let config = CXProviderConfiguration()
         config.includesCallsInRecents = false
@@ -88,17 +92,28 @@ final class SignedOutCallSink: NSObject, CXProviderDelegate {
         let update = CXCallUpdate()
         update.localizedCallerName = "Forta"
         update.hasVideo = false
+        Self.reports.began(uuid)
         provider.reportNewIncomingCall(with: uuid, update: update) { [provider] error in
             if let error {
+                Self.reports.rejected(uuid)
                 NSLog("[VoIPPush] %@: CallKit rejected call %@: %@", reason, callId, error.localizedDescription)
                 return
             }
             provider.reportCall(with: uuid, endedAt: nil, reason: .failed)
+            Self.reports.ended(uuid)
             NSLog("[VoIPPush] %@: ended call %@", reason, callId)
         }
     }
 
-    func providerDidReset(_ provider: CXProvider) {}
+    func providerDidReset(_ provider: CXProvider) { Self.reports.reset() }
+}
+
+enum FortaCallKitOwnership {
+    static func hasExternalActiveCall(in calls: [CXCall]) -> Bool {
+        calls.contains { call in
+            !call.hasEnded && !SignedOutCallSink.ownsReportedCall(call.uuid) && !IncomingCallKit.ownsReportedCall(call.uuid)
+        }
+    }
 }
 
 /// Owns the app's `PKPushRegistry` from `application(_:didFinishLaunchingWithOptions:)`

@@ -6,6 +6,8 @@ import type { MatrixCall } from "matrix-js-sdk-bastyon/lib/webrtc/call";
 import { getMatrixClientService } from "@/entities/matrix";
 import { useCallStore } from "@/entities/call";
 import { onScreenShareEnded } from "./screen-share-end";
+import { isIOS } from "@/shared/lib/platform";
+import { beginCameraCommand } from "./ios-camera-handoff";
 import { updateFeeds } from "./call-feeds";
 
 /**
@@ -102,7 +104,13 @@ async function applyCameraMute(call: MatrixCall, muted: boolean, restoreDevice: 
   if (!ownsLiveCamera(call)) return;
   let actualMuted: boolean;
   try {
-    actualMuted = await call.setLocalVideoMuted(muted);
+    const outgoing = isIOS && useCallStore().activeCall?.direction === "outgoing" && call.state === "connected";
+    if (outgoing) {
+      const receipt = beginCameraCommand(call);
+      actualMuted = !muted && restoreDevice ? await call.setLocalVideoMuted(false, receipt) : await call.setLocalVideoMuted(muted);
+    } else {
+      actualMuted = await call.setLocalVideoMuted(muted);
+    }
   } catch (e) {
     console.error("[call-service] setLocalVideoMuted error:", e);
     if (!ownsLiveCamera(call)) return;

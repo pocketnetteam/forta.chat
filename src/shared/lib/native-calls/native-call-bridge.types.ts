@@ -142,7 +142,7 @@ export interface NativeCallNativePlugin {
   }>;
   setAudioDevice(options: { type: string }): Promise<void>;
   /** `callId` names the call that owns the routing (C02); a stop for another call is dropped. */
-  startAudioRouting(options: { callType: string; callId?: string }): Promise<void>;
+  startAudioRouting(options: { callType: string; callId?: string; outgoingGeneration?: number }): Promise<void>;
   stopAudioRouting(options?: { callId?: string }): Promise<void>;
   /**
    * Brute-force reset of audio state without going through the

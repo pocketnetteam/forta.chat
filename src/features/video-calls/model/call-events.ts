@@ -8,7 +8,9 @@ import { playDialtone, playEndTone, stopAllSounds } from "./call-sounds";
 import { type DiagnosticsWarningDetail, webrtcDiagnostics } from "./webrtc-diagnostics";
 import { attachIceCandidateBuffer } from "./ice-candidate-buffer";
 import { installVoipSendRetry } from "./voip-send-retry";
-import { isNative } from "@/shared/lib/platform";
+import { isIOS, isNative } from "@/shared/lib/platform";
+import { noteOutgoingMicrophone } from "./ios-microphone-handoff";
+import { forgetIOSOutgoingRouting } from "./ios-outgoing-audio-routing";
 import { tRaw } from "@/shared/lib/i18n";
 import { NativeWebRTC } from "@/shared/lib/native-webrtc";
 import { useToast } from "@/shared/lib/use-toast";
@@ -33,6 +35,7 @@ let boundHandlers: {
   onState: CallEventHandlerMap[CallEvent.State];
   onReplaced: CallEventHandlerMap[CallEvent.Replaced];
   onFeeds: CallEventHandlerMap[CallEvent.FeedsChanged];
+  onMicrophone?: CallEventHandlerMap[CallEvent.OutgoingMicrophoneReady];
   onHangup: CallEventHandlerMap[CallEvent.Hangup];
   onError: CallEventHandlerMap[CallEvent.Error];
 } | null = null;
@@ -79,9 +82,11 @@ export function unwireCallEvents() {
   // scoped — so an old call reaching its timeout would tear down the live
   // one's audio and UI.
   const wired = boundHandlers.call;
+  forgetIOSOutgoingRouting(wired);
   try {
     wired.off(CallEvent.State, boundHandlers.onState);
     wired.off(CallEvent.FeedsChanged, boundHandlers.onFeeds);
+    if (boundHandlers.onMicrophone) wired.off(CallEvent.OutgoingMicrophoneReady, boundHandlers.onMicrophone);
     wired.off(CallEvent.Hangup, boundHandlers.onHangup);
     wired.off(CallEvent.Error, boundHandlers.onError);
     wired.off(CallEvent.Replaced, boundHandlers.onReplaced);
@@ -292,6 +297,10 @@ export function wireCallEvents(call: MatrixCall, direction: "outgoing" | "incomi
     }
   }) as CallEventHandlerMap[CallEvent.State];
 
+  const onMicrophone: CallEventHandlerMap[CallEvent.OutgoingMicrophoneReady] | undefined =
+    isIOS && direction === "outgoing" ? (stream, owner) => {
+      if (owner === call) noteOutgoingMicrophone(call, stream);
+    } : undefined;
   const onFeeds = (() => {
     updateFeeds(call);
   }) as CallEventHandlerMap[CallEvent.FeedsChanged];
@@ -399,10 +408,11 @@ export function wireCallEvents(call: MatrixCall, direction: "outgoing" | "incomi
     }
   }) as CallEventHandlerMap[CallEvent.Replaced];
 
-  boundHandlers = { callId: call.callId, call, onState, onReplaced, onFeeds, onHangup, onError };
+  boundHandlers = { callId: call.callId, call, onState, onReplaced, onFeeds, onMicrophone, onHangup, onError };
   call.on(CallEvent.Replaced, onReplaced);
   call.on(CallEvent.State, onState);
   call.on(CallEvent.FeedsChanged, onFeeds);
+  if (onMicrophone) call.on(CallEvent.OutgoingMicrophoneReady, onMicrophone);
   call.on(CallEvent.Hangup, onHangup);
   call.on(CallEvent.Error, onError);
 

@@ -11,6 +11,13 @@ internal class PeerCameraCapture {
         return true
     }
 
+    fun pause(peerId: String, livePeers: Set<String>, releaseInput: () -> Unit): Boolean {
+        if (peerId !in livePeers || (owner != peerId && !(owner == null && livePeers.size == 1))) return false
+        owner = peerId
+        releaseInput()
+        return true
+    }
+
     fun canAttach(peerId: String): Boolean = owner == null || owner == peerId
 
     fun ownerGone(livePeers: Set<String>): Boolean = owner?.let { it !in livePeers } == true

@@ -3,6 +3,9 @@ import { useCallStore, CallStatus } from "@/entities/call";
 import { UserAvatar } from "@/entities/user";
 import { formatDuration } from "@/shared/lib/format";
 import { useCallService } from "../model/call-service";
+import { onIOSPeerAudioPaused } from "../model/audio-watchdog";
+import { isIOS } from "@/shared/lib/platform";
+import { observeRemotePlayout } from "../model/ios-outgoing-audio-routing";
 import { isFrontFacingStream } from "../model/camera-facing";
 import { computePipSize } from "../model/pip-size";
 import CallControls from "./CallControls.vue";
@@ -82,6 +85,15 @@ const layoutMode = computed(() => {
 function bindStream(el: HTMLVideoElement | null, stream: MediaStream | null) {
   if (!el || el.srcObject === stream) return;
   el.srcObject = stream;
+}
+
+function onRemoteAudioEvent(event: Event) {
+  const element = remoteAudioRef.value;
+  const call = callStore.matrixCall;
+  if (isIOS && element && event.currentTarget === element && call && callStore.activeCall?.direction === "outgoing") {
+    if (event.type === "pause") onIOSPeerAudioPaused();
+    else observeRemotePlayout(call, element, event.type);
+  }
 }
 
 function applyAudioOutput(el: HTMLVideoElement | null, deviceId: string) {
@@ -499,6 +511,9 @@ const isAnyScreenSharing = computed(
          one made on restore never got the stream back (web, iOS, Electron). -->
     <video
       ref="remoteAudioRef"
+      @playing="onRemoteAudioEvent"
+      @pause="onRemoteAudioEvent"
+      @timeupdate="onRemoteAudioEvent"
       class="pointer-events-none fixed h-0 w-0 opacity-0"
       autoplay
       playsinline

@@ -9,6 +9,7 @@ import { MessageStatus, MessageType } from "./types";
 const mockGetRoom = vi.fn(() => ({ selfMembership: "join" }));
 const mockGetUserIdFn = vi.fn(() => "@me:server");
 const mockMatrixService = {
+  isReady: () => false,
   getUserId: mockGetUserIdFn,
   getRoom: mockGetRoom,
   sendReadReceipt: vi.fn(async () => true),
@@ -598,6 +599,9 @@ describe("chat-store", () => {
   // ─── acceptInvite reactivity ────────────────────────────────────
 
   describe("acceptInvite", () => {
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
     it("replaces room object so activeRoom reference changes (Vue reactivity)", async () => {
       // Setup: add a room with membership "invite"
       const room = makeRoom({ id: "!inv:s", membership: "invite" });
@@ -611,6 +615,7 @@ describe("chat-store", () => {
       expect(beforeRef?.membership).toBe("invite");
 
       await store.acceptInvite("!inv:s");
+      await vi.advanceTimersByTimeAsync(150); // Run the debounced room refresh before leaving this store.
 
       // After accept, the room object should be a NEW reference (shallow copy)
       const afterRef = store.rooms.find(r => r.id === "!inv:s");

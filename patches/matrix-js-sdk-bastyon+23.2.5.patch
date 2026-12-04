@@ -20,7 +20,7 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/src/webrtc/mediaHandler.ts b/nod
 
      public constructor(private client: MatrixClient) {
          super();
-@@ -213,27 +214,38 @@
+@@ -213,27 +214,40 @@
       * @param reusable - is allowed to be reused by the MediaHandler
       * @returns based on passed parameters
       */
@@ -43,9 +43,10 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/src/webrtc/mediaHandler.ts b/nod
 +        video: boolean,
 +        reusable = true,
 +        owner?: MatrixCall,
++        onFreshCapture?: () => void,
 +    ): Promise<MediaStream> {
 +        // Keep the queue ordered after a failure. Each caller still receives its own result.
-+        const acquire = () => this.getUserMediaStreamInternal(audio, video, reusable, owner);
++        const acquire = () => this.getUserMediaStreamInternal(audio, video, reusable, owner, onFreshCapture);
 +        const capture = this.getMediaStreamPromise ? this.getMediaStreamPromise.then(acquire) : acquire();
 +        this.getMediaStreamPromise = capture.then(() => undefined, () => undefined);
 +        return capture;
@@ -56,6 +57,7 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/src/webrtc/mediaHandler.ts b/nod
 +        video: boolean,
 +        reusable: boolean,
 +        owner?: MatrixCall,
++        onFreshCapture?: () => void,
 +    ): Promise<MediaStream> {
          const shouldRequestAudio = audio && (await this.hasAudioDevice());
          const shouldRequestVideo = video && (await this.hasVideoDevice());
@@ -74,7 +76,7 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/src/webrtc/mediaHandler.ts b/nod
              // This figures out if we can reuse the current localUsermediaStream
              // based on whether or not the "mute state" (presence of tracks of a
              // given kind) matches what is being requested
-@@ -265,7 +277,7 @@
+@@ -265,7 +279,7 @@
 
          if (!canReuseStream) {
              const constraints = this.getUserMediaContraints(shouldRequestAudio, shouldRequestVideo);
@@ -83,10 +85,18 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/src/webrtc/mediaHandler.ts b/nod
              logger.log(
                  `MediaHandler getUserMediaStreamInternal() calling getUserMediaStream (streamId=${
                      stream.id
+@@ -284,6 +298,7 @@
+                 }
+             }
+
++            onFreshCapture?.();
+             if (reusable) {
+                 this.localUserMediaStream = stream;
+             }
 diff --git a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/mediaHandler.js b/node_modules/matrix-js-sdk-bastyon/lib/webrtc/mediaHandler.js
 --- a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/mediaHandler.js
 +++ b/node_modules/matrix-js-sdk-bastyon/lib/webrtc/mediaHandler.js
-@@ -190,25 +190,26 @@
+@@ -190,25 +190,27 @@
        _this6 = this;
      return _asyncToGenerator(function* () {
        var reusable = _arguments.length > 2 && _arguments[2] !== undefined ? _arguments[2] : true;
@@ -104,13 +114,14 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/mediaHandler.js b/nod
 -  getUserMediaStreamInternal(audio, video, reusable) {
 +      // Keep the queue ordered after a failure. Each caller still receives its own result.
 +      var owner = _arguments[3];
-+      var acquire = () => _this6.getUserMediaStreamInternal(audio, video, reusable, owner);
++      var onFreshCapture = _arguments[4];
++      var acquire = () => _this6.getUserMediaStreamInternal(audio, video, reusable, owner, onFreshCapture);
 +      var capture = _this6.getMediaStreamPromise ? _this6.getMediaStreamPromise.then(acquire) : acquire();
 +      _this6.getMediaStreamPromise = capture.then(() => undefined, () => undefined);
 +      return capture;
 +    })();
 +  }
-+  getUserMediaStreamInternal(audio, video, reusable, owner) {
++  getUserMediaStreamInternal(audio, video, reusable, owner, onFreshCapture) {
      var _this7 = this;
      return _asyncToGenerator(function* () {
        var shouldRequestAudio = audio && (yield _this7.hasAudioDevice());
@@ -126,7 +137,7 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/mediaHandler.js b/nod
          var _this7$localUserMedia, _this7$localUserMedia2, _this7$localUserMedia3, _this7$localUserMedia4;
          // This figures out if we can reuse the current localUsermediaStream
          // based on whether or not the "mute state" (presence of tracks of a
-@@ -234,7 +235,7 @@
+@@ -234,7 +236,7 @@
        }
        if (!canReuseStream) {
          var constraints = _this7.getUserMediaContraints(shouldRequestAudio, shouldRequestVideo);
@@ -135,6 +146,14 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/mediaHandler.js b/nod
          logger.log("MediaHandler getUserMediaStreamInternal() calling getUserMediaStream (streamId=".concat(stream.id, ", shouldRequestAudio=").concat(shouldRequestAudio, ", shouldRequestVideo=").concat(shouldRequestVideo, ", constraints=").concat(JSON.stringify(constraints), ")"));
          for (var track of stream.getTracks()) {
            var settings = track.getSettings();
+@@ -244,6 +246,7 @@
+             _this7.videoInput = settings.deviceId;
+           }
+         }
++        onFreshCapture?.();
+         if (reusable) {
+           _this7.localUserMediaStream = stream;
+         }
 diff --git a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/mediaHandler.d.ts b/node_modules/matrix-js-sdk-bastyon/lib/webrtc/mediaHandler.d.ts
 --- a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/mediaHandler.d.ts
 +++ b/node_modules/matrix-js-sdk-bastyon/lib/webrtc/mediaHandler.d.ts
@@ -148,35 +167,177 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/mediaHandler.d.ts b/n
       * @returns based on passed parameters
       */
 -    getUserMediaStream(audio: boolean, video: boolean, reusable?: boolean): Promise<MediaStream>;
-+    getUserMediaStream(audio: boolean, video: boolean, reusable?: boolean, owner?: MatrixCall): Promise<MediaStream>;
++    getUserMediaStream(audio: boolean, video: boolean, reusable?: boolean, owner?: MatrixCall, onFreshCapture?: () => void): Promise<MediaStream>;
      private getUserMediaStreamInternal;
      /**
       * Stops all tracks on the provided usermedia stream
 diff --git a/node_modules/matrix-js-sdk-bastyon/src/webrtc/call.ts b/node_modules/matrix-js-sdk-bastyon/src/webrtc/call.ts
 --- a/node_modules/matrix-js-sdk-bastyon/src/webrtc/call.ts
 +++ b/node_modules/matrix-js-sdk-bastyon/src/webrtc/call.ts
-@@ -53,6 +53,11 @@
- import { IScreensharingOpts } from "./mediaHandler";
+@@ -54,6 +54,11 @@
  import { MatrixError } from "../http-api";
  import { GroupCallStats } from "./stats/groupCallStats";
-+
+
 +interface PendingNegotiation {
 +    answered: boolean;
 +    replacement?: Promise<boolean>;
 +}
-
++
  interface CallOpts {
      // The room ID for this call.
-@@ -414,6 +419,8 @@
+     roomId: string;
+@@ -147,6 +152,8 @@
+     HoldUnhold = "hold_unhold",
+     // Feeds have changed
+     FeedsChanged = "feeds_changed",
++    // The first newly acquired microphone for an outgoing direct call, before crypto and TURN.
++    OutgoingMicrophoneReady = "outgoing_microphone_ready",
+
+     AssertedIdentityChanged = "asserted_identity_changed",
+
+@@ -333,6 +340,7 @@
+ export type CallEventHandlerMap = {
+     [CallEvent.DataChannel]: (channel: RTCDataChannel, call: MatrixCall) => void;
+     [CallEvent.FeedsChanged]: (feeds: CallFeed[], call: MatrixCall) => void;
++    [CallEvent.OutgoingMicrophoneReady]: (stream: MediaStream, call: MatrixCall) => void;
+     [CallEvent.Replaced]: (newCall: MatrixCall, oldCall: MatrixCall) => void;
+     [CallEvent.Error]: (error: CallError, call: MatrixCall) => void;
+     [CallEvent.RemoteHoldUnhold]: (onHold: boolean, call: MatrixCall) => void;
+@@ -350,12 +358,118 @@
+ // The key of the transceiver map (purpose + media type, separated by ':')
+ type TransceiverKey = string;
+
++// Older iOS 17 WebKit can learn an incoming video SSRC before SRD
++// (see libwebrtc d440358, which changed the handling of early RTX).
++function hasLegacyIosCameraReceiver(): boolean {
++    const ua = typeof navigator === "undefined" ? "" : navigator.userAgent;
++    return /\b(?:iPhone|iPad|iPod)\b/.test(ua) && /\bOS 17[_.]/.test(ua) && /AppleWebKit\//.test(ua);
++}
++
++interface CameraSource {
++    start: number;
++    audioMsid?: string;
++    mid: string;
++    stream: string;
++    ext: string;
++    primary: string;
++    rtx: string;
++}
++
++function singleCameraSource(sdp: string): CameraSource | undefined {
++    const sections = sdp.split(/(?=^m=)/m);
++    if (sections.length !== 3 || !sections[1].startsWith("m=audio ")) return;
++    const video = sections[2];
++    if (!/^m=video \d+ /.test(video) || !/^a=sendrecv\r?$/m.test(video)) return;
++    if (video.startsWith("m=video 0 ") && !/^a=bundle-only\r?$/m.test(video)) return;
++    if (/^a=(?:rid|simulcast):/m.test(video) || !/^a=rtpmap:\d+ rtx\/90000\r?$/im.test(video)) return;
++    const mids = [...video.matchAll(/^a=mid:(\S+)\r?$/gm)];
++    const streams = [...video.matchAll(/^a=msid:(\S+ \S+)\r?$/gm)];
++    const extensions = [...video.matchAll(/^a=extmap:(\d+)(?:\/sendrecv)? urn:ietf:params:rtp-hdrext:sdes:mid\r?$/gm)];
++    const groups = video.match(/^a=ssrc-group:[^\r\n]*/gm);
++    const pair = groups?.length === 1 && /^a=ssrc-group:FID ([1-9]\d{0,9}) ([1-9]\d{0,9})$/.exec(groups[0]);
++    if (mids.length !== 1 || streams.length !== 1 || extensions.length !== 1 || !pair || pair[1] === pair[2]) return;
++    if (Number(pair[1]) > 0xffffffff || Number(pair[2]) > 0xffffffff) return;
++    const audioIds = [...sections[1].matchAll(/^a=ssrc:(\d+) /gm)].map(match => match[1]);
++    if (audioIds.includes(pair[1]) || audioIds.includes(pair[2])) return;
++    const attributes = video.match(/^a=ssrc:[^\r\n]*/gm) ?? [];
++    const cnames = new Set<string>();
++    for (const line of attributes) {
++        const source = /^a=ssrc:(\d+) (cname|msid):(.+)$/.exec(line);
++        if (!source || (source[1] !== pair[1] && source[1] !== pair[2])) return;
++        if (source[2] === "cname") cnames.add(source[1]);
++        else if (source[3] !== streams[0][1]) return;
++    }
++    if (cnames.size !== 2) return;
++    return { start: sdp.length - video.length, audioMsid: activeAudioMsid(sections[1]), mid: mids[0][1], stream: streams[0][1], ext: extensions[0][1],
++        primary: pair[1], rtx: pair[2] };
++}
++
++function activeAudioMsid(section: string): string | undefined {
++    if (!/^m=audio [1-9]\d* /.test(section) || !/^a=sendrecv\r?$/m.test(section)) return;
++    const ids = [...section.matchAll(/^a=msid:(\S+ \S+)\r?$/gm)];
++    return ids.length === 1 ? ids[0][1] : undefined;
++}
++
++function firstCameraOffer(pc: RTCPeerConnection): CameraSource | undefined {
++    if (pc.signalingState !== "have-local-offer" || pc.pendingLocalDescription?.type !== "offer") return;
++    const previous = pc.currentRemoteDescription?.sdp.split(/(?=^m=)/m);
++    if (previous?.length === 2 && previous[1].startsWith("m=audio ")) return singleCameraSource(pc.pendingLocalDescription.sdp);
++}
++
++function receiveOnlyCameraAudio(sdp: string, local: CameraSource): string | undefined {
++    const sections = sdp.split(/(?=^m=)/m);
++    if (sections.length !== 3 || !/^m=video [1-9]\d* /.test(sections[2])) return;
++    const lines = sections[2].split(/\r?\n/);
++    if (!lines.includes("a=recvonly") || !lines.includes(`a=mid:${local.mid}`)) return;
++    if (!lines.includes(`a=extmap:${local.ext} urn:ietf:params:rtp-hdrext:sdes:mid`)) return;
++    if (/^a=(?:msid|ssrc(?:-group)?|rid|simulcast):|^a=(?:sendrecv|sendonly|inactive)\r?$/m.test(sections[2])) return;
++    return activeAudioMsid(sections[1]);
++}
++
++function inBandCameraSource(desc: RTCSessionDescription, remote: CameraSource, local: CameraSource): RTCSessionDescriptionInit {
++    if (local.mid !== remote.mid || local.ext !== remote.ext) return desc;
++    if ([local.primary, local.rtx].some(id => id === remote.primary || id === remote.rtx)) return desc;
++    // Keep media-level MSID, MID, RTX payloads, and NACK. WebRTC binds the
++    // single incoming video and its retransmissions by their RTP headers.
++    const video = desc.sdp.slice(remote.start).replace(/^a=ssrc(?:-group)?:[^\r\n]*(?:\r?\n|$)/gm, "");
++    return { type: desc.type, sdp: desc.sdp.slice(0, remote.start) + video };
++}
++
++function cameraGlareAnswer(answer: RTCSessionDescription, local?: CameraSource, ignored?: CameraSource): RTCSessionDescriptionInit {
++    if (!ignored || !local) return answer;
++    const remote = singleCameraSource(answer.sdp);
++    if (!remote || ignored.mid !== remote.mid || ignored.stream !== remote.stream || ignored.ext !== remote.ext) return answer;
++    if ([ignored.primary, ignored.rtx].some(id => id === remote.primary || id === remote.rtx)) return answer;
++    return inBandCameraSource(answer, remote, local);
++}
++
++interface FirstLocalCamera {
++    local: CameraSource;
++    peerAudio: string;
++}
++
++function firstPeerCameraOffer(pc: RTCPeerConnection, offer: RTCSessionDescription, first: FirstLocalCamera,
++    camera: RTCRtpTransceiver | undefined, metadata?: SDPStreamMetadata): RTCSessionDescriptionInit {
++    if (pc.signalingState !== "stable" || pc.pendingLocalDescription || pc.pendingRemoteDescription) return offer;
++    if (pc.currentRemoteDescription?.type !== "answer" || pc.currentLocalDescription?.type !== "offer") return offer;
++    if (camera?.mid !== first.local.mid || camera.direction !== "sendrecv" || camera.currentDirection !== "sendonly") return offer;
++    // This negotiated usermedia transceiver remains valid after local camera capture is stopped.
++    if (receiveOnlyCameraAudio(pc.currentRemoteDescription.sdp, first.local) !== first.peerAudio) return offer;
++    const remote = singleCameraSource(offer.sdp);
++    if (!remote || remote.audioMsid !== first.peerAudio) return offer;
++    const streamId = remote.stream.split(" ")[0];
++    if (streamId !== first.peerAudio.split(" ")[0] || metadata?.[streamId]?.purpose !== SDPStreamMetadataPurpose.Usermedia) return offer;
++    return inBandCameraSource(offer, remote, first.local);
++}
++
+ // generates keys for the map of transceivers
+ // kind is unfortunately a string rather than MediaType as this is the type of
+ // track.kind
+ function getTransceiverKey(purpose: SDPStreamMetadataPurpose, kind: TransceiverKey): string {
+     return purpose + ":" + kind;
+ }
++
++type FreshCameraAdopted = (video: MediaStreamTrack, mic: MediaStreamTrack) => void;
+
+ export class MatrixCall extends TypedEventEmitter<CallEvent, CallEventHandlerMap> {
+     public roomId: string;
+@@ -413,7 +527,14 @@
+     // Perfect negotiation state: https://www.w3.org/TR/webrtc/#perfect-negotiation-example
      private makingOffer = false;
      private ignoreOffer = false;
++    private outgoingMicrophoneReported = false;
++    private ignoredCameraOffer?: CameraSource;
++    private firstLocalCamera?: FirstLocalCamera;
++    private applyingFirstCamera?: Promise<void>;
++    private pendingIosCamera?: Promise<boolean>;
      private isSettingRemoteAnswerPending = false;
 +    private opponentUserId?: string;
 +    private pendingNegotiation?: PendingNegotiation;
 
      private responsePromiseChain?: Promise<void>;
 
-@@ -1218,9 +1225,14 @@
+@@ -1218,9 +1339,14 @@
 
              // updateLocalUsermediaStream() will take the tracks, use them as
              // replacement and throw the stream away, so it isn't reusable
@@ -192,16 +353,155 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/src/webrtc/call.ts b/node_module
              logger.error(`Call ${this.callId} upgradeCall() failed to upgrade the call`, error);
              this.emit(
                  CallEvent.Error,
-@@ -1442,7 +1454,7 @@
+@@ -1427,12 +1553,134 @@
+         }
+     }
+
++    // On iOS 17, restarting an active microphone to add a camera can interrupt the call's audio session.
++    private cameraWithExistingMicrophone(muted: boolean, onFreshCameraAdopted?: FreshCameraAdopted): Promise<boolean> | undefined {
++        if (this.pendingIosCamera) {
++            if (!muted) return this.pendingIosCamera;
++            this.pendingIosCamera = undefined;
++            if (!this.hasLocalUserMediaVideoTrack) return Promise.resolve(true);
++        }
++        const peer = this.peerConn;
++        const feed = this.localUsermediaFeed;
++        if (muted || !peer || !feed || this.groupCallId || !hasLegacyIosCameraReceiver() ||
++            "getUserMediaForCall" in peer ||
++            (!this.hasUserMediaVideoSender && !this.opponentSupportsSDPStreamMetadata())) return;
++
++        const stream = feed.stream;
++        const audioKey = getTransceiverKey(SDPStreamMetadataPurpose.Usermedia, "audio");
++        const videoKey = getTransceiverKey(SDPStreamMetadataPurpose.Usermedia, "video");
++        const audio = this.transceivers.get(audioKey)?.sender;
++        const previous = this.transceivers.get(videoKey);
++        const previousTrack = previous?.sender.track;
++        const videos = stream.getVideoTracks();
++        if (videos.length > 1 || (videos.length && previous)) return;
++        const selected = videos[0];
++        const mic = audio?.track;
++        if (!mic || mic.readyState !== "live" || !stream.getAudioTracks().includes(mic)) return;
++
++        const current = (): boolean => this.pendingIosCamera === request && !this.callHasEnded() &&
++            this.peerConn === peer && this.localUsermediaFeed === feed && feed.stream === stream &&
++            audio === this.transceivers.get(audioKey)?.sender && audio?.track === mic &&
++            mic.readyState === "live" && stream.getAudioTracks().includes(mic);
++        const owns = (replacement?: MediaStreamTrack): boolean => current() &&
++            stream.getVideoTracks().length === videos.length && stream.getVideoTracks()[0] === selected &&
++            this.transceivers.get(videoKey) === previous &&
++            (previous?.sender.track === previousTrack || previous?.sender.track === replacement);
++        const reportFresh = onFreshCameraAdopted && ((video: MediaStreamTrack): void => {
++            if (!current() || this.remoteOnHold || feed.isVideoMuted() || !video.enabled || video.readyState !== "live" ||
++                stream.getVideoTracks().length !== 1 || stream.getVideoTracks()[0] !== video ||
++                this.transceivers.get(videoKey)?.sender.track !== video) return;
++            try {
++                onFreshCameraAdopted(video, mic);
++            } catch (error) {
++                logger.warn("Fresh camera observer failed", error);
++            }
++        });
++        const request: Promise<boolean> = Promise.resolve().then(() =>
++            this.addCameraWithoutRestartingAudio(peer, feed, mic, selected, owns, reportFresh),
++        ).finally(() => {
++            if (this.pendingIosCamera === request) this.pendingIosCamera = undefined;
++        });
++        this.pendingIosCamera = request;
++        return request;
++    }
++
++    private async addCameraWithoutRestartingAudio(
++        peer: RTCPeerConnection, feed: CallFeed, mic: MediaStreamTrack, selected: MediaStreamTrack | undefined,
++        owns: (replacement?: MediaStreamTrack) => boolean, onFresh?: (video: MediaStreamTrack) => void,
++    ): Promise<boolean> {
++        let capture: MediaStream | undefined;
++        let adopted = false;
++        let fresh = false;
++        try {
++            if (!owns()) return this.isLocalVideoMuted();
++            let video = selected;
++            if (video?.readyState !== "live") {
++                const media = this.client.getMediaHandler();
++                if (!(await media.hasVideoDevice()) || !owns()) return this.isLocalVideoMuted();
++                capture = await media.getUserMediaStream(false, true, false, this, onFresh && (() => { fresh = true; }));
++                if (!owns()) return this.isLocalVideoMuted();
++                video = capture.getVideoTracks()[0];
++                if (capture.getTracks().length !== 1 || video?.readyState !== "live") throw new Error("Missing camera track");
++            }
++            video.enabled = false;
++            const key = getTransceiverKey(SDPStreamMetadataPurpose.Usermedia, "video");
++            const previous = this.transceivers.get(key);
++            let replaced = false;
++            if (previous) {
++                try {
++                    await previous.sender.replaceTrack(video);
++                    replaced = true;
++                } catch (error) {
++                    logger.warn("Camera sender could not replace its track, adding a new sender", error);
++                }
++                if (!owns(replaced ? video : undefined)) return this.isLocalVideoMuted();
++                if (replaced) {
++                    if (previous.direction === "stopped") throw new Error("Camera transceiver stopped");
++                    if (this.remoteOnHold || previous.direction === "inactive") previous.direction = "sendonly";
++                    else if (previous.direction === "recvonly") previous.direction = "sendrecv";
++                }
++            }
++            if (!replaced) {
++                const sender = peer.addTrack(video, feed.stream);
++                const transceiver = peer.getTransceivers().find(t => t.sender === sender);
++                if (transceiver) {
++                    if (this.remoteOnHold) transceiver.direction = "sendonly";
++                    this.transceivers.set(key, transceiver);
++                }
++            }
++            if (capture) {
++                if (selected) feed.stream.removeTrack(selected);
++                feed.stream.addTrack(video);
++            }
++            adopted = true;
++            video.enabled = !this.remoteOnHold;
++            feed.setAudioVideoMuted(null, false);
++            if (fresh) onFresh?.(video);
++            if (previous) await this.sendMetadataUpdate();
++            return this.isLocalVideoMuted();
++        } catch (error) {
++            if (adopted) throw error;
++            if (owns()) this.emit(CallEvent.Error, new CallError(CallErrorCode.NoUserMedia, "Failed to get camera access: ", <Error>error), this);
++            return this.isLocalVideoMuted();
++        } finally {
++            // Non-reusable capture is owned here until its video joins the call feed.
++            if (capture && !adopted) {
++                for (const track of capture.getTracks()) {
++                    if (track !== mic) track.stop();
++                }
++            }
++        }
++    }
++
+     /**
+      * Set whether our outbound video should be muted or not.
+      * @param muted - True to mute the outbound video.
++     * @param onFreshCameraAdopted - Synchronous notification to the initiating request when the iOS 17
++     * camera-only path attaches a freshly captured video track to this call while retaining its microphone.
+      * @returns the new mute state
+      */
+-    public async setLocalVideoMuted(muted: boolean): Promise<boolean> {
++    public async setLocalVideoMuted(muted: boolean, onFreshCameraAdopted?: FreshCameraAdopted): Promise<boolean> {
+         logger.log(`Call ${this.callId} setLocalVideoMuted() running ${muted}`);
+
+         // if we were still thinking about stopping and removing the video
+@@ -1442,7 +1690,10 @@
              this.stopVideoTrackTimer = undefined;
          }
 
 -        if (!(await this.client.getMediaHandler().hasVideoDevice())) {
++        const camera = this.cameraWithExistingMicrophone(muted, onFreshCameraAdopted);
++        if (camera) return camera;
++
 +        if (!(muted && this.hasLocalUserMediaVideoTrack) && !(await this.client.getMediaHandler().hasVideoDevice())) {
              return this.isLocalVideoMuted();
          }
 
-@@ -1454,7 +1466,11 @@
+@@ -1454,14 +1705,17 @@
 
          // we may not have a video track - if not, re-request usermedia
          if (!muted && this.localUsermediaStream!.getVideoTracks().length === 0) {
@@ -214,15 +514,78 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/src/webrtc/call.ts b/node_module
              await this.updateLocalUsermediaStream(stream);
          }
 
-@@ -1968,6 +1984,7 @@
+         this.localUsermediaFeed?.setAudioVideoMuted(null, muted);
+
+         this.updateMuteStatus();
+-        await this.sendMetadataUpdate();
+
+         // if we're muting video, set a timeout to stop & remove the video track so we release
+         // the camera. We wait a short time to do this because when we disable a track, WebRTC
+@@ -1472,13 +1726,22 @@
+         // enough for WebRTC to encode a frame: 120ms should be long enough even if we're only
+         // doing 10fps.
+         if (muted) {
++            const peer = this.peerConn as (RTCPeerConnection & { releaseCameraForCall?: () => void }) | undefined;
++            const stream = this.localUsermediaStream;
++            clearTimeout(this.stopVideoTrackTimer);
+             this.stopVideoTrackTimer = setTimeout(() => {
+-                for (const t of this.localUsermediaStream!.getVideoTracks()) {
+-                    t.stop();
+-                    this.localUsermediaStream!.removeTrack(t);
++                this.stopVideoTrackTimer = undefined;
++                if (!stream || this.callHasEnded() || this.peerConn !== peer || this.localUsermediaStream !== stream || !this.isLocalVideoMuted()) return;
++                const tracks = stream.getVideoTracks();
++                for (const track of tracks) {
++                    track.stop();
++                    stream.removeTrack(track);
+                 }
++                // Android feeds contain canvas stand-ins; their stop() cannot close Camera2.
++                if (tracks.length) peer?.releaseCameraForCall?.();
+             }, 120);
+         }
++        await this.sendMetadataUpdate();
+
+         return this.isLocalVideoMuted();
+     }
+@@ -1968,10 +2231,23 @@
 
      public async onNegotiateReceived(event: MatrixEvent): Promise<void> {
          const content = event.getContent<MCallInviteNegotiate>();
-+        if (this.callHasEnded() || !this.negotiationFromOpponent(event, content)) return;
++        if (this.callHasEnded() || (!this.groupCallId && content.conf_id) || !this.negotiationFromOpponent(event, content)) return;
          const description = content.description;
-         if (!description || !description.sdp || !description.type) {
+-        if (!description || !description.sdp || !description.type) {
++        if (typeof description?.sdp !== "string" || !description.sdp || !["offer", "answer"].includes(description.type)) {
              logger.info(`Call ${this.callId} onNegotiateReceived() ignoring invalid m.call.negotiate event`);
-@@ -1991,6 +2008,14 @@
+             return;
++        }
++        // Matrix can deliver the first camera answer and the peer's own camera
++        // offer in one sync batch. Wait only for this native SRD, before its
++        // negotiated directions and source identity can be checked.
++        if (description.type === "offer" && this.applyingFirstCamera) {
++            const previousPeer = this.peerConn;
++            const handler = this.client.callEventHandler;
++            if (!handler || handler.calls.get(this.callId) !== this) return;
++            await this.applyingFirstCamera.catch(() => undefined);
++            if (this.callHasEnded() || this.peerConn !== previousPeer || this.client.callEventHandler !== handler
++                || handler.calls.get(this.callId) !== this
++                || !this.negotiationFromOpponent(event, content)) return;
+         }
+         // Politeness always follows the direction of the call: in a glare situation,
+         // we pick either the inbound or outbound call, so one side will always be
+@@ -1985,12 +2261,27 @@
+
+         const offerCollision = description.type === "offer" && !readyForOffer;
+
++        const first = this.firstLocalCamera;
++        this.firstLocalCamera = undefined;
++        const previousCameraOffer = this.ignoredCameraOffer;
++        this.ignoredCameraOffer = undefined;
+         this.ignoreOffer = !polite && offerCollision;
+         if (this.ignoreOffer) {
++            if (this.state === CallState.Connected && !this.groupCallId && hasLegacyIosCameraReceiver()) {
++                this.ignoredCameraOffer = singleCameraSource(description.sdp);
++            }
+             logger.info(
                  `Call ${this.callId} onNegotiateReceived() ignoring colliding negotiate event because we're impolite`,
              );
              return;
@@ -237,16 +600,33 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/src/webrtc/call.ts b/node_module
          }
 
          const prevLocalOnHold = this.isLocalOnHold();
-@@ -2007,6 +2032,8 @@
+@@ -2006,7 +2297,24 @@
+
          try {
              this.isSettingRemoteAnswerPending = description.type == "answer";
-             await this.peerConn!.setRemoteDescription(description); // SRD rolls back as needed
+-            await this.peerConn!.setRemoteDescription(description); // SRD rolls back as needed
++            const pc = this.peerConn!;
++            const legacyCamera = this.state === CallState.Connected && !this.groupCallId && !this.remoteOnHold && hasLegacyIosCameraReceiver();
++            const localCamera = legacyCamera && description.type === "answer" ? firstCameraOffer(pc) : undefined;
++            const peerAudio = localCamera ? receiveOnlyCameraAudio(description.sdp, localCamera) : undefined;
++            const userCamera = this.transceivers.get(getTransceiverKey(SDPStreamMetadataPurpose.Usermedia, "video"));
++            let incoming: RTCSessionDescriptionInit = description;
++            if (description.type === "answer") incoming = cameraGlareAnswer(description, localCamera, previousCameraOffer);
++            else if (legacyCamera && first) incoming = firstPeerCameraOffer(pc, description, first, userCamera, sdpStreamMetadata);
++            const setting = pc.setRemoteDescription(incoming);
++            if (peerAudio) this.applyingFirstCamera = setting;
++            try {
++                await setting;
++            } finally {
++                if (this.applyingFirstCamera === setting) this.applyingFirstCamera = undefined;
++            }
 +            if (this.callHasEnded()) return;
++            if (localCamera && peerAudio) this.firstLocalCamera = { local: localCamera, peerAudio };
 +            if (description.type === "answer" && local && !local.replacement) local.answered = true;
              this.isSettingRemoteAnswerPending = false;
 
              logger.debug(`Call ${this.callId} onNegotiateReceived() set remote description: ${description.type}`);
-@@ -2025,15 +2052,19 @@
+@@ -2025,15 +2333,19 @@
                  await this.peerConn!.setLocalDescription(answer);
                  logger.debug(`Call ${this.callId} onNegotiateReceived() create an answer`);
 
@@ -267,7 +647,16 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/src/webrtc/call.ts b/node_module
          }
 
          const newLocalOnHold = this.isLocalOnHold();
-@@ -2102,6 +2133,7 @@
+@@ -2089,6 +2401,8 @@
+     }
+
+     private async wrappedGotLocalOffer(): Promise<void> {
++        this.firstLocalCamera = undefined;
++        this.ignoredCameraOffer = undefined;
+         this.makingOffer = true;
+         try {
+             // XXX: in what situations do we believe gotLocalOffer actually throws? It appears
+@@ -2102,6 +2416,7 @@
              this.getLocalOfferFailed(e as Error);
              return;
          } finally {
@@ -275,7 +664,7 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/src/webrtc/call.ts b/node_module
              this.makingOffer = false;
          }
      }
-@@ -2126,8 +2158,13 @@
+@@ -2126,8 +2441,13 @@
              return;
          }
 
@@ -289,7 +678,7 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/src/webrtc/call.ts b/node_module
          } catch (err) {
              logger.debug(`Call ${this.callId} gotLocalOffer() error setting local description!`, err);
              this.terminate(CallParty.Local, CallErrorCode.SetLocalDescription, true);
-@@ -2175,11 +2212,24 @@
+@@ -2175,11 +2495,24 @@
          );
 
          try {
@@ -318,7 +707,32 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/src/webrtc/call.ts b/node_module
              let code = CallErrorCode.SignallingFailed;
              let message = "Signalling failed";
              if (this.state === CallState.CreateOffer) {
-@@ -2960,6 +3010,16 @@
+@@ -2832,12 +3165,23 @@
+
+         let callFeed: CallFeed;
+         try {
+-            const stream = await this.client.getMediaHandler().getUserMediaStream(audio, video);
++            const media = this.client.getMediaHandler();
++            let fresh = false;
++            const stream = await media.getUserMediaStream(audio, video, true, undefined, () => { fresh = true; });
++            if (this.callHasEnded() && !this.successor) {
++                media.stopUserMediaStream(stream);
++                return;
++            }
+
+             // make sure all the tracks are enabled (same as pushNewLocalFeed -
+             // we probably ought to just have one code path for adding streams)
+             setTracksEnabled(stream.getAudioTracks(), true);
+             setTracksEnabled(stream.getVideoTracks(), true);
++            if (fresh && !this.outgoingMicrophoneReported && !this.groupCallId && !this.successor && !this.callHasEnded()
++                && stream.getAudioTracks().some(track => track.readyState === "live")) {
++                this.outgoingMicrophoneReported = true;
++                this.emit(CallEvent.OutgoingMicrophoneReady, stream, this);
++            }
+
+             callFeed = new CallFeed({
+                 client: this.client,
+@@ -2960,6 +3304,16 @@
          return pc;
      }
 
@@ -335,7 +749,7 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/src/webrtc/call.ts b/node_module
      private partyIdMatches(msg: MCallBase): boolean {
          // They must either match or both be absent (in which case opponentPartyId will be null)
          // Also we ignore party IDs on the invite/offer if the version is 0, so we must do the same
-@@ -2977,6 +3037,7 @@
+@@ -2977,6 +3331,7 @@
 
          logger.debug(`Call ${this.callId} chooseOpponent() running (partyId=${msg.party_id})`);
 
@@ -346,16 +760,146 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/src/webrtc/call.ts b/node_module
 diff --git a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.js b/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.js
 --- a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.js
 +++ b/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.js
-@@ -230,6 +230,8 @@
+@@ -84,6 +84,7 @@
+   CallEvent["RemoteHoldUnhold"] = "remote_hold_unhold";
+   CallEvent["HoldUnhold"] = "hold_unhold";
+   CallEvent["FeedsChanged"] = "feeds_changed";
++  CallEvent["OutgoingMicrophoneReady"] = "outgoing_microphone_ready";
+   CallEvent["AssertedIdentityChanged"] = "asserted_identity_changed";
+   CallEvent["LengthChanged"] = "length_changed";
+   CallEvent["DataChannel"] = "datachannel";
+@@ -165,6 +166,116 @@
+  */
+
+ // The key of the transceiver map (purpose + media type, separated by ':')
++
++// Older iOS 17 WebKit can learn an incoming video SSRC before SRD
++// (see libwebrtc d440358, which changed the handling of early RTX).
++function hasLegacyIosCameraReceiver() {
++    const ua = typeof navigator === "undefined" ? "" : navigator.userAgent;
++    return /\b(?:iPhone|iPad|iPod)\b/.test(ua) && /\bOS 17[_.]/.test(ua) && /AppleWebKit\//.test(ua);
++}
++function singleCameraSource(sdp) {
++    const sections = sdp.split(/(?=^m=)/m);
++    if (sections.length !== 3 || !sections[1].startsWith("m=audio "))
++        return;
++    const video = sections[2];
++    if (!/^m=video \d+ /.test(video) || !/^a=sendrecv\r?$/m.test(video))
++        return;
++    if (video.startsWith("m=video 0 ") && !/^a=bundle-only\r?$/m.test(video))
++        return;
++    if (/^a=(?:rid|simulcast):/m.test(video) || !/^a=rtpmap:\d+ rtx\/90000\r?$/im.test(video))
++        return;
++    const mids = [...video.matchAll(/^a=mid:(\S+)\r?$/gm)];
++    const streams = [...video.matchAll(/^a=msid:(\S+ \S+)\r?$/gm)];
++    const extensions = [...video.matchAll(/^a=extmap:(\d+)(?:\/sendrecv)? urn:ietf:params:rtp-hdrext:sdes:mid\r?$/gm)];
++    const groups = video.match(/^a=ssrc-group:[^\r\n]*/gm);
++    const pair = groups?.length === 1 && /^a=ssrc-group:FID ([1-9]\d{0,9}) ([1-9]\d{0,9})$/.exec(groups[0]);
++    if (mids.length !== 1 || streams.length !== 1 || extensions.length !== 1 || !pair || pair[1] === pair[2])
++        return;
++    if (Number(pair[1]) > 0xffffffff || Number(pair[2]) > 0xffffffff)
++        return;
++    const audioIds = [...sections[1].matchAll(/^a=ssrc:(\d+) /gm)].map(match => match[1]);
++    if (audioIds.includes(pair[1]) || audioIds.includes(pair[2]))
++        return;
++    const attributes = video.match(/^a=ssrc:[^\r\n]*/gm) ?? [];
++    const cnames = new Set();
++    for (const line of attributes) {
++        const source = /^a=ssrc:(\d+) (cname|msid):(.+)$/.exec(line);
++        if (!source || (source[1] !== pair[1] && source[1] !== pair[2]))
++            return;
++        if (source[2] === "cname")
++            cnames.add(source[1]);
++        else if (source[3] !== streams[0][1])
++            return;
++    }
++    if (cnames.size !== 2)
++        return;
++    return { start: sdp.length - video.length, audioMsid: activeAudioMsid(sections[1]), mid: mids[0][1], stream: streams[0][1], ext: extensions[0][1],
++        primary: pair[1], rtx: pair[2] };
++}
++function activeAudioMsid(section) {
++    if (!/^m=audio [1-9]\d* /.test(section) || !/^a=sendrecv\r?$/m.test(section))
++        return;
++    const ids = [...section.matchAll(/^a=msid:(\S+ \S+)\r?$/gm)];
++    return ids.length === 1 ? ids[0][1] : undefined;
++}
++function firstCameraOffer(pc) {
++    if (pc.signalingState !== "have-local-offer" || pc.pendingLocalDescription?.type !== "offer")
++        return;
++    const previous = pc.currentRemoteDescription?.sdp.split(/(?=^m=)/m);
++    if (previous?.length === 2 && previous[1].startsWith("m=audio "))
++        return singleCameraSource(pc.pendingLocalDescription.sdp);
++}
++function receiveOnlyCameraAudio(sdp, local) {
++    const sections = sdp.split(/(?=^m=)/m);
++    if (sections.length !== 3 || !/^m=video [1-9]\d* /.test(sections[2]))
++        return;
++    const lines = sections[2].split(/\r?\n/);
++    if (!lines.includes("a=recvonly") || !lines.includes(`a=mid:${local.mid}`))
++        return;
++    if (!lines.includes(`a=extmap:${local.ext} urn:ietf:params:rtp-hdrext:sdes:mid`))
++        return;
++    if (/^a=(?:msid|ssrc(?:-group)?|rid|simulcast):|^a=(?:sendrecv|sendonly|inactive)\r?$/m.test(sections[2]))
++        return;
++    return activeAudioMsid(sections[1]);
++}
++function inBandCameraSource(desc, remote, local) {
++    if (local.mid !== remote.mid || local.ext !== remote.ext)
++        return desc;
++    if ([local.primary, local.rtx].some(id => id === remote.primary || id === remote.rtx))
++        return desc;
++    // Keep media-level MSID, MID, RTX payloads, and NACK. WebRTC binds the
++    // single incoming video and its retransmissions by their RTP headers.
++    const video = desc.sdp.slice(remote.start).replace(/^a=ssrc(?:-group)?:[^\r\n]*(?:\r?\n|$)/gm, "");
++    return { type: desc.type, sdp: desc.sdp.slice(0, remote.start) + video };
++}
++function cameraGlareAnswer(answer, local, ignored) {
++    if (!ignored || !local)
++        return answer;
++    const remote = singleCameraSource(answer.sdp);
++    if (!remote || ignored.mid !== remote.mid || ignored.stream !== remote.stream || ignored.ext !== remote.ext)
++        return answer;
++    if ([ignored.primary, ignored.rtx].some(id => id === remote.primary || id === remote.rtx))
++        return answer;
++    return inBandCameraSource(answer, remote, local);
++}
++function firstPeerCameraOffer(pc, offer, first, camera, metadata) {
++    if (pc.signalingState !== "stable" || pc.pendingLocalDescription || pc.pendingRemoteDescription)
++        return offer;
++    if (pc.currentRemoteDescription?.type !== "answer" || pc.currentLocalDescription?.type !== "offer")
++        return offer;
++    if (camera?.mid !== first.local.mid || camera.direction !== "sendrecv" || camera.currentDirection !== "sendonly")
++        return offer;
++    // This negotiated usermedia transceiver remains valid after local camera capture is stopped.
++    if (receiveOnlyCameraAudio(pc.currentRemoteDescription.sdp, first.local) !== first.peerAudio)
++        return offer;
++    const remote = singleCameraSource(offer.sdp);
++    if (!remote || remote.audioMsid !== first.peerAudio)
++        return offer;
++    const streamId = remote.stream.split(" ")[0];
++    if (streamId !== first.peerAudio.split(" ")[0] || metadata?.[streamId]?.purpose !== SDPStreamMetadataPurpose.Usermedia)
++        return offer;
++    return inBandCameraSource(offer, remote, first.local);
++}
+
+ // generates keys for the map of transceivers
+ // kind is unfortunately a string rather than MediaType as this is the type of
+@@ -229,7 +340,13 @@
+     // Perfect negotiation state: https://www.w3.org/TR/webrtc/#perfect-negotiation-example
      _defineProperty(this, "makingOffer", false);
      _defineProperty(this, "ignoreOffer", false);
++    _defineProperty(this, "outgoingMicrophoneReported", false);
++    _defineProperty(this, "ignoredCameraOffer", void 0);
++    _defineProperty(this, "firstLocalCamera", void 0);
++    _defineProperty(this, "applyingFirstCamera", void 0);
      _defineProperty(this, "isSettingRemoteAnswerPending", false);
 +    _defineProperty(this, "opponentUserId", void 0);
 +    _defineProperty(this, "pendingNegotiation", void 0);
      _defineProperty(this, "responsePromiseChain", void 0);
      // If candidates arrive before we've picked an opponent (which, in particular,
      // will happen if the opponent sends candidates eagerly before the user answers
-@@ -1113,9 +1115,14 @@
+@@ -1113,9 +1230,14 @@
 
          // updateLocalUsermediaStream() will take the tracks, use them as
          // replacement and throw the stream away, so it isn't reusable
@@ -371,16 +915,138 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.js b/node_module
          logger.error("Call ".concat(_this10.callId, " upgradeCall() failed to upgrade the call"), error);
          _this10.emit(CallEvent.Error, new CallError(CallErrorCode.NoUserMedia, "Failed to get camera access: ", error), _this10);
        }
-@@ -1305,7 +1312,7 @@
+@@ -1288,12 +1410,118 @@
+     })();
+   }
+
++  // On iOS 17, restarting an active microphone to add a camera can interrupt the call's audio session.
++  cameraWithExistingMicrophone(muted, onFreshCameraAdopted) {
++    if (this.pendingIosCamera) {
++      if (!muted) return this.pendingIosCamera;
++      this.pendingIosCamera = void 0;
++      if (!this.hasLocalUserMediaVideoTrack) return Promise.resolve(true);
++    }
++    const peer = this.peerConn;
++    const feed = this.localUsermediaFeed;
++    if (muted || !peer || !feed || this.groupCallId || !hasLegacyIosCameraReceiver() || "getUserMediaForCall" in peer || !this.hasUserMediaVideoSender && !this.opponentSupportsSDPStreamMetadata()) return;
++    const stream = feed.stream;
++    const audioKey = getTransceiverKey(SDPStreamMetadataPurpose.Usermedia, "audio");
++    const videoKey = getTransceiverKey(SDPStreamMetadataPurpose.Usermedia, "video");
++    const audio = this.transceivers.get(audioKey)?.sender;
++    const previous = this.transceivers.get(videoKey);
++    const previousTrack = previous?.sender.track;
++    const videos = stream.getVideoTracks();
++    if (videos.length > 1 || videos.length && previous) return;
++    const selected = videos[0];
++    const mic = audio?.track;
++    if (!mic || mic.readyState !== "live" || !stream.getAudioTracks().includes(mic)) return;
++    const current = () => this.pendingIosCamera === request && !this.callHasEnded() && this.peerConn === peer && this.localUsermediaFeed === feed && feed.stream === stream && audio === this.transceivers.get(audioKey)?.sender && audio?.track === mic && mic.readyState === "live" && stream.getAudioTracks().includes(mic);
++    const owns = (replacement) => current() && stream.getVideoTracks().length === videos.length && stream.getVideoTracks()[0] === selected && this.transceivers.get(videoKey) === previous && (previous?.sender.track === previousTrack || previous?.sender.track === replacement);
++    const reportFresh = onFreshCameraAdopted && ((video) => {
++      if (!current() || this.remoteOnHold || feed.isVideoMuted() || !video.enabled || video.readyState !== "live" || stream.getVideoTracks().length !== 1 || stream.getVideoTracks()[0] !== video || this.transceivers.get(videoKey)?.sender.track !== video) return;
++      try {
++        onFreshCameraAdopted(video, mic);
++      } catch (error) {
++        logger.warn("Fresh camera observer failed", error);
++      }
++    });
++    const request = Promise.resolve().then(
++      () => this.addCameraWithoutRestartingAudio(peer, feed, mic, selected, owns, reportFresh)
++    ).finally(() => {
++      if (this.pendingIosCamera === request) this.pendingIosCamera = void 0;
++    });
++    this.pendingIosCamera = request;
++    return request;
++  }
++  async addCameraWithoutRestartingAudio(peer, feed, mic, selected, owns, onFresh) {
++    let capture;
++    let adopted = false;
++    let fresh = false;
++    try {
++      if (!owns()) return this.isLocalVideoMuted();
++      let video = selected;
++      if (video?.readyState !== "live") {
++        const media = this.client.getMediaHandler();
++        if (!await media.hasVideoDevice() || !owns()) return this.isLocalVideoMuted();
++        capture = await media.getUserMediaStream(false, true, false, this, onFresh && (() => {
++          fresh = true;
++        }));
++        if (!owns()) return this.isLocalVideoMuted();
++        video = capture.getVideoTracks()[0];
++        if (capture.getTracks().length !== 1 || video?.readyState !== "live") throw new Error("Missing camera track");
++      }
++      video.enabled = false;
++      const key = getTransceiverKey(SDPStreamMetadataPurpose.Usermedia, "video");
++      const previous = this.transceivers.get(key);
++      let replaced = false;
++      if (previous) {
++        try {
++          await previous.sender.replaceTrack(video);
++          replaced = true;
++        } catch (error) {
++          logger.warn("Camera sender could not replace its track, adding a new sender", error);
++        }
++        if (!owns(replaced ? video : void 0)) return this.isLocalVideoMuted();
++        if (replaced) {
++          if (previous.direction === "stopped") throw new Error("Camera transceiver stopped");
++          if (this.remoteOnHold || previous.direction === "inactive") previous.direction = "sendonly";
++          else if (previous.direction === "recvonly") previous.direction = "sendrecv";
++        }
++      }
++      if (!replaced) {
++        const sender = peer.addTrack(video, feed.stream);
++        const transceiver = peer.getTransceivers().find((t) => t.sender === sender);
++        if (transceiver) {
++          if (this.remoteOnHold) transceiver.direction = "sendonly";
++          this.transceivers.set(key, transceiver);
++        }
++      }
++      if (capture) {
++        if (selected) feed.stream.removeTrack(selected);
++        feed.stream.addTrack(video);
++      }
++      adopted = true;
++      video.enabled = !this.remoteOnHold;
++      feed.setAudioVideoMuted(null, false);
++      if (fresh) onFresh?.(video);
++      if (previous) await this.sendMetadataUpdate();
++      return this.isLocalVideoMuted();
++    } catch (error) {
++      if (adopted) throw error;
++      if (owns()) this.emit(CallEvent.Error, new CallError(CallErrorCode.NoUserMedia, "Failed to get camera access: ", error), this);
++      return this.isLocalVideoMuted();
++    } finally {
++      if (capture && !adopted) {
++        for (const track of capture.getTracks()) {
++          if (track !== mic) track.stop();
++        }
++      }
++    }
++  }
+   /**
+    * Set whether our outbound video should be muted or not.
+    * @param muted - True to mute the outbound video.
++   * @param onFreshCameraAdopted - Synchronous notification to the initiating request when the iOS 17
++   * camera-only path attaches a freshly captured video track to this call while retaining its microphone.
+    * @returns the new mute state
+    */
+-  setLocalVideoMuted(muted) {
++  setLocalVideoMuted(muted, onFreshCameraAdopted) {
+     var _this14 = this;
+     return _asyncToGenerator(function* () {
+       var _this14$localUsermedi2;
+@@ -1305,7 +1533,9 @@
          clearTimeout(_this14.stopVideoTrackTimer);
          _this14.stopVideoTrackTimer = undefined;
        }
 -      if (!(yield _this14.client.getMediaHandler().hasVideoDevice())) {
++      const camera = _this14.cameraWithExistingMicrophone(muted, onFreshCameraAdopted);
++      if (camera) return camera;
 +      if (!(muted && _this14.hasLocalUserMediaVideoTrack) && !(yield _this14.client.getMediaHandler().hasVideoDevice())) {
          return _this14.isLocalVideoMuted();
        }
        if (!_this14.hasUserMediaVideoSender && !muted) {
-@@ -1317,7 +1324,11 @@
+@@ -1317,12 +1547,15 @@
 
        // we may not have a video track - if not, re-request usermedia
        if (!muted && _this14.localUsermediaStream.getVideoTracks().length === 0) {
@@ -393,36 +1059,115 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.js b/node_module
          yield _this14.updateLocalUsermediaStream(stream);
        }
        (_this14$localUsermedi2 = _this14.localUsermediaFeed) === null || _this14$localUsermedi2 === void 0 ? void 0 : _this14$localUsermedi2.setAudioVideoMuted(null, muted);
-@@ -1747,6 +1758,7 @@
+       _this14.updateMuteStatus();
+-      yield _this14.sendMetadataUpdate();
+
+       // if we're muting video, set a timeout to stop & remove the video track so we release
+       // the camera. We wait a short time to do this because when we disable a track, WebRTC
+@@ -1333,13 +1566,23 @@
+       // enough for WebRTC to encode a frame: 120ms should be long enough even if we're only
+       // doing 10fps.
+       if (muted) {
+-        _this14.stopVideoTrackTimer = setTimeout(() => {
+-          for (var t of _this14.localUsermediaStream.getVideoTracks()) {
+-            t.stop();
+-            _this14.localUsermediaStream.removeTrack(t);
+-          }
+-        }, 120);
+-      }
++          const peer = _this14.peerConn;
++          const stream = _this14.localUsermediaStream;
++          clearTimeout(_this14.stopVideoTrackTimer);
++          _this14.stopVideoTrackTimer = setTimeout(() => {
++              _this14.stopVideoTrackTimer = undefined;
++              if (!stream || _this14.callHasEnded() || _this14.peerConn !== peer || _this14.localUsermediaStream !== stream || !_this14.isLocalVideoMuted()) return;
++              const tracks = stream.getVideoTracks();
++              for (const track of tracks) {
++                  track.stop();
++                  stream.removeTrack(track);
++              }
++              // Android feeds contain canvas stand-ins; their stop() cannot close Camera2.
++              if (tracks.length) peer?.releaseCameraForCall?.();
++          }, 120);
++      }
++      yield _this14.sendMetadataUpdate();
++
+       return _this14.isLocalVideoMuted();
+     })();
+   }
+@@ -1747,10 +1990,21 @@
      var _this24 = this;
      return _asyncToGenerator(function* () {
        var content = event.getContent();
-+      if (_this24.callHasEnded() || !_this24.negotiationFromOpponent(event, content)) return;
++      if (_this24.callHasEnded() || (!_this24.groupCallId && content.conf_id) || !_this24.negotiationFromOpponent(event, content)) return;
        var description = content.description;
-       if (!description || !description.sdp || !description.type) {
+-      if (!description || !description.sdp || !description.type) {
++      if (typeof description?.sdp !== "string" || !description.sdp || !["offer", "answer"].includes(description.type)) {
          logger.info("Call ".concat(_this24.callId, " onNegotiateReceived() ignoring invalid m.call.negotiate event"));
-@@ -1766,6 +1778,11 @@
+         return;
++      }
++      // Two room events in the same sync can overlap this native SRD.
++      if (description.type === "offer" && _this24.applyingFirstCamera) {
++        const previousPeer = _this24.peerConn;
++        const handler = _this24.client.callEventHandler;
++        if (!handler || handler.calls.get(_this24.callId) !== _this24) return;
++        yield _this24.applyingFirstCamera.catch(() => undefined);
++        if (_this24.callHasEnded() || _this24.peerConn !== previousPeer || _this24.client.callEventHandler !== handler
++            || handler.calls.get(_this24.callId) !== _this24
++          || !_this24.negotiationFromOpponent(event, content)) return;
+       }
+       // Politeness always follows the direction of the call: in a glare situation,
+       // we pick either the inbound or outbound call, so one side will always be
+@@ -1761,10 +2015,22 @@
+       // https://w3c.github.io/webrtc-pc/#perfect-negotiation-example
+       var readyForOffer = !_this24.makingOffer && (_this24.peerConn.signalingState === "stable" || _this24.isSettingRemoteAnswerPending);
+       var offerCollision = description.type === "offer" && !readyForOffer;
++      const first = _this24.firstLocalCamera;
++      _this24.firstLocalCamera = undefined;
++      const previousCameraOffer = _this24.ignoredCameraOffer;
++      _this24.ignoredCameraOffer = undefined;
+       _this24.ignoreOffer = !polite && offerCollision;
+       if (_this24.ignoreOffer) {
++        if (_this24.state === CallState.Connected && !_this24.groupCallId && hasLegacyIosCameraReceiver()) {
++          _this24.ignoredCameraOffer = singleCameraSource(description.sdp);
++        }
          logger.info("Call ".concat(_this24.callId, " onNegotiateReceived() ignoring colliding negotiate event because we're impolite"));
          return;
-       }
++      }
 +      var local = _this24.peerConn.signalingState === "have-local-offer" ? _this24.pendingNegotiation : undefined;
 +      var finishReplacement;
 +      if (local && polite && offerCollision && !local.replacement) {
 +        local.replacement = new Promise(resolve => { finishReplacement = resolve; });
-+      }
+       }
        var prevLocalOnHold = _this24.isLocalOnHold();
        var sdpStreamMetadata = content[SDPStreamMetadataKey];
-       if (sdpStreamMetadata) {
-@@ -1776,6 +1793,8 @@
+@@ -1775,7 +2041,24 @@
+       }
        try {
          _this24.isSettingRemoteAnswerPending = description.type == "answer";
-         yield _this24.peerConn.setRemoteDescription(description); // SRD rolls back as needed
+-        yield _this24.peerConn.setRemoteDescription(description); // SRD rolls back as needed
++        const pc = _this24.peerConn;
++        const legacyCamera = _this24.state === CallState.Connected && !_this24.groupCallId && !_this24.remoteOnHold && hasLegacyIosCameraReceiver();
++        const localCamera = legacyCamera && description.type === "answer" ? firstCameraOffer(pc) : undefined;
++        const peerAudio = localCamera ? receiveOnlyCameraAudio(description.sdp, localCamera) : undefined;
++        const userCamera = _this24.transceivers.get(getTransceiverKey(SDPStreamMetadataPurpose.Usermedia, "video"));
++        let incoming = description;
++        if (description.type === "answer") incoming = cameraGlareAnswer(description, localCamera, previousCameraOffer);
++        else if (legacyCamera && first) incoming = firstPeerCameraOffer(pc, description, first, userCamera, sdpStreamMetadata);
++        const setting = pc.setRemoteDescription(incoming);
++        if (peerAudio) _this24.applyingFirstCamera = setting;
++        try {
++          yield setting;
++        } finally {
++          if (_this24.applyingFirstCamera === setting) _this24.applyingFirstCamera = undefined;
++        }
 +        if (_this24.callHasEnded()) return;
++        if (localCamera && peerAudio) _this24.firstLocalCamera = { local: localCamera, peerAudio };
 +        if (description.type === "answer" && local && !local.replacement) local.answered = true;
          _this24.isSettingRemoteAnswerPending = false;
          logger.debug("Call ".concat(_this24.callId, " onNegotiateReceived() set remote description: ").concat(description.type));
          if (description.type === "offer") {
-@@ -1791,15 +1810,19 @@
+@@ -1791,15 +2074,19 @@
            }
            yield _this24.peerConn.setLocalDescription(answer);
            logger.debug("Call ".concat(_this24.callId, " onNegotiateReceived() create an answer"));
@@ -443,7 +1188,16 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.js b/node_module
        }
        var newLocalOnHold = _this24.isLocalOnHold();
        if (prevLocalOnHold !== newLocalOnHold) {
-@@ -1866,6 +1889,7 @@
+@@ -1853,6 +2140,8 @@
+   wrappedGotLocalOffer() {
+     var _this26 = this;
+     return _asyncToGenerator(function* () {
++      _this26.firstLocalCamera = undefined;
++      _this26.ignoredCameraOffer = undefined;
+       _this26.makingOffer = true;
+       try {
+         // XXX: in what situations do we believe gotLocalOffer actually throws? It appears
+@@ -1866,6 +2155,7 @@
          _this26.getLocalOfferFailed(e);
          return;
        } finally {
@@ -451,7 +1205,7 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.js b/node_module
          _this26.makingOffer = false;
        }
      })();
-@@ -1887,8 +1911,12 @@
+@@ -1887,8 +2177,12 @@
          _this27.terminate(CallParty.Local, CallErrorCode.CreateOffer, true);
          return;
        }
@@ -464,7 +1218,7 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.js b/node_module
        } catch (err) {
          logger.debug("Call ".concat(_this27.callId, " gotLocalOffer() error setting local description!"), err);
          _this27.terminate(CallParty.Local, CallErrorCode.SetLocalDescription, true);
-@@ -1928,10 +1956,20 @@
+@@ -1928,10 +2222,20 @@
        var discardCount = _this27.discardDuplicateCandidates();
        logger.info("Call ".concat(_this27.callId, " gotLocalOffer() discarding ").concat(discardCount, " candidates that will be sent in offer"));
        try {
@@ -488,7 +1242,32 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.js b/node_module
          var code = CallErrorCode.SignallingFailed;
          var message = "Signalling failed";
          if (_this27.state === CallState.CreateOffer) {
-@@ -2437,6 +2475,14 @@
+@@ -2320,12 +2624,23 @@
+       var callFeed;
+       try {
+         var _this33$client$getDev;
+-        var stream = yield _this33.client.getMediaHandler().getUserMediaStream(audio, video);
++        const media = _this33.client.getMediaHandler();
++        let fresh = false;
++        var stream = yield media.getUserMediaStream(audio, video, true, undefined, () => { fresh = true; });
++        if (_this33.callHasEnded() && !_this33.successor) {
++          media.stopUserMediaStream(stream);
++          return;
++        }
+
+         // make sure all the tracks are enabled (same as pushNewLocalFeed -
+         // we probably ought to just have one code path for adding streams)
+         setTracksEnabled(stream.getAudioTracks(), true);
+         setTracksEnabled(stream.getVideoTracks(), true);
++        if (fresh && !_this33.outgoingMicrophoneReported && !_this33.groupCallId && !_this33.successor && !_this33.callHasEnded()
++          && stream.getAudioTracks().some(track => track.readyState === "live")) {
++          _this33.outgoingMicrophoneReported = true;
++          _this33.emit(CallEvent.OutgoingMicrophoneReady, stream, _this33);
++        }
+         callFeed = new CallFeed({
+           client: _this33.client,
+           roomId: _this33.roomId,
+@@ -2437,6 +2752,14 @@
      (_this$stats = this.stats) === null || _this$stats === void 0 ? void 0 : _this$stats.addStatsReportGatherer(this.callId, opponentMemberId, pc);
      return pc;
    }
@@ -503,7 +1282,7 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.js b/node_module
    partyIdMatches(msg) {
      // They must either match or both be absent (in which case opponentPartyId will be null)
      // Also we ignore party IDs on the invite/offer if the version is 0, so we must do the same
-@@ -2453,6 +2499,7 @@
+@@ -2453,6 +2776,7 @@
      // I choo-choo-choose you
      var msg = ev.getContent();
      logger.debug("Call ".concat(this.callId, " chooseOpponent() running (partyId=").concat(msg.party_id, ")"));
@@ -514,16 +1293,65 @@ diff --git a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.js b/node_module
 diff --git a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.d.ts b/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.d.ts
 --- a/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.d.ts
 +++ b/node_modules/matrix-js-sdk-bastyon/lib/webrtc/call.d.ts
-@@ -226,6 +226,8 @@
+@@ -65,6 +65,7 @@
+     RemoteHoldUnhold = "remote_hold_unhold",
+     HoldUnhold = "hold_unhold",
+     FeedsChanged = "feeds_changed",
++    OutgoingMicrophoneReady = "outgoing_microphone_ready",
+     AssertedIdentityChanged = "asserted_identity_changed",
+     LengthChanged = "length_changed",
+     DataChannel = "datachannel",
+@@ -178,6 +179,7 @@
+ export type CallEventHandlerMap = {
+     [CallEvent.DataChannel]: (channel: RTCDataChannel, call: MatrixCall) => void;
+     [CallEvent.FeedsChanged]: (feeds: CallFeed[], call: MatrixCall) => void;
++    [CallEvent.OutgoingMicrophoneReady]: (stream: MediaStream, call: MatrixCall) => void;
+     [CallEvent.Replaced]: (newCall: MatrixCall, oldCall: MatrixCall) => void;
+     [CallEvent.Error]: (error: CallError, call: MatrixCall) => void;
+     [CallEvent.RemoteHoldUnhold]: (onHold: boolean, call: MatrixCall) => void;
+@@ -190,6 +192,8 @@
+     [CallEvent.SendVoipEvent]: (event: VoipEvent, call: MatrixCall) => void;
+     [CallEvent.PeerConnectionCreated]: (peerConn: RTCPeerConnection, call: MatrixCall) => void;
+ };
++type FreshCameraAdopted = (video: MediaStreamTrack, mic: MediaStreamTrack) => void;
++
+ export declare class MatrixCall extends TypedEventEmitter<CallEvent, CallEventHandlerMap> {
+     roomId: string;
+     callId: string;
+@@ -225,7 +229,14 @@
+     private callStatsAtEnd?;
      private makingOffer;
      private ignoreOffer;
++    private outgoingMicrophoneReported;
++    private ignoredCameraOffer;
++    private firstLocalCamera;
++    private applyingFirstCamera;
++    private pendingIosCamera;
      private isSettingRemoteAnswerPending;
 +    private opponentUserId?;
 +    private pendingNegotiation?;
      private responsePromiseChain?;
      private remoteCandidateBuffer;
      private remoteAssertedIdentity?;
-@@ -538,6 +540,7 @@
+@@ -404,12 +415,16 @@
+      * @param stream - to use a replacement for the local usermedia stream
+      */
+     updateLocalUsermediaStream(stream: MediaStream, forceAudio?: boolean, forceVideo?: boolean): Promise<void>;
++    private cameraWithExistingMicrophone;
++    private addCameraWithoutRestartingAudio;
+     /**
+      * Set whether our outbound video should be muted or not.
+      * @param muted - True to mute the outbound video.
++     * @param onFreshCameraAdopted - Synchronous notification to the initiating request when the iOS 17
++     * camera-only path attaches a freshly captured video track to this call while retaining its microphone.
+      * @returns the new mute state
+      */
+-    setLocalVideoMuted(muted: boolean): Promise<boolean>;
++    setLocalVideoMuted(muted: boolean, onFreshCameraAdopted?: FreshCameraAdopted): Promise<boolean>;
+     /**
+      * Check if local video is muted.
+      *
+@@ -538,6 +553,7 @@
      placeCallWithCallFeeds(callFeeds: CallFeed[], requestScreenshareFeed?: boolean): Promise<void>;
      private pickServersForId;
      private createPeerConnection;

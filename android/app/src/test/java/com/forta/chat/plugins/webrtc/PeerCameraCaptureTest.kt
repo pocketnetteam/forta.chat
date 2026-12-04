@@ -23,4 +23,26 @@ class PeerCameraCaptureTest {
         assertTrue(capture.canAttach("waiting"))
         assertTrue(capture.start("waiting", setOf("waiting")) {})
     }
+    @Test fun onlyTheSamePeerCanReleaseOrReopenAnUpgradedCamera() {
+        val camera = PeerCameraCapture()
+        val peers = setOf("caller", "other")
+        val retired = mutableListOf<String>()
+        assertTrue(camera.start("caller", peers) {})
+        assertFalse(camera.pause("other", peers) { retired += "other" })
+        assertFalse(camera.pause("caller", setOf("other")) { retired += "ended" })
+        assertTrue(camera.pause("caller", peers) { retired += "caller" })
+        assertEquals(listOf("caller"), retired)
+        assertFalse(camera.start("other", peers) { fail("foreign peer resumed the capture") })
+        assertTrue(camera.start("caller", peers) {})
+    }
+
+    @Test fun anInitialVideoCallGetsAnUnambiguousOwnerBeforeItCanReleaseTheInput() {
+        val camera = PeerCameraCapture()
+        var stops = 0
+        assertFalse(camera.pause("caller", setOf("caller", "other")) { stops++ })
+        assertTrue(camera.pause("caller", setOf("caller")) { stops++ })
+        assertEquals(1, stops)
+        assertFalse(camera.canAttach("other"))
+    }
+
 }

@@ -442,6 +442,14 @@ class WebRTCPlugin : Plugin() {
     }
 
     @PluginMethod
+    fun releaseLocalCamera(call: PluginCall) {
+        val peerId = call.getString("peerId")
+        if (peerId.isNullOrEmpty()) { call.reject("Missing peerId"); return }
+        manager?.releaseCallCamera(peerId)
+        call.resolve()
+    }
+
+    @PluginMethod
     fun setVideoEnabled(call: PluginCall) {
         val enabled = call.getBoolean("enabled", true) ?: true
         manager?.setVideoEnabled(enabled)

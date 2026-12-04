@@ -10,6 +10,11 @@ internal class CameraDeviceSlot(private val releaseWorker: Executor) {
 
     fun acquire(): Lease? = if (occupied.compareAndSet(false, true)) Lease() else null
 
+    fun acquireForCamera(names: Array<String>, front: Boolean, isFront: (String) -> Boolean): Pair<String, Lease> {
+        val name = names.firstOrNull { isFront(it) == front } ?: names.firstOrNull() ?: error("No camera found")
+        return name to checkNotNull(acquire()) { "Camera is busy or still closing" }
+    }
+
     inner class Lease internal constructor() {
         private val retiring = AtomicBoolean()
         val released = CompletableFuture<Unit>()

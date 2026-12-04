@@ -111,11 +111,23 @@ export const IncomingCallKit = registerPlugin<IncomingCallKitPlugin>('IncomingCa
  * so the JS watchdog can end our call cleanly when iOS hands the audio
  * session to a real cellular phone call / Siri / system alarm.
  */
+export interface IOSInterruption {
+  mayBeCaptureHandoff?: boolean;
+  outgoingGeneration?: number;
+  cameraGeneration?: number;
+  cameraReceipt?: number;
+}
+
 export interface IOSCallAudioPlugin {
   requestRecordPermission(): Promise<{ granted: boolean }>;
   probeAvailability(): Promise<AudioProbeResult>;
-  start(opts: { callType: string }): Promise<void>;
-  stop(): Promise<void>;
+  checkMicrophoneHandoff(): Promise<{ active: boolean }>;
+  beginOutgoingRouting(opts: { generation: number; callId: string; callType: string; placed?: boolean }): Promise<{ deferred: boolean }>;
+  confirmOutgoingInterruption(opts: { generation: number }): Promise<{ active: boolean; microphoneLost?: boolean; cameraMuted?: boolean }>;
+  confirmCameraHandoff(opts: { generation: number; receipt: number }): Promise<{ active: boolean }>;
+  cancelOutgoingRouting(opts: { generation: number }): Promise<void>;
+  start(opts: { callType: string; outgoingGeneration?: number }): Promise<{ cancelled?: boolean } | void>;
+  stop(opts?: { callId?: string }): Promise<void>;
   forceStop(): Promise<void>;
   getStatus(): Promise<{
     mode: string;
@@ -130,7 +142,7 @@ export interface IOSCallAudioPlugin {
    */
   addListener(
     event: 'audioInterruptionBegan',
-    cb: () => void,
+    cb: (data?: IOSInterruption) => void,
   ): Promise<PluginListenerHandle>;
   /**
    * AVAudioSession.interruptionNotification (.ended). The `shouldResume`
@@ -432,16 +444,16 @@ export function createIOSNativeCallAdapter(): NativeCallNativePlugin {
 
     async startAudioRouting(opts) {
       try {
-        await IOSCallAudio.start(opts);
+        if ((await IOSCallAudio.start(opts))?.cancelled) return;
       } catch (e) {
         console.warn('[NativeCallBridge.iOS] startAudioRouting failed:', e);
       }
       await releaseCallKitAudio();
     },
 
-    async stopAudioRouting() {
+    async stopAudioRouting(opts) {
       try {
-        await IOSCallAudio.stop();
+        await IOSCallAudio.stop(opts);
       } catch (e) {
         console.warn('[NativeCallBridge.iOS] stopAudioRouting failed:', e);
       }

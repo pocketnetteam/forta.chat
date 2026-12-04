@@ -10,7 +10,8 @@ import { ensureCallHangupContextProvider } from "./call-hangup-context";
 import { stopAllSounds } from "./call-sounds";
 import { checkOtherTabHasCall } from "./call-tab-lock";
 
-import { isNative } from "@/shared/lib/platform";
+import { isIOS, isNative } from "@/shared/lib/platform";
+import { prepareIOSOutgoingRouting, startIOSOutgoingRouting } from "./ios-outgoing-audio-routing";
 import { useBugReport } from "@/features/bug-report";
 import { tRaw } from "@/shared/lib/i18n";
 import { useToast } from "@/shared/lib/use-toast";
@@ -265,6 +266,7 @@ async function startCallInner(roomId: string, type: CallType) {
   // dialing path failed to complete cleanly.
   releaseOutgoingLock();
   wireCallEvents(call, "outgoing");
+  if (isIOS) prepareIOSOutgoingRouting(call, type, () => callStore.matrixCall);
 
   // Late-arriving profile patch — only schedule when resolvePeerInfo's
   // 500ms timer fell through to the raw address (peerName === peerAddress
@@ -331,7 +333,11 @@ async function startCallInner(roomId: string, type: CallType) {
     // the dial-tone UX. Not for a call hung up while it was being placed:
     // its teardown already ran, and the routing would outlive it.
     if (isNative && call.callHasEnded?.() !== true) {
-      void nativeCallBridge.startAudioRouting({ callType: type, callId: call.callId });
+      const start = (outgoingGeneration?: number) => {
+        void nativeCallBridge.startAudioRouting({ callType: type, callId: call.callId, ...(outgoingGeneration && { outgoingGeneration }) });
+      };
+      if (isIOS) void startIOSOutgoingRouting(call, start, () => callStore.matrixCall === call, type);
+      else start();
     }
   } catch (e) {
     console.error("[call-service] Failed to place call:", e);
