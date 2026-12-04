@@ -423,6 +423,17 @@ describe("chat-store — history-load repairs (review follow-ups)", () => {
     await expect(store.isRoomInSyncWithSdk("!a:s")).resolves.toBe(false);
   });
 
+  it("does not reparse a stored original for another homeserver's edit", async () => {
+    stored.set("$m", row("$m", { lastEditTs: 0 }));
+    room = makeRoomWith([
+      text("$m", 1),
+      ev({ type: "m.room.message", content: { msgtype: "m.text", body: "* new", "m.relates_to": { rel_type: "m.replace", event_id: "$m" } }, event_id: "$edit", sender: "@peer:other", origin_server_ts: 2 }),
+    ]);
+    await store.loadRoomMessages("!a:s");
+    await flush();
+    expect(kit.eventWriter.writeMessages).not.toHaveBeenCalled();
+  });
+
   it("writes what it already decrypted even if the user left meanwhile", async () => {
     room = makeRoomWith([text("$new", 1_000)]);
     const pending = store.loadRoomMessages("!a:s");

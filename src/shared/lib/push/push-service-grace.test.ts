@@ -106,6 +106,27 @@ describe('PushService.tryTargetedFetch grace delay', () => {
     expect(result).toEqual({ senderName: 'Alice', body: 'hello there' });
   });
 
+  it('does not post private message text when the originating account left during fetch', async () => {
+    const { pushService } = await import('./push-service');
+    const { PushData } = await import('./push-data-plugin');
+    const service = pushService as unknown as {
+      matrixClient: unknown;
+      tryDecryptAndReplace(data: { room_id: string; event_id: string }): Promise<void>;
+    };
+    service.matrixClient = { getRoom: () => null };
+    let finish!: () => void;
+    fetchRoomEvent.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ type: 'm.room.message', sender: '@old:hs', content: { body: 'old account message' } });
+    }));
+    const pending = service.tryDecryptAndReplace({ room_id: '!old:hs', event_id: '$old' });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(finish).toBeDefined();
+    service.matrixClient = { getRoom: () => null };
+    finish();
+    await pending;
+    expect(PushData.replaceNotificationContent).not.toHaveBeenCalled();
+  });
+
   it('skips the wait when graceMs is omitted (backwards compatibility)', async () => {
     const tryTargetedFetch = await getTargetedFetch();
     fetchRoomEvent.mockResolvedValue({

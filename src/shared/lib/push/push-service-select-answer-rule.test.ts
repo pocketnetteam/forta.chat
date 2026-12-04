@@ -67,7 +67,8 @@ function makeClient(rules: unknown[]): Client {
 
 async function ensure(client: Client): Promise<void> {
   const mod = await import('./push-service');
-  const svc = mod.pushService as unknown as { ensureCallSelectAnswerPushRule: (c: Client) => Promise<void> };
+  const svc = mod.pushService as unknown as { matrixClient: Client; ensureCallSelectAnswerPushRule: (c: Client) => Promise<void> };
+  svc.matrixClient = client;
   return svc.ensureCallSelectAnswerPushRule(client);
 }
 

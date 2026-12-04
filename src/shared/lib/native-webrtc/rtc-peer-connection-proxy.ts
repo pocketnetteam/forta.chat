@@ -79,7 +79,7 @@ function nextSignalingState(isLocal: boolean, type: RTCSdpType): RTCSignalingSta
  * Audio comes from the shared silent source, video from a 1x1 canvas; where Web
  * Audio is unavailable the audio slot falls back to a canvas track.
  */
-function createPlaceholderTrack(kind: string): MediaStreamTrack | undefined {
+function createPlaceholderTrack(kind: string, frameRate = 0): MediaStreamTrack | undefined {
   if (kind !== "video") {
     const track = createSilentAudioTrack();
     if (track) return track;
@@ -87,7 +87,7 @@ function createPlaceholderTrack(kind: string): MediaStreamTrack | undefined {
   const canvas = document.createElement("canvas");
   canvas.width = 1;
   canvas.height = 1;
-  return canvas.captureStream(0).getVideoTracks()[0];
+  return canvas.captureStream(frameRate).getVideoTracks()[0];
 }
 
 class NativeRTCPeerConnection extends EventTarget {
@@ -166,6 +166,7 @@ class NativeRTCPeerConnection extends EventTarget {
 
   private listeners: PluginListenerHandle[] = [];
   private _closed = false;
+  private _cameraRelease?: Promise<void>;
   private _iceGatheringTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Session 03 — ICE watchdog timers.
@@ -387,6 +388,10 @@ class NativeRTCPeerConnection extends EventTarget {
       console.error("[NativeRTCProxy] Failed to initialize:", e);
       this._initError = e as Error;
       this._resolveReady(); // resolve anyway so methods don't hang forever
+    } finally {
+      // close() during init already emptied the list: whatever was added
+      // after it would stay on the plugin for the rest of the process.
+      if (this._closed) this._removeListeners();
     }
   }
 
@@ -396,6 +401,22 @@ class NativeRTCPeerConnection extends EventTarget {
     if (this._initError) {
       throw this._initError;
     }
+  }
+
+  /** Release physical capture for this connection after the SDK removes its video stand-in. */
+  releaseCameraForCall(): void {
+    if (this._closed) return;
+    this._cameraRelease = NativeWebRTC.releaseLocalCamera({ peerId: this._peerId }).catch(() => {
+      console.warn("[NativeRTCProxy] Could not release the call camera");
+    });
+  }
+
+  /** Used by the Matrix media handler for an existing call, after its capture queue advances. */
+  async getUserMediaForCall(constraints: MediaStreamConstraints): Promise<MediaStream> {
+    await this._waitReady();
+    if (this._cameraRelease) await this._cameraRelease;
+    if (this._closed) throw new DOMException("Peer connection has closed", "InvalidStateError");
+    return nativeGetUserMedia(constraints, this._peerId);
   }
 
   // -----------------------------------------------------------------------
@@ -776,6 +797,13 @@ class NativeRTCPeerConnection extends EventTarget {
   // Close
   // -----------------------------------------------------------------------
 
+  private _removeListeners(): void {
+    for (const handle of this.listeners) {
+      handle.remove();
+    }
+    this.listeners = [];
+  }
+
   close(): void {
     if (this._closed) return;
     this._closed = true;
@@ -798,10 +826,7 @@ class NativeRTCPeerConnection extends EventTarget {
     console.log("[NativeRTCProxy] close, peerId:", this._peerId);
     NativeWebRTC.closePeerConnection({ peerId: this._peerId }).catch(() => {});
 
-    for (const handle of this.listeners) {
-      handle.remove();
-    }
-    this.listeners = [];
+    this._removeListeners();
     this._remoteStreams.clear();
     this._remoteTracks.clear();
   }
@@ -1051,14 +1076,21 @@ export function getRealGetUserMedia(): typeof navigator.mediaDevices.getUserMedi
 }
 
 async function nativeGetUserMedia(
-  constraints?: MediaStreamConstraints
+  constraints?: MediaStreamConstraints,
+  peerId?: string,
 ): Promise<MediaStream> {
   const hasVideo = !!constraints?.video;
   console.log("[NativeRTCProxy] getUserMedia, video:", hasVideo);
 
+  // The SDK uses this stream to confirm that the camera switched on. An old
+  // WebView without canvas capture must reject before native attaches real video.
+  const prepared = peerId ? createLocalPlaceholderStream(hasVideo, true) : undefined;
   try {
-    await NativeWebRTC.startLocalMedia({ hasVideo });
+    await NativeWebRTC.startLocalMedia(peerId ? { hasVideo, peerId } : { hasVideo });
   } catch (e: unknown) {
+    if (prepared) {
+      for (const track of [...prepared.getAudioTracks(), ...prepared.getVideoTracks()]) track.stop();
+    }
     // Session 01 / H0: the native side rejects `startLocalMedia` with code
     // `audio_source_failed` when libwebrtc's createAudioSource/Track returns
     // null (OEM audio deadlock, mic held by another app, AudioRecord refused
@@ -1085,33 +1117,33 @@ async function nativeGetUserMedia(
     );
   }
 
-  // Return a MediaStream with dummy tracks so the SDK sees non-empty streams.
-  // The SDK checks track count to determine if media is available.
-  const stream = new MediaStream();
+  return prepared ?? createLocalPlaceholderStream(hasVideo, false);
+}
 
-  // A disabled dummy audio track — real audio goes through native
-  const audioTrack = createSilentAudioTrack();
-  if (audioTrack) stream.addTrack(audioTrack);
-
-  // Create a dummy video track via canvas if video requested
-  if (hasVideo) {
-    try {
-      const canvas = document.createElement("canvas");
-      canvas.width = 1;
-      canvas.height = 1;
-      const canvasStream = canvas.captureStream(1);
-      const videoTrack = canvasStream.getVideoTracks()[0];
-      if (videoTrack) {
-        videoTrack.enabled = false;
-        stream.addTrack(videoTrack);
+function createLocalPlaceholderStream(hasVideo: boolean, requireVideo: boolean): MediaStream {
+  const tracks: MediaStreamTrack[] = [];
+  try {
+    if (hasVideo) {
+      let video: MediaStreamTrack | undefined;
+      try {
+        video = createPlaceholderTrack("video", 1);
+      } catch {
+        // Initial calls retain the legacy voice-only fallback.
       }
-    } catch {
-      // Fallback
+      if (video) {
+        tracks.push(video);
+        video.enabled = false;
+      } else if (requireVideo) {
+        throw new DOMException("This WebView cannot create a camera track", "NotSupportedError");
+      }
     }
+    const audio = createSilentAudioTrack();
+    if (audio) tracks.unshift(audio);
+    return new MediaStream(tracks);
+  } catch (error) {
+    for (const track of tracks) track.stop();
+    throw error;
   }
-
-  console.log("[NativeRTCProxy] getUserMedia returning stream with", stream.getTracks().length, "tracks");
-  return stream;
 }
 
 // ---------------------------------------------------------------------------

@@ -426,7 +426,8 @@ export class MatrixClientService {
       // The SDK sends through fetch (the `request` option above is not used by
       // this SDK version): bound the event-send PUT and queue sends per room,
       // so one dead socket cannot hold every outgoing message (send-transport.ts).
-      fetchFn: createSendTimeoutFetch(),
+      fetchFn: createSendTimeoutFetch(undefined, undefined, (roomId, txnId) =>
+        userClient.getRoom(roomId)?.getEventForTxnId(txnId)?.getType()),
       scheduler: new sdk.MatrixScheduler(
         retryRateLimitOnly(sdk.MatrixScheduler.RETRY_BACKOFF_RATELIMIT),
         queueMessagesPerRoom,

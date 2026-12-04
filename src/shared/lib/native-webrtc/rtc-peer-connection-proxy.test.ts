@@ -107,6 +107,101 @@ describe("NativeRTCPeerConnection proxy", () => {
     uninstallNativeWebRTCProxy();
   });
 
+  // Regression: close() while init still awaited addListener left every
+  // handler added after it on the plugin for the rest of the process.
+  describe("close during init", () => {
+    it("removes the listeners init adds after close()", async () => {
+      const pc = new window.RTCPeerConnection();
+      pc.close();
+      for (let i = 0; i < 10; i++) await tick();
+      const left = Object.values(nativeListeners).reduce((n, set) => n + set.size, 0);
+      expect(left).toBe(0);
+    });
+  });
+
+  describe("call-owned camera acquisition", () => {
+    type CameraPeer = RTCPeerConnection & {
+      releaseCameraForCall(): void;
+      getUserMediaForCall(constraints: MediaStreamConstraints): Promise<MediaStream>;
+    };
+
+    it("orders the owning peer's release ahead of its next capture and ignores a closed peer", async () => {
+      const first = new window.RTCPeerConnection() as CameraPeer;
+      const second = new window.RTCPeerConnection() as CameraPeer;
+      const owner = (getBridgeMethod("createPeerConnection").mock.calls[0][0] as { peerId: string }).peerId;
+      const retired = Promise.withResolvers<void>();
+      const release = getBridgeMethod("releaseLocalCamera").mockReturnValueOnce(retired.promise);
+      const capture = getBridgeMethod("startLocalMedia");
+      try {
+        first.releaseCameraForCall();
+        const enabled = first.getUserMediaForCall({ video: true });
+        await tick();
+        expect(release).toHaveBeenCalledExactlyOnceWith({ peerId: owner });
+        expect(capture).not.toHaveBeenCalled();
+        retired.resolve();
+        await enabled;
+        expect(capture).toHaveBeenCalledExactlyOnceWith({ hasVideo: true, peerId: owner });
+        second.close();
+        second.releaseCameraForCall();
+        expect(release).toHaveBeenCalledTimes(1);
+      } finally {
+        first.close();
+        second.close();
+      }
+    });
+
+    it("passes the requesting peer id to native even when another connection exists", async () => {
+      const first = new window.RTCPeerConnection() as CameraPeer;
+      const second = new window.RTCPeerConnection();
+      const create = getBridgeMethod("createPeerConnection");
+      const firstPeer = (create.mock.calls[0][0] as { peerId: string }).peerId;
+      const capture = getBridgeMethod("startLocalMedia");
+      capture.mockRejectedValueOnce(new Error("synthetic capture unavailable"));
+      try {
+        await expect(first.getUserMediaForCall({ video: true })).rejects.toThrow();
+        expect(capture).toHaveBeenCalledExactlyOnceWith({ hasVideo: true, peerId: firstPeer });
+      } finally {
+        first.close();
+        second.close();
+      }
+    });
+
+    it("does not request native camera access after the owning connection closes", async () => {
+      const peer = new window.RTCPeerConnection() as CameraPeer;
+      peer.close();
+      await expect(peer.getUserMediaForCall({ video: true })).rejects.toThrow();
+      expect(getBridgeMethod("startLocalMedia")).not.toHaveBeenCalled();
+    });
+
+    it("keeps the physical camera off when the WebView cannot represent a video track", async () => {
+      const peer = new window.RTCPeerConnection() as CameraPeer;
+      const canvas = vi.spyOn(HTMLCanvasElement.prototype, "captureStream").mockReturnValue(new MediaStream());
+      try {
+        await expect(peer.getUserMediaForCall({ video: true })).rejects.toMatchObject({ name: "NotSupportedError" });
+        expect(getBridgeMethod("startLocalMedia")).not.toHaveBeenCalled();
+      } finally {
+        canvas.mockRestore();
+        peer.close();
+      }
+    });
+
+    it("stops provisional tracks when native capture rejects", async () => {
+      const peer = new window.RTCPeerConnection() as CameraPeer;
+      const stream = document.createElement("canvas").captureStream(1);
+      const video = stream.getVideoTracks()[0];
+      const stop = vi.spyOn(video, "stop");
+      const canvas = vi.spyOn(HTMLCanvasElement.prototype, "captureStream").mockReturnValue(stream);
+      getBridgeMethod("startLocalMedia").mockRejectedValueOnce(new Error("camera busy"));
+      try {
+        await expect(peer.getUserMediaForCall({ video: true })).rejects.toThrow();
+        expect(stop).toHaveBeenCalledOnce();
+      } finally {
+        canvas.mockRestore();
+        peer.close();
+      }
+    });
+  });
+
   describe("STUN fallback injection", () => {
     it("injects default Google STUN when config provides no iceServers", async () => {
       const pc = new window.RTCPeerConnection();

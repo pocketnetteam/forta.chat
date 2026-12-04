@@ -83,7 +83,7 @@ describe("classifyTimelineEvent / describeTimeline", () => {
     const d = describeTimeline(events);
     expect(d.messageEventIds).toEqual(["$m", "$red", "$h", "$s"]);
     expect(d.rowEventIds).toEqual(["$m", "$red", "$h"]);
-    expect(d.edits).toEqual([{ targetId: "$m", ts: 10 }]);
+    expect(d.edits).toEqual([{ eventId: "$e", targetId: "$m", ts: 10 }]);
   });
 
   it("pageEventIds takes the prepended page", () => {

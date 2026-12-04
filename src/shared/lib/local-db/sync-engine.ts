@@ -951,7 +951,7 @@ export class SyncEngine {
     }
 
     // Update local message: pending → synced
-    await this.messageRepo.confirmSent(op.clientId, serverEventId);
+    await this.messageRepo.confirmSent(op.clientId, serverEventId, op.roomId);
     // Update room preview status so sidebar shows ✓ instead of pending
     await this.roomRepo.updateRoom(op.roomId, {
       lastMessageLocalStatus: "synced" as import("./schema").LocalMessageStatus,
@@ -1268,7 +1268,7 @@ export class SyncEngine {
     });
 
     const pollEventId = `poll_${Date.now()}`;
-    await this.messageRepo.confirmSent(op.clientId, pollEventId);
+    await this.messageRepo.confirmSent(op.clientId, pollEventId, op.roomId);
     await this.roomRepo.updateRoom(op.roomId, {
       lastMessageLocalStatus: "synced" as import("./schema").LocalMessageStatus,
       lastMessageEventId: pollEventId,
@@ -1324,7 +1324,7 @@ export class SyncEngine {
       serverEventId = await matrixService.sendText(op.roomId, transferBody, op.clientId);
     }
 
-    await this.messageRepo.confirmSent(op.clientId, serverEventId);
+    await this.messageRepo.confirmSent(op.clientId, serverEventId, op.roomId);
     await this.roomRepo.updateRoom(op.roomId, {
       lastMessageLocalStatus: "synced" as import("./schema").LocalMessageStatus,
       lastMessageEventId: serverEventId,

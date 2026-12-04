@@ -1,3 +1,4 @@
+import { originalEventSender, ownEventTransaction } from "@/shared/lib/matrix/event-sender";
 import type { ParsedMessage } from "@/shared/lib/local-db";
 import type { Message } from "@/entities/chat/model/types";
 
@@ -14,6 +15,7 @@ import type { Message } from "@/entities/chat/model/types";
 export function toParsedMessages(
   msgs: Message[],
   rawById: ReadonlyMap<string, Record<string, unknown>>,
+  currentUser?: string | null,
 ): ParsedMessage[] {
   return msgs
     .filter((m) => m.id && !m.id.startsWith("msg_")) // Skip optimistic temp messages
@@ -21,6 +23,8 @@ export function toParsedMessages(
       eventId: m.id,
       roomId: m.roomId,
       senderId: m.senderId,
+      senderMatrixId: originalEventSender(rawById.get(m.id), m.id, m.roomId),
+      clientId: ownEventTransaction(rawById.get(m.id), m.id, m.roomId, currentUser),
       content: m.content,
       timestamp: m.timestamp,
       type: m.type,

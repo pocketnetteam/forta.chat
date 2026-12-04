@@ -37,7 +37,7 @@ export interface TimelineDescription {
   messageEventIds: string[];
   /** Plain messages and call hangups — the events that always become rows. */
   rowEventIds: string[];
-  edits: Array<{ targetId: string; ts: number }>;
+  edits: Array<{ eventId: string; targetId: string; ts: number }>;
 }
 
 /** What a history load needs to know before parsing any event. */
@@ -49,7 +49,7 @@ export function describeTimeline(raws: ReadonlyArray<RawEvent | null>): Timeline
     const kind = classifyTimelineEvent(raw);
     if (kind === "edit") {
       const rel = (raw.content as Record<string, unknown>)["m.relates_to"] as Record<string, unknown>;
-      out.edits.push({ targetId: rel.event_id as string, ts: (raw.origin_server_ts as number) ?? 0 });
+      out.edits.push({ eventId: id, targetId: rel.event_id as string, ts: (raw.origin_server_ts as number) ?? 0 });
     } else if (kind === "message") {
       out.messageEventIds.push(id);
       if (raw.type === "m.room.message" || raw.type === "m.call.hangup") out.rowEventIds.push(id);

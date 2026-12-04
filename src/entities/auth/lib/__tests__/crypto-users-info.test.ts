@@ -79,7 +79,7 @@ describe("resolveCryptoUsersInfo", () => {
 
     const res = await resolveCryptoUsersInfo(ids, undefined, deps);
 
-    expect(deps.loadUsersInfo).toHaveBeenCalledWith([ME, PEER], { update: false });
+    expect(deps.loadUsersInfo).toHaveBeenCalledWith([ME, PEER], { update: false, requireVerified: true });
     expect(res[0].keys).toHaveLength(12);
     expect(deps.writeSelfIdentity).toHaveBeenCalledWith(expect.objectContaining({ id: 1 }));
   });
@@ -87,13 +87,22 @@ describe("resolveCryptoUsersInfo", () => {
   it("asks the SDK only for participants missing from its memory", async () => {
     const { deps } = setup({ memory: { [ME]: sdkUser(ME, 1, keys("m")) } });
     await resolveCryptoUsersInfo(ids, undefined, deps);
-    expect(deps.loadUsersInfo).toHaveBeenCalledWith([PEER], { update: false });
+    expect(deps.loadUsersInfo).toHaveBeenCalledWith([PEER], { update: false, requireVerified: true });
   });
 
   it("includes the own address on an explicit forced refresh", async () => {
     const { deps } = setup({ cached: { keys: keys("m"), id: 1 } });
     await resolveCryptoUsersInfo(ids, { forceUpdate: true }, deps);
-    expect(deps.loadUsersInfo).toHaveBeenCalledWith([ME, PEER], { update: true });
+    expect(deps.loadUsersInfo).toHaveBeenCalledWith([ME, PEER], { update: true, requireVerified: true });
+  });
+
+  it("uses newly loaded light-profile keys even when the SDK getter still selects an older full profile", async () => {
+    const { deps } = setup({
+      memory: { [PEER]: sdkUser(PEER, 45, []) },
+      load: async () => ({ [PEER]: { address: PEER, id: 45, k: keys("fresh").join(",") } }),
+    });
+    const [peer] = await resolveCryptoUsersInfo([ids[1]], { forceUpdate: true }, deps);
+    expect(peer.keys).toEqual(keys("fresh"));
   });
 
   it("falls back to the cache when the SDK load fails for the own address", async () => {
@@ -101,15 +110,25 @@ describe("resolveCryptoUsersInfo", () => {
       cached: { keys: keys("m"), id: 9 },
       load: async () => { throw new Error("rpc down"); },
     });
-    const res = await resolveCryptoUsersInfo(ids, { forceUpdate: true }, deps);
+    const res = await resolveCryptoUsersInfo([ids[0]], { forceUpdate: true }, deps);
     expect(res[0]).toMatchObject({ keys: keys("m"), source: { id: 9 } });
-    expect(res[1].keys).toEqual([]);
+  });
+
+  it("retries an unknown peer after a transport failure instead of reporting that they have no keys", async () => {
+    const { deps, memory } = setup({ cached: { keys: keys("m"), id: 9 } });
+    vi.mocked(deps.loadUsersInfo).mockRejectedValueOnce(new Error("RPC unavailable"));
+    await expect(resolveCryptoUsersInfo(ids, undefined, deps)).rejects.toThrow();
+    vi.mocked(deps.loadUsersInfo).mockImplementationOnce(async () => {
+      memory[PEER] = sdkUser(PEER, 45, keys("p"));
+    });
+    const result = await resolveCryptoUsersInfo(ids, undefined, deps);
+    expect(result[1].keys).toEqual(keys("p"));
   });
 
   it("does not let an incomplete cached key set stand in for the real one", async () => {
     const { deps } = setup({ cached: { keys: keys("m").slice(0, 5), id: 9 } });
     const res = await resolveCryptoUsersInfo(ids, undefined, deps);
-    expect(deps.loadUsersInfo).toHaveBeenCalledWith([ME, PEER], { update: false });
+    expect(deps.loadUsersInfo).toHaveBeenCalledWith([ME, PEER], { update: false, requireVerified: true });
     expect(res[0].keys).toEqual([]);
   });
 

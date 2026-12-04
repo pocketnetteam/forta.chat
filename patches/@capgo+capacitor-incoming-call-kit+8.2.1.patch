@@ -1,0 +1,211 @@
+diff --git a/node_modules/@capgo/capacitor-incoming-call-kit/ios/Sources/IncomingCallKitPlugin/CallKitReportOwnership.swift b/node_modules/@capgo/capacitor-incoming-call-kit/ios/Sources/IncomingCallKitPlugin/CallKitReportOwnership.swift
+new file mode 100644
+--- /dev/null
++++ b/node_modules/@capgo/capacitor-incoming-call-kit/ios/Sources/IncomingCallKitPlugin/CallKitReportOwnership.swift
+@@ -0,0 +1,62 @@
++import Foundation
++
++/// Process-local UUIDs actually submitted by one CallKit provider. Observer
++/// snapshots can briefly lag a successful end report. Unknown UUIDs stay external.
++public final class CallKitReportOwnership {
++    private struct Report {
++        let uuid: UUID
++        var expires: TimeInterval?
++    }
++
++    private let lock = NSLock()
++    private let limit: Int
++    private let clock: () -> TimeInterval
++    private var reports: [Report] = []
++
++    public convenience init() {
++        self.init(limit: 32, clock: { ProcessInfo.processInfo.systemUptime })
++    }
++
++    init(limit: Int, clock: @escaping () -> TimeInterval) {
++        precondition(limit > 0)
++        self.limit = limit
++        self.clock = clock
++    }
++
++    private func access<T>(_ body: (inout [Report], TimeInterval) -> T) -> T {
++        lock.lock()
++        defer { lock.unlock() }
++        let now = clock()
++        reports.removeAll { $0.expires.map { $0 <= now } ?? false }
++        return body(&reports, now)
++    }
++
++    public func began(_ uuid: UUID) {
++        access { rows, _ in
++            guard !rows.contains(where: { $0.uuid == uuid }) else { return }
++            if rows.count == limit { rows.remove(at: rows.firstIndex { $0.expires != nil } ?? 0) }
++            rows.append(Report(uuid: uuid))
++        }
++    }
++
++    public func ended(_ uuid: UUID) {
++        access { rows, now in
++            guard let index = rows.firstIndex(where: { $0.uuid == uuid }), rows[index].expires == nil else { return }
++            rows[index].expires = now + 2
++        }
++    }
++
++    public func rejected(_ uuid: UUID) {
++        access { rows, _ in rows.removeAll { $0.uuid == uuid } }
++    }
++
++    public func reset() {
++        access { rows, now in
++            for index in rows.indices where rows[index].expires == nil { rows[index].expires = now + 2 }
++        }
++    }
++
++    public func contains(_ uuid: UUID) -> Bool {
++        access { rows, _ in rows.contains { $0.uuid == uuid } }
++    }
++}
+diff --git a/node_modules/@capgo/capacitor-incoming-call-kit/ios/Sources/IncomingCallKitPlugin/IncomingCallKit.swift b/node_modules/@capgo/capacitor-incoming-call-kit/ios/Sources/IncomingCallKitPlugin/IncomingCallKit.swift
+--- a/node_modules/@capgo/capacitor-incoming-call-kit/ios/Sources/IncomingCallKitPlugin/IncomingCallKit.swift
++++ b/node_modules/@capgo/capacitor-incoming-call-kit/ios/Sources/IncomingCallKitPlugin/IncomingCallKit.swift
+@@ -69,6 +69,11 @@
+ @objcMembers
+ public final class IncomingCallKit: NSObject {
+     public static let shared = IncomingCallKit()
++    @nonobjc private static let reports = CallKitReportOwnership()
++
++    @nonobjc public static func ownsReportedCall(_ uuid: UUID) -> Bool {
++        reports.contains(uuid)
++    }
+
+     private let pendingEventsKey = "CapgoIncomingCallKit.pendingEvents"
+     private var provider: CXProvider?
+@@ -122,19 +127,27 @@
+             self.callsById[request.callId] = entry
+             self.callIdByUUID[entry.uuid] = request.callId
+
++            Self.reports.began(entry.uuid)
+             self.provider?.reportNewIncomingCall(with: entry.uuid, update: update) { error in
+-                if let error {
+-                    self.removeCall(callId: request.callId)
+-                    completion(.failure(error))
+-                    return
++                self.onMain {
++                    if let error {
++                        Self.reports.rejected(entry.uuid)
++                        if self.callsById[request.callId] === entry { self.removeCall(callId: request.callId) }
++                        completion(.failure(error))
++                        return
++                    }
++                    guard self.callsById[request.callId] === entry else {
++                        // This specific report was ended or reset while CallKit was confirming it.
++                        completion(.success(entry))
++                        return
++                    }
++                    self.scheduleTimeout(for: entry, timeoutMs: request.timeoutMs)
++                    self.emit(
++                        eventName: "incomingCallDisplayed",
++                        payload: self.makeEventPayload(for: entry, reason: nil, source: "api")
++                    )
++                    completion(.success(entry))
+                 }
+-
+-                self.scheduleTimeout(for: entry, timeoutMs: request.timeoutMs)
+-                self.emit(
+-                    eventName: "incomingCallDisplayed",
+-                    payload: self.makeEventPayload(for: entry, reason: nil, source: "api")
+-                )
+-                completion(.success(entry))
+             }
+         }
+     }
+@@ -315,6 +328,7 @@
+
+     private func removeCall(callId: String) {
+         if let entry = callsById[callId] {
++            Self.reports.ended(entry.uuid)
+             cancelTimeout(for: entry)
+             callIdByUUID.removeValue(forKey: entry.uuid)
+         }
+@@ -360,6 +374,7 @@
+
+ extension IncomingCallKit: CXProviderDelegate {
+     public func providerDidReset(_ provider: CXProvider) {
++        Self.reports.reset()
+         callsById.values.forEach { cancelTimeout(for: $0) }
+         callsById.removeAll()
+         callIdByUUID.removeAll()
+@@ -368,6 +383,7 @@
+     public func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
+         if callIdByUUID[action.callUUID] == nil {
+             let entry = makeOutgoingCallEntry(for: action)
++            Self.reports.began(entry.uuid)
+             callsById[entry.callId] = entry
+             callIdByUUID[entry.uuid] = entry.callId
+         }
+diff --git a/node_modules/@capgo/capacitor-incoming-call-kit/ios/Tests/IncomingCallKitPluginTests/CallKitReportOwnershipTests.swift b/node_modules/@capgo/capacitor-incoming-call-kit/ios/Tests/IncomingCallKitPluginTests/CallKitReportOwnershipTests.swift
+new file mode 100644
+--- /dev/null
++++ b/node_modules/@capgo/capacitor-incoming-call-kit/ios/Tests/IncomingCallKitPluginTests/CallKitReportOwnershipTests.swift
+@@ -0,0 +1,61 @@
++import Foundation
++import XCTest
++@testable import IncomingCallKitPlugin
++
++final class CallKitReportOwnershipTests: XCTestCase {
++    func testOwnReportAndImmediateEndDoNotMaskASimultaneousExternalCall() {
++        var now = 0.0
++        let normal = CallKitReportOwnership(limit: 4, clock: { now })
++        let transient = CallKitReportOwnership(limit: 4, clock: { now })
++        let ringing = UUID(), duplicate = UUID(), phone = UUID()
++        normal.began(ringing)
++        transient.began(duplicate)
++        let external: (UUID) -> Bool = { !normal.contains($0) && !transient.contains($0) }
++        XCTAssertFalse([ringing, duplicate].contains(where: external))
++        XCTAssertTrue([ringing, duplicate, phone].contains(where: external))
++        transient.ended(duplicate)
++        XCTAssertFalse(external(duplicate))
++        now += 3
++        XCTAssertTrue(external(duplicate))
++        XCTAssertFalse(external(ringing))
++    }
++
++    func testRejectedAndResetReportsLeaveOtherProvidersAlone() {
++        var now = 0.0
++        let reports = CallKitReportOwnership(limit: 4, clock: { now })
++        let active = UUID(), failed = UUID(), unknown = UUID()
++        reports.began(active)
++        reports.began(failed)
++        reports.rejected(failed)
++        reports.ended(failed)
++        reports.ended(unknown)
++        XCTAssertTrue(reports.contains(active))
++        XCTAssertFalse(reports.contains(failed))
++        XCTAssertFalse(reports.contains(unknown))
++        reports.reset()
++        XCTAssertTrue(reports.contains(active))
++        now += 3
++        XCTAssertFalse(reports.contains(active))
++    }
++
++    func testCapacityIsBoundedAndDuplicateCallbacksDoNotExtendTheGracePeriod() {
++        var now = 0.0
++        let reports = CallKitReportOwnership(limit: 2, clock: { now })
++        let first = UUID(), second = UUID(), third = UUID(), fourth = UUID()
++        reports.began(first)
++        reports.began(first)
++        reports.began(second)
++        reports.ended(second)
++        reports.began(third)
++        XCTAssertTrue(reports.contains(first))
++        XCTAssertFalse(reports.contains(second))
++        reports.began(fourth)
++        XCTAssertFalse(reports.contains(first))
++        reports.ended(third)
++        now = 1.5
++        reports.ended(third)
++        now = 2.5
++        XCTAssertFalse(reports.contains(third))
++        XCTAssertTrue(reports.contains(fourth))
++    }
++}

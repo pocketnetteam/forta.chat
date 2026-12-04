@@ -10,6 +10,9 @@ import com.forta.chat.plugins.calls.AudioRouter
 import com.forta.chat.plugins.calls.VendorAudioPolicy
 import org.webrtc.*
 import org.webrtc.audio.JavaAudioDeviceModule
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Signals that libwebrtc refused to create the AudioSource/AudioTrack used for
@@ -48,6 +51,7 @@ class NativeWebRTCManager(private val context: Context) {
         private const val VIDEO_WIDTH = 1280
         private const val VIDEO_HEIGHT = 720
         private const val VIDEO_FPS = 30
+        private val cameraDevice = CameraDeviceSlot(Executors.newSingleThreadExecutor())
 
         /** Callback for audio creation failures — wired by WebRTCPlugin to emit onAudioError events to JS */
         var onAudioError: ((type: String, message: String) -> Unit)? = null
@@ -101,14 +105,27 @@ class NativeWebRTCManager(private val context: Context) {
     private val peerConnections = java.util.concurrent.ConcurrentHashMap<String, PeerConnection>()
 
     /**
+     * When each connection was created (wall clock, ms). A close for an ended
+     * call leaves the ones created after that call ended — see [ReleaseScopePolicy].
+     */
+    private val peerCreatedAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /** When the current local tracks were made; null when there are none. Guarded by [mediaLock]. */
+    private var localMediaCreatedAt: Long? = null
+
+    /**
      * Serialises creating and disposing the local capture objects.
      *
      * A concurrent map protects the map; the tracks and sources below are
-     * plain fields, and [stopLocalMedia] disposing them from the media-release
+     * plain fields, and [stopLocalMediaLocked] disposing them from the media-release
      * worker while [startLocalAudio] is building them on the plugin thread
      * would hand the next call a disposed track — or dispose one twice.
      */
     private val mediaLock = Any()
+    private val upgradedCamera = PeerCameraCapture()
+    private var cameraReadiness: CameraReadiness? = null
+    private var cameraLease: CameraDeviceSlot.Lease? = null
+    private var lastCameraRelease: CompletableFuture<Unit>? = null
 
     // Local media (shared across PCs — one camera/mic for the device)
     // @Volatile, not @GuardedBy(mediaLock): CallActivity's mute/video/camera
@@ -119,6 +136,10 @@ class NativeWebRTCManager(private val context: Context) {
     // they snapshot a volatile reference and tolerate a dispose racing them.
     @Volatile private var localAudioTrack: AudioTrack? = null
     @Volatile private var localVideoTrack: VideoTrack? = null
+    // Never hold this lock across camera open or disposal. It orders a mute
+    // against publishing the track returned by an earlier pending capture.
+    private val videoEnabledLock = Any()
+    private var captureEnabled = true
     @Volatile private var videoCapturer: CameraVideoCapturer? = null
     @Volatile private var surfaceTextureHelper: SurfaceTextureHelper? = null
     @Volatile private var localAudioSource: AudioSource? = null
@@ -252,6 +273,7 @@ class NativeWebRTCManager(private val context: Context) {
         peerConnections[peerId]?.let {
             try { it.close() } catch (_: Exception) {}
             peerConnections.remove(peerId)
+            peerCreatedAt.remove(peerId)
             remoteVideo.forgetPeer(peerId)
         }
 
@@ -332,6 +354,7 @@ class NativeWebRTCManager(private val context: Context) {
         })
 
         if (pc != null) {
+            peerCreatedAt[peerId] = System.currentTimeMillis()
             peerConnections[peerId] = pc
 
             // Auto-attach existing local tracks (getUserMedia runs before createPC).
@@ -546,6 +569,57 @@ class NativeWebRTCManager(private val context: Context) {
     // Local Media
     // -----------------------------------------------------------------------
 
+    /** A delayed upgrade can only acquire media for the connection that requested it. */
+    fun startCallMedia(peerId: String, hasVideo: Boolean): Boolean {
+        // A rapid re-enable can arrive while Camera2 is still closing the previous input.
+        // Never hold the media lock or the UI thread waiting on the camera driver.
+        val closing = synchronized(mediaLock) {
+            if (peerId !in peerConnections.keys || !hasVideo || !upgradedCamera.canAttach(peerId) ||
+                videoCapturer != null || localVideoTrack == null) null else lastCameraRelease
+        }
+        closing?.get(3, TimeUnit.SECONDS)
+        val (readiness, resuming) = synchronized(mediaLock) {
+            if (peerId !in peerConnections.keys || (hasVideo && !upgradedCamera.canAttach(peerId))) return false
+            if (localAudioTrack == null) startLocalAudioLocked(peerId)
+            if (!hasVideo) return true
+            if (cameraReadiness?.failed == true) discardFailedCameraLocked()
+            val retainedTrack = localVideoTrack != null && videoCapturer == null
+            try {
+                upgradedCamera.start(peerId, peerConnections.keys) {
+                    startLocalVideoLocked(peerId, null, deferAttach = true)
+                }
+                checkNotNull(localVideoTrack) { "Camera track unavailable" }
+                checkNotNull(cameraReadiness) { "Camera input unavailable" } to retainedTrack
+            } catch (e: Exception) {
+                if (retainedTrack) releaseCameraInputLocked() else discardFailedCameraLocked()
+                throw e
+            }
+        }
+
+        try {
+            readiness.awaitFrame()
+            synchronized(mediaLock) {
+                if (cameraReadiness !== readiness || peerId !in peerConnections.keys) return false
+                check(!readiness.failed) { "Camera failed before attaching its track" }
+                attachLocalTrackLocked(checkNotNull(localVideoTrack), "video", peerId, "startCallMedia")
+            }
+        } catch (e: Exception) {
+            synchronized(mediaLock) {
+                if (cameraReadiness === readiness) {
+                    if (resuming) releaseCameraInputLocked() else discardFailedCameraLocked()
+                }
+            }
+            throw e
+        }
+        return true
+    }
+
+    private fun discardFailedCameraLocked() {
+        val trackIds = setOfNotNull(localVideoTrack?.id())
+        for ((id, pc) in peerConnections) detachLocalTracksLocked(pc, id, trackIds)
+        stopLocalMediaLocked(videoOnly = true, resetVideoMute = false)
+    }
+
     fun startLocalAudio(peerId: String) = synchronized(mediaLock) {
         startLocalAudioLocked(peerId)
     }
@@ -629,6 +703,7 @@ class NativeWebRTCManager(private val context: Context) {
             )
         }
         localAudioTrack?.setEnabled(true)
+        if (localMediaCreatedAt == null) localMediaCreatedAt = System.currentTimeMillis()
         Log.d("WebRTCAudio", "startLocalAudio: AudioTrack created and enabled")
 
         localAudioTrack?.let { attachLocalTrackLocked(it, "audio", peerId, "startLocalAudio") }
@@ -654,11 +729,19 @@ class NativeWebRTCManager(private val context: Context) {
      * thread's own startLocalMedia, and the wait is one camera open.
      */
     fun startLocalVideo(peerId: String, renderer: SurfaceViewRenderer? = null) = synchronized(mediaLock) {
-        startLocalVideoLocked(peerId, renderer)
+        try {
+            startLocalVideoLocked(peerId, renderer)
+            checkNotNull(localVideoTrack) { "Camera track unavailable" }
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not start local video", e)
+            discardFailedCameraLocked()
+            false
+        }
     }
 
-    private fun startLocalVideoLocked(peerId: String, renderer: SurfaceViewRenderer?) {
-        localVideoTrack?.let { track ->
+    private fun startLocalVideoLocked(peerId: String, renderer: SurfaceViewRenderer?, deferAttach: Boolean = false) {
+        localVideoTrack?.takeIf { videoCapturer != null }?.let { track ->
             // Already started — attach renderer if provided (e.g. CallActivity opened after track creation)
             if (renderer != null && renderer != localRenderer) {
                 localRenderer?.let { track.removeSink(it) }
@@ -666,28 +749,27 @@ class NativeWebRTCManager(private val context: Context) {
                 applySelfViewMirror(renderer)
                 track.addSink(renderer)
             }
-            attachLocalTrackLocked(track, "video", peerId, "startLocalVideo(reuse)")
+            if (!deferAttach) attachLocalTrackLocked(track, "video", peerId, "startLocalVideo(reuse)")
             return
         }
 
         val enumerator = Camera2Enumerator(context)
-        val cameraName = enumerator.deviceNames.firstOrNull { enumerator.isFrontFacing(it) }
-            ?: enumerator.deviceNames.firstOrNull()
-            ?: run {
-                Log.e(TAG, "No camera found")
-                return
-            }
+        val (cameraName, lease) = cameraDevice.acquireForCamera(enumerator.deviceNames, cameraFrontFacing ?: true, enumerator::isFrontFacing)
+        cameraLease = lease
 
-        videoCapturer = enumerator.createCapturer(cameraName, null)
+        val readiness = CameraReadiness()
+        cameraReadiness = readiness
+        videoCapturer = checkNotNull(enumerator.createCapturer(cameraName, readiness)) { "Camera capturer unavailable" }
         cameraFrontFacing = enumerator.isFrontFacing(cameraName)
         surfaceTextureHelper = SurfaceTextureHelper.create("CaptureThread", eglBase!!.eglBaseContext)
-        localVideoSource = factory?.createVideoSource(videoCapturer!!.isScreencast)
+        if (localVideoSource == null) localVideoSource = factory?.createVideoSource(videoCapturer!!.isScreencast)
         videoCapturer?.initialize(surfaceTextureHelper, context, localVideoSource?.capturerObserver)
         videoCapturer?.startCapture(VIDEO_WIDTH, VIDEO_HEIGHT, VIDEO_FPS)
 
-        val track = factory?.createVideoTrack("video0", localVideoSource)
+        val track = localVideoTrack ?: factory?.createVideoTrack("video0", localVideoSource)
         localVideoTrack = track
-        track?.setEnabled(true)
+        if (track != null && localMediaCreatedAt == null) localMediaCreatedAt = System.currentTimeMillis()
+        synchronized(videoEnabledLock) { track?.setEnabled(captureEnabled) }
 
         // The preview bound by CallActivity before the track existed is picked
         // up here. Order matters for the race with attachLocalRenderer: the
@@ -698,7 +780,7 @@ class NativeWebRTCManager(private val context: Context) {
             track?.addSink(sink)
         }
 
-        track?.let { attachLocalTrackLocked(it, "video", peerId, "startLocalVideo") }
+        if (!deferAttach) track?.let { attachLocalTrackLocked(it, "video", peerId, "startLocalVideo") }
         Log.d(TAG, "Local video started with camera: $cameraName (peerId=$peerId, pcs=${peerConnections.size})")
     }
 
@@ -715,6 +797,7 @@ class NativeWebRTCManager(private val context: Context) {
     private fun attachLocalTrackLocked(track: MediaStreamTrack, kind: String, peerId: String, from: String) {
         val sendersByPc = LinkedHashMap<String, Set<String>>()
         for ((id, pc) in peerConnections) {
+            if (kind == "video" && !upgradedCamera.canAttach(id)) continue
             val held = runCatching { pc.senders.mapNotNull { it.track()?.id() }.toSet() }
                 .onFailure { Log.w(TAG, "[$id] $from: senders unreadable, skipping this connection", it) }
                 .getOrNull() ?: continue
@@ -775,9 +858,15 @@ class NativeWebRTCManager(private val context: Context) {
         renderer?.setMirror(SelfViewMirror.isMirrored(cameraFrontFacing))
     }
 
-    fun setVideoEnabled(enabled: Boolean) {
+    fun setCapturedVideoEnabled(enabled: Boolean) = synchronized(videoEnabledLock) {
+        captureEnabled = enabled
         runCatching { localVideoTrack?.setEnabled(enabled) }
             .onFailure { Log.w(TAG, "setVideoEnabled on a disposed track", it) }
+        Unit
+    }
+
+    fun setVideoEnabled(enabled: Boolean) {
+        setCapturedVideoEnabled(enabled)
         if (enabled && videoCapturer == null) {
             startLocalVideo("", localRenderer)
         }
@@ -790,6 +879,9 @@ class NativeWebRTCManager(private val context: Context) {
         runCatching { localAudioTrack?.setEnabled(enabled) }
             .onFailure { Log.w(TAG, "setAudioEnabled on a disposed track", it) }
     }
+
+    /** Whether the local mic track is live; null without a track. */
+    fun isAudioEnabled(): Boolean? = runCatching { localAudioTrack?.enabled() }.getOrNull()
 
     fun switchCamera() {
         runCatching {
@@ -869,7 +961,7 @@ class NativeWebRTCManager(private val context: Context) {
                 videoSender.setTrack(localVideoTrack, false)
             }
         }
-        localVideoTrack?.setEnabled(true)
+        synchronized(videoEnabledLock) { localVideoTrack?.setEnabled(captureEnabled) }
         videoCapturer?.startCapture(VIDEO_WIDTH, VIDEO_HEIGHT, VIDEO_FPS)
 
         isScreenSharing = false
@@ -937,8 +1029,9 @@ class NativeWebRTCManager(private val context: Context) {
         }
     }
 
-    fun closePeerConnection(peerId: String) {
+    fun closePeerConnection(peerId: String): Unit = synchronized(mediaLock) {
         val pc = peerConnections.remove(peerId)
+        peerCreatedAt.remove(peerId)
         remoteVideo.forgetPeer(peerId)
         if (pc != null) {
             if (peerConnections.isEmpty()) stopAudioRecording(pc, peerId)
@@ -952,65 +1045,161 @@ class NativeWebRTCManager(private val context: Context) {
 
         // Only stop local media if no more active PCs
         if (peerConnections.isEmpty()) {
-            stopLocalMedia()
+            stopLocalMediaLocked()
             listener = null
+        } else if (upgradedCamera.ownerGone(peerConnections.keys)) {
+            stopLocalMediaLocked(videoOnly = true)
         }
     }
 
-    private fun stopLocalMedia() = synchronized(mediaLock) {
-        stopLocalMediaLocked()
+    /** Close only this peer's Camera2 input. Keep its negotiated video track, source and preview sink. */
+    fun releaseCallCamera(peerId: String) = synchronized(mediaLock) {
+        if (videoCapturer == null || localVideoTrack == null) return@synchronized
+        upgradedCamera.pause(peerId, peerConnections.keys) {
+            synchronized(videoEnabledLock) { localVideoTrack?.setEnabled(false) }
+            releaseCameraInputLocked()
+        }
+        Unit
     }
 
-    private fun stopLocalMediaLocked() {
-        localVideoTrack?.let { track ->
-            localRenderer?.let { track.removeSink(it) }
-        }
-        videoCapturer?.stopCapture()
-        videoCapturer?.dispose()
+    private fun releaseCameraInputLocked(afterClose: () -> Unit = {}) {
+        cameraReadiness?.onCameraError("Camera capture released")
+        cameraReadiness = null
+        val lease = cameraLease
+        val capturer = videoCapturer
+        val helper = surfaceTextureHelper
+        cameraLease = null
         videoCapturer = null
-        cameraFrontFacing = null
-        surfaceTextureHelper?.dispose()
         surfaceTextureHelper = null
+        if (lease == null) {
+            // A previous mute may still be stopping this input against its retained video source.
+            val closing = lastCameraRelease
+            if (closing != null) lastCameraRelease = closing.thenRun(afterClose).thenApply { Unit }
+            else afterClose()
+            return
+        }
+        lastCameraRelease = lease.released
+        lease.retire {
+            releaseCameraResource { capturer?.stopCapture() }
+            releaseCameraResource { capturer?.dispose() }
+            releaseCameraResource { helper?.dispose() }
+            afterClose()
+        }
+    }
 
-        localVideoTrack?.dispose()
-        localVideoTrack = null
-        localVideoSource?.dispose()
+    private fun stopLocalMediaLocked(videoOnly: Boolean = false, resetVideoMute: Boolean = true) {
+        upgradedCamera.clear()
+        val track = localVideoTrack
+        val source = localVideoSource
+        val renderer = localRenderer
         localVideoSource = null
+        cameraFrontFacing = null
+        synchronized(videoEnabledLock) {
+            localVideoTrack = null
+            if (resetVideoMute) captureEnabled = true
+        }
+        releaseCameraInputLocked {
+            releaseCameraResource { if (renderer != null) track?.removeSink(renderer) }
+            releaseCameraResource { track?.dispose() }
+            releaseCameraResource { source?.dispose() }
+        }
+        if (videoOnly) return
 
         localAudioTrack?.dispose()
         localAudioTrack = null
         localAudioSource?.dispose()
         localAudioSource = null
+        localMediaCreatedAt = null
     }
 
-    fun closeAllPeerConnections() = synchronized(mediaLock) {
-        closeAllPeerConnectionsLocked()
+    /**
+     * Close the connections of a call that ended at [createdBefore] (wall
+     * clock, ms) and release the local media. A connection created after that
+     * moment is the next call's — the SDK builds an incoming call's connection
+     * on the invite — and stays up (N1, see [ReleaseScopePolicy]). Without a
+     * mark everything closes, as before.
+     */
+    fun closeAllPeerConnections(createdBefore: Long? = null) = synchronized(mediaLock) {
+        closeAllPeerConnectionsLocked(createdBefore)
     }
 
-    private fun closeAllPeerConnectionsLocked() {
-        val connections = peerConnections.toMap()
-        connections.entries.firstOrNull()?.let { (peerId, pc) -> stopAudioRecording(pc, peerId) }
-        for ((peerId, pc) in connections) {
+    private fun closeAllPeerConnectionsLocked(createdBefore: Long?) {
+        val (closing, kept) = peerConnections.toMap().entries
+            .partition { (peerId, _) -> ReleaseScopePolicy.closes(peerCreatedAt[peerId], createdBefore) }
+        closing.firstOrNull()?.let { (peerId, pc) -> stopAudioRecording(pc, peerId) }
+        for ((peerId, pc) in closing) {
             try { pc.close() } catch (_: Exception) {}
+            peerConnections.remove(peerId, pc)
+            peerCreatedAt.remove(peerId)
+            remoteVideo.forgetPeer(peerId)
             Log.d(TAG, "[$peerId] Closed")
         }
-        peerConnections.clear()
-        remoteVideo.forgetAll()
-        stopLocalMediaLocked()
-        listener = null
-        Log.d(TAG, "All PeerConnections closed")
+        if (kept.isEmpty()) {
+            remoteVideo.forgetAll()
+            stopLocalMediaLocked()
+            listener = null
+            Log.d(TAG, "All PeerConnections closed")
+            return
+        }
+        // The next call's connection stays, with its listener. The ended call's
+        // tracks come off it before they are disposed — a sender left holding a
+        // disposed track makes attachLocalTrackLocked skip that connection, and
+        // the next call would answer without sound.
+        if (ReleaseScopePolicy.releasesLocalMedia(kept.size, localMediaCreatedAt, createdBefore)) {
+            for ((peerId, pc) in kept) detachLocalTracksLocked(pc, peerId)
+            stopLocalMediaLocked()
+        } else if (upgradedCamera.ownerGone(peerConnections.keys)) {
+            stopLocalMediaLocked(videoOnly = true)
+        }
+        // Recording is one switch for the whole factory: lowered above for the
+        // closed connections, raised again for the ones that stay.
+        for ((peerId, pc) in kept) enableAudioRecording(pc, peerId)
+        Log.w(TAG, "Closed ${closing.size} PeerConnection(s) of the ended call; kept ${kept.map { it.key }}, created after it")
+    }
+
+    private fun detachLocalTracksLocked(
+        pc: PeerConnection, peerId: String,
+        local: Set<String> = setOfNotNull(localAudioTrack?.id(), localVideoTrack?.id()),
+    ) {
+        if (local.isEmpty()) return
+        runCatching {
+            for (sender in pc.senders) {
+                val trackId = sender.track()?.id() ?: continue
+                if (trackId in local) {
+                    pc.removeTrack(sender)
+                    Log.d(TAG, "[$peerId] detached the ended call's track $trackId")
+                }
+            }
+        }.onFailure { Log.w(TAG, "[$peerId] could not detach the ended call's tracks", it) }
+    }
+
+    private fun releaseCameraResource(release: () -> Unit) {
+        try {
+            release()
+        } catch (e: Exception) {
+            Log.w(TAG, "Camera resource release failed", e)
+        }
     }
 
     fun dispose() {
-        closeAllPeerConnections()
-
-        factory?.dispose()
-        factory = null
-        synchronized(eglLock) {
-            eglBase?.release()
-            eglBase = null
+        val (cameraRelease, releaseFactory) = synchronized(mediaLock) {
+            closeAllPeerConnectionsLocked(null)
+            val retiredFactory = factory
+            factory = null
+            val retiredEgl = synchronized(eglLock) {
+                eglBase.also { eglBase = null }
+            }
+            isInitialized = false
+            lastCameraRelease to Runnable {
+                try {
+                    retiredFactory?.dispose()
+                } finally {
+                    retiredEgl?.release()
+                }
+            }
         }
-        isInitialized = false
+        // A blocked capturer still needs its original factory and EGL resources.
+        cameraRelease?.thenRun(releaseFactory) ?: releaseFactory.run()
         Log.d(TAG, "Disposed")
     }
 }
