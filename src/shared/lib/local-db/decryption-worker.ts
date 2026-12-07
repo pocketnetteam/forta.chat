@@ -381,40 +381,6 @@ export class DecryptionWorker {
   }
 
   /**
-   * Boot-time sweep: re-enqueue stuck encrypted messages across ALL rooms (e.g.
-   * after an outage where many rooms accumulated "[encrypted]" messages).
-   *
-   * Targets only `decryptionStatus: "pending"` — NOT "failed". "failed" is the
-   * terminal state a message reaches after MAX_ATTEMPTS, so resurrecting it on
-   * every boot would retry genuinely-undecryptable messages forever. Those are
-   * instead resurrected only by a user-initiated/key-arrival signal (room open
-   * or onKeysLoaded → {@link recoverStuckMessages}). Bounded by `limit` and
-   * self-limiting: recovered rows flip to "ok" (or eventually "failed").
-   */
-  async recoverAllStuckMessages(limit = 500): Promise<number> {
-    const rows = await this.db.messages
-      .filter(
-        (m) =>
-          !!m.encryptedBody &&
-          !!m.eventId &&
-          !m.softDeleted &&
-          m.decryptionStatus === "pending",
-      )
-      .limit(limit)
-      .toArray();
-
-    let count = 0;
-    for (const m of rows) {
-      if ((await this.requeueStuckMessage(m.eventId!, m.roomId, m.encryptedBody!)).requeued) count++;
-    }
-    if (count > 0) {
-      console.info(`[decryption] boot recovery re-queued ${count} stuck message(s)`);
-      this.scheduleNext();
-    }
-    return count;
-  }
-
-  /**
    * Re-queue ONLY the newest still-encrypted message per room — used for the
    * sidebar preview instead of decrypting the whole backlog.
    *
@@ -423,56 +389,81 @@ export class DecryptionWorker {
    * dragging the room's entire history through the crypto worker.
    *
    * `roomId` omitted: newest `pending` message of EACH room — the boot sweep.
+   * "failed" is terminal (MAX_ATTEMPTS reached), so the boot sweep leaves it;
+   * only a room-scoped call (key arrival / room open) resurrects it.
    *
    * Messages below the newest are intentionally left "[encrypted]" and decrypt
    * lazily when their bubble scrolls into view (EncryptedMessageNotice), so we
    * never eagerly decrypt off-screen history. Returns the number re-queued.
+   *
+   * Reads go through `[roomId+decryptionStatus+timestamp]`: one reverse seek
+   * per room and status, never a scan of the table or of a room's history.
    */
   async recoverLatestStuckMessages(roomId?: string): Promise<number> {
-    const rows = roomId
-      ? await this.db.messages
-          .where("[roomId+timestamp]")
-          .between([roomId, 0], [roomId, Infinity], true, true)
-          .filter(
-            (m) =>
-              !!m.encryptedBody &&
-              !!m.eventId &&
-              !m.softDeleted &&
-              (m.decryptionStatus === "pending" || m.decryptionStatus === "failed"),
-          )
-          .toArray()
-      : await this.db.messages
-          .filter(
-            (m) =>
-              !!m.encryptedBody &&
-              !!m.eventId &&
-              !m.softDeleted &&
-              m.decryptionStatus === "pending",
-          )
-          .toArray();
-
-    const latestPerRoom = new Map<string, LocalMessage>();
-    for (const m of rows) {
-      const cur = latestPerRoom.get(m.roomId);
-      if (!cur || m.timestamp > cur.timestamp) latestPerRoom.set(m.roomId, m);
+    const latest: LocalMessage[] = [];
+    if (roomId) {
+      const pending = await this.newestStuck(roomId, "pending");
+      const failed = await this.newestStuck(roomId, "failed");
+      const newest = pending && failed
+        ? (failed.timestamp > pending.timestamp ? failed : pending)
+        : pending ?? failed;
+      if (newest) latest.push(newest);
+    } else {
+      for (const room of await this.roomsWithDecryptionStatus()) {
+        const m = await this.newestStuck(room, "pending");
+        if (m) latest.push(m);
+      }
     }
+    if (latest.length === 0) return 0;
 
     // Why each message is still stuck: the previous attempt's error, so a
     // message re-queued over and over (keys refetched but still unusable)
     // shows its cause instead of a bare count.
     const reasons: string[] = [];
-    for (const m of latestPerRoom.values()) {
-      const { requeued, lastError } = await this.requeueStuckMessage(m.eventId!, m.roomId, m.encryptedBody!);
-      if (!requeued) continue;
-      const reason = lastError ? lastError.slice(0, 200) : "no previous attempt";
-      reasons.push(`${m.eventId} in ${m.roomId} (${m.decryptionStatus}): ${reason}`);
-    }
+    // One rw transaction for the whole batch; requeueStuckMessage's own
+    // transaction joins it as a sub-transaction.
+    await this.db.transaction("rw", this.db.decryptionQueue, async () => {
+      for (const m of latest) {
+        const { requeued, lastError } = await this.requeueStuckMessage(m.eventId!, m.roomId, m.encryptedBody!);
+        if (!requeued) continue;
+        const reason = lastError ? lastError.slice(0, 200) : "no previous attempt";
+        reasons.push(`${m.eventId} in ${m.roomId} (${m.decryptionStatus}): ${reason}`);
+      }
+    });
     const count = reasons.length;
     if (count > 0) {
       console.info(`[decryption] re-queued ${count} latest stuck message(s):\n  ${reasons.join("\n  ")}`);
       this.scheduleNext();
     }
     return count;
+  }
+
+  /** Newest message of `roomId` with this decryption status that can be
+   *  re-queued (has ciphertext and an event id, not soft-deleted). */
+  private newestStuck(roomId: string, status: "pending" | "failed"): Promise<LocalMessage | undefined> {
+    return this.db.messages
+      .where("[roomId+decryptionStatus+timestamp]")
+      .between([roomId, status, -Infinity], [roomId, status, Infinity], true, true)
+      .reverse()
+      .filter((m) => !!m.encryptedBody && !!m.eventId && !m.softDeleted)
+      .first();
+  }
+
+  /** Distinct room ids that have any row with a `decryptionStatus`. Skip-scan
+   *  over the index: one key read per room. `[room, []]` sorts after every key
+   *  of `room` (arrays sort above strings and numbers in IndexedDB). */
+  private async roomsWithDecryptionStatus(): Promise<string[]> {
+    const index = "[roomId+decryptionStatus+timestamp]";
+    const rooms: string[] = [];
+    let keys: unknown[] = await this.db.messages.orderBy(index).limit(1).keys();
+    while (keys.length > 0) {
+      const key = keys[0];
+      if (!Array.isArray(key) || typeof key[0] !== "string") break;
+      const room: string = key[0];
+      rooms.push(room);
+      keys = await this.db.messages.where(index).above([room, []]).limit(1).keys();
+    }
+    return rooms;
   }
 
   /** (Re)create a ready queue job for a persisted stuck message. Resets a
