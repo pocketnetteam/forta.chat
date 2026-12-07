@@ -88,16 +88,33 @@ const handleTouchEnd = () => {
 // Preview playback
 const previewAudio = ref<HTMLAudioElement | null>(null);
 const isPlaying = ref(false);
+/** Blob URL behind `previewAudio`; freed when the recording changes or the
+ *  component unmounts, otherwise every recording leaks its blob. */
+let previewUrl: string | null = null;
+
+const releasePreview = () => {
+  if (previewAudio.value) {
+    previewAudio.value.onended = null;
+    previewAudio.value.pause();
+  }
+  previewAudio.value = null;
+  isPlaying.value = false;
+  if (previewUrl) {
+    URL.revokeObjectURL(previewUrl);
+    previewUrl = null;
+  }
+};
 
 watch(() => props.recordedBlob, (blob) => {
+  releasePreview();
   if (blob) {
-    previewAudio.value = new Audio(URL.createObjectURL(blob));
+    previewUrl = URL.createObjectURL(blob);
+    previewAudio.value = new Audio(previewUrl);
     previewAudio.value.onended = () => { isPlaying.value = false; };
-  } else {
-    previewAudio.value = null;
-    isPlaying.value = false;
   }
 });
+
+onBeforeUnmount(releasePreview);
 
 const togglePreviewPlay = () => {
   if (!previewAudio.value) return;

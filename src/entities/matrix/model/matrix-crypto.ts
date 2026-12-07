@@ -757,7 +757,7 @@ export class Pcrypto {
               for (const [id, buf] of Object.entries(keys)) {
                 serialized[id] = Buffer.from(buf as Buffer).toString("base64");
               }
-              await pcrypto.ls?.set(ek, serialized).catch(() => {});
+              await pcrypto.ls?.set(ek, serialized).catch(() => { /* best-effort key cache; keys are refetched when missing */ });
             }
             return { keys, k };
           }
@@ -1142,7 +1142,7 @@ export class Pcrypto {
           msgtype: "m.text",
         };
 
-        pcrypto.lse?.set(k, JSON.stringify(data)).catch(() => {});
+        pcrypto.lse?.set(k, JSON.stringify(data)).catch(() => { /* best-effort plaintext cache on the decrypt hot path */ });
 
         return data;
       },
@@ -1202,7 +1202,7 @@ export class Pcrypto {
           body: dec.decode(new Uint8Array(decryptedBuffer)),
           msgtype: "m.text",
         };
-        pcrypto.lse?.set(cacheKey, JSON.stringify(data)).catch(() => {});
+        pcrypto.lse?.set(cacheKey, JSON.stringify(data)).catch(() => { /* best-effort plaintext cache on the decrypt hot path */ });
 
         return data;
       },
@@ -1353,11 +1353,11 @@ export class Pcrypto {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             return await decrypt(key as any, encData);
           } catch (e) {
-            await pcrypto.ls?.clear(`${lcachekey}${pcrypto.user?.userinfo?.id}-${k}`).catch(() => {});
+            await pcrypto.ls?.clear(`${lcachekey}${pcrypto.user?.userinfo?.id}-${k}`).catch(() => { /* best-effort cache eviction; the error below is what matters */ });
             throw e;
           }
         }
-        await pcrypto.ls?.clear(`${lcachekey}${pcrypto.user?.userinfo?.id}-${k}`).catch(() => {});
+        await pcrypto.ls?.clear(`${lcachekey}${pcrypto.user?.userinfo?.id}-${k}`).catch(() => { /* best-effort cache eviction */ });
         throw new Error("emptykey");
       },
 
@@ -1406,7 +1406,7 @@ export class Pcrypto {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           return encrypt(text, key as any);
         }
-        await pcrypto.ls?.clear(`${lcachekey}${pcrypto.user?.userinfo?.id}-${k}`).catch(() => {});
+        await pcrypto.ls?.clear(`${lcachekey}${pcrypto.user?.userinfo?.id}-${k}`).catch(() => { /* best-effort cache eviction */ });
         throw new Error("emptykey");
       },
 

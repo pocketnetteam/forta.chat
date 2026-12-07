@@ -70,6 +70,7 @@ import {
 import { connectMatrixWithRetry } from "../lib/connect-matrix-with-retry";
 import { runDeleteAccount, type DeleteAccountStep } from "../lib/delete-account";
 import { removePeertubeAccount } from "@/shared/lib/peertube/remove-peertube-account";
+import { logCatch } from "@/shared/lib/log-catch";
 import { armMatrixReconnect, onForeground } from "../lib/matrix-reconnect";
 import { createKeyPair } from "./key-pair";
 import { generateEncryptionKeys, clearEncryptionKeysCache } from "./encryption-keys";
@@ -659,7 +660,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
               import('@/shared/lib/push').then(({ pushService }) => {
                 pushService.syncRoomNamesToNative();
                 pushService.syncSenderNamesToNative();
-              }).catch(() => {});
+              }).catch(logCatch("[auth] Native push name sync"));
             }
             // After recovering from sync error — force full room refresh to catch missed events
             if (wasDisconnected && state === "SYNCING") {
@@ -726,7 +727,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
                 // getusersinfo() only skips its *own* forceUpdate flag, so a
                 // genuinely new member's keys are still fetched.
                 const roomCrypto = pcrypto.value?.rooms[roomId];
-                (roomCrypto ? roomCrypto.prepare().catch(() => {}) : Promise.resolve())
+                (roomCrypto ? roomCrypto.prepare().catch(logCatch("[auth] Room crypto prepare")) : Promise.resolve())
                   .then(() => chatStore.checkPeerKeys(roomId))
                   .catch(() => { /* best-effort */ });
               }
@@ -925,7 +926,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
           appInitializer.getBlockHeight().then((height) => {
             noteBlockHeight(height);
             if (height > 0) pcrypto.value!.setBlock({ height });
-          }).catch(() => {});
+          }).catch(() => { /* offline is normal here; the next interval tick retries */ });
         }, 60_000);
 
         // Best-effort blockchain WS — speeds up wallet refresh, registration
@@ -1179,8 +1180,8 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
             import("@capacitor/app").then(({ App: CapApp }) => {
               CapApp.addListener("appStateChange", ({ isActive }) => {
                 backgroundSyncManager.setAppState(isActive);
-              }).then(handle => { _appStateHandle = handle; }).catch(() => {});
-            }).catch(() => {});
+              }).then(handle => { _appStateHandle = handle; }).catch(logCatch("[auth] App state listener"));
+            }).catch(logCatch("[auth] Capacitor App import"));
           }
         }
 
@@ -1629,7 +1630,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
     // Releases local-ai's native runtime contexts (not the account's AI-chat
     // history — that lives in Dexie and is wiped by deleteChatDb() below,
     // roadmap 2.4/7.2). Never throws; no-op if no client was ever created.
-    useLocalAiStore().releaseRuntime().catch(() => {});
+    useLocalAiStore().releaseRuntime().catch(() => { /* releaseRuntime never throws; guard only */ });
 
     // ── 1.5. Stop best-effort blockchain WS BEFORE Matrix teardown so its
     //         handlers can't try to refresh torn-down stores. ──
@@ -1694,7 +1695,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
     // torn down. Otherwise the Filesystem entries leak to disk under the
     // new user's session.
     await clearMediaCache();
-    await deleteChatDb().catch(() => {});
+    await deleteChatDb().catch(logCatch("[auth] Logout: delete chat DB"));
 
     // ── 6. Delete legacy IndexedDB cache ──
     deleteLegacyCache();
@@ -2608,7 +2609,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
       // Release the outgoing account's local-ai runtime before the incoming
       // account's ensureClient() opens a new per-account SQLite database —
       // otherwise both accounts' contexts could be live at once (plan §4.2).
-      await useLocalAiStore().releaseRuntime().catch(() => {});
+      await useLocalAiStore().releaseRuntime().catch(() => { /* releaseRuntime never throws; guard only */ });
       // Stop blockchain WS before Matrix so its handlers can't fire against
       // torn-down stores; initMatrix() below will re-start it for the new account.
       try { blockchainWs.stop(); } catch { /* ignore */ }

@@ -14,7 +14,7 @@ class TestDb extends Dexie {
     super(name, { indexedDB, IDBKeyRange });
     this.version(1).stores({
       decryptionQueue: "++id, eventId, roomId, status, [status+nextAttemptAt]",
-      messages: "++localId, eventId, [roomId+timestamp]",
+      messages: "++localId, eventId, [roomId+timestamp], [roomId+decryptionStatus+timestamp]",
       rooms: "id",
     });
   }
@@ -426,7 +426,7 @@ describe("DecryptionWorker", () => {
     });
   });
 
-  describe("recoverAllStuckMessages", () => {
+  describe("recoverLatestStuckMessages boot sweep", () => {
     it("re-queues only PENDING messages across rooms; skips failed/soft-deleted/ok", async () => {
       const { worker } = makeWorker(db);
       await db.messages.bulkAdd([
@@ -438,7 +438,7 @@ describe("DecryptionWorker", () => {
         { eventId: "$ok", roomId: "!r2", timestamp: 4, content: "ok", decryptionStatus: "ok" },
       ] as any);
 
-      const count = await worker.recoverAllStuckMessages();
+      const count = await worker.recoverLatestStuckMessages();
       expect(count).toBe(2);
       const queued = await db.decryptionQueue.where("status").equals("queued").toArray();
       expect(queued.map((j) => j.eventId).sort()).toEqual(["$a", "$pendingR2"]);
@@ -834,7 +834,7 @@ describe("DecryptionWorker", () => {
 
       expect(await worker.recoverLatestStuckMessages("!r1")).toBe(0);
       expect(await worker.recoverStuckMessages("!r1")).toBe(0);
-      expect(await worker.recoverAllStuckMessages()).toBe(0);
+      expect(await worker.recoverLatestStuckMessages()).toBe(0);
       await worker.retryForRoom("!r1");
 
       const job = await db.decryptionQueue.where("eventId").equals("$ev1").first();

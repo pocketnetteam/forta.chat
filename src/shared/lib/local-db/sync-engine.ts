@@ -580,6 +580,10 @@ export class SyncEngine {
         this.online &&
         this.activeRooms.size < MAX_CONCURRENT_ROOMS
       ) {
+        // Taken before the claim pass: every pending op due after this
+        // moment either was not due for the claim or turned due since, and
+        // the wake-up lookup below must still see it.
+        const claimStartedAt = Date.now();
         // Claim the head op of a free room transactionally so concurrent
         // engines (multi-tab) can't both pick the same record.
         const op = await this.claimDueOp();
@@ -587,7 +591,7 @@ export class SyncEngine {
         if (!op) {
           // Nothing claimable right now — check whether an op is scheduled
           // for later so we can set a wake-up timer in the finally block.
-          nextRetryDelay = await this.findNextRetryDelay();
+          nextRetryDelay = await this.findNextRetryDelay(claimStartedAt);
           break;
         }
 
@@ -835,16 +839,21 @@ export class SyncEngine {
    * remaining wait (in ms). Used to set a wake-up timer when the queue has
    * no immediately-due work but will have work later. O(log n) via the
    * [status+nextAttemptAt] compound index — only reads the first future op.
+   *
+   * `since` is when the claim pass started. Searching above the current
+   * time instead lost an op that turned due between the claim pass and this
+   * lookup: neither saw it as claimable, no timer was set and the retry
+   * waited for the 30 s watchdog. Such an op gets a 0 ms wake; an op that
+   * was already due at `since` (busy room, not the head) is not matched, so
+   * this cannot spin.
    */
-  private async findNextRetryDelay(): Promise<number | null> {
-    const now = Date.now();
+  private async findNextRetryDelay(since: number): Promise<number | null> {
     const soonest = await this.db.pendingOps
       .where("[status+nextAttemptAt]")
-      .above(["pending", now])
+      .above(["pending", since])
       .first();
     if (!soonest) return null;
-    const delay = (soonest.nextAttemptAt ?? 0) - now;
-    return delay > 0 ? delay : null;
+    return Math.max(0, (soonest.nextAttemptAt ?? 0) - Date.now());
   }
 
   /** Schedule a future tick to pick up retry-scheduled ops. */

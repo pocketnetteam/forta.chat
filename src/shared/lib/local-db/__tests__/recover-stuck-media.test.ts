@@ -1,36 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import Dexie from "dexie";
 import "fake-indexeddb/auto";
 import { MessageRepository } from "../message-repository";
-import type { LocalMessage } from "../schema";
+import { ChatDatabase, type LocalMessage } from "../schema";
 import { MessageType } from "@/entities/chat/model/types";
 
-// Minimal in-memory Dexie for testing
-class TestDb extends Dexie {
-  messages!: Dexie.Table<LocalMessage, number>;
-  rooms!: Dexie.Table<any, string>;
-  decryptionQueue!: Dexie.Table<any, number>;
-  listenedMessages!: Dexie.Table<any, string>;
-  pendingOps!: Dexie.Table<any, number>;
-  users!: Dexie.Table<any, string>;
-  syncState!: Dexie.Table<any, string>;
-  attachments!: Dexie.Table<any, number>;
-
-  constructor() {
-    super("TestDb_recoverMedia", { indexedDB, IDBKeyRange });
-    this.version(1).stores({
-      messages:
-        "++localId, eventId, clientId, [roomId+timestamp], [roomId+status], senderId, status",
-      rooms: "id, updatedAt, membership, isDeleted",
-      decryptionQueue: "++id, status, [status+nextAttemptAt]",
-      listenedMessages: "eventId",
-      pendingOps: "++id, status",
-      users: "address",
-      syncState: "key",
-      attachments: "++id, messageLocalId, status",
-    });
-  }
-}
+// Real ChatDatabase schema on purpose: an earlier hand-written test schema
+// declared a standalone `status` index the app's schema lacks, so the
+// production `where("status")` threw SchemaError while these tests passed.
 
 function makeMsg(overrides: Partial<LocalMessage> = {}): LocalMessage {
   return {
@@ -49,19 +25,20 @@ function makeMsg(overrides: Partial<LocalMessage> = {}): LocalMessage {
   } as LocalMessage;
 }
 
+let db: ChatDatabase;
+let repo: MessageRepository;
+
+beforeEach(async () => {
+  db = new ChatDatabase(`test-recover-media-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  await db.open();
+  repo = new MessageRepository(db);
+});
+
+afterEach(async () => {
+  await db.delete();
+});
+
 describe("MessageRepository.recoverStuckMedia", () => {
-  let db: TestDb;
-  let repo: MessageRepository;
-
-  beforeEach(() => {
-    db = new TestDb();
-    repo = new MessageRepository(db as any);
-  });
-
-  afterEach(async () => {
-    await db.delete();
-  });
-
   it("marks old pending media messages as failed", async () => {
     const id = await db.messages.add(makeMsg());
 
@@ -99,58 +76,74 @@ describe("MessageRepository.recoverStuckMedia", () => {
   });
 
   it("does not touch already-synced messages", async () => {
-    const id = await db.messages.add(
-      makeMsg({ status: "synced", uploadProgress: 100 }),
-    );
+    const id = await db.messages.add(makeMsg({ status: "synced", uploadProgress: 100 }));
 
     const count = await repo.recoverStuckMedia();
 
     expect(count).toBe(0);
-    const msg = await db.messages.get(id);
-    expect(msg!.status).toBe("synced");
+    expect((await db.messages.get(id))!.status).toBe("synced");
   });
 
   it("does not touch already-failed messages", async () => {
-    const id = await db.messages.add(
-      makeMsg({ status: "failed", uploadProgress: 10 }),
-    );
+    const id = await db.messages.add(makeMsg({ status: "failed", uploadProgress: 10 }));
 
     const count = await repo.recoverStuckMedia();
 
     expect(count).toBe(0);
-    const msg = await db.messages.get(id);
-    expect(msg!.status).toBe("failed");
+    expect((await db.messages.get(id))!.status).toBe("failed");
   });
 
-  it("recovers multiple stuck uploads in one call", async () => {
+  it("recovers stuck uploads across several rooms in one call", async () => {
     await db.messages.bulkAdd([
-      makeMsg({ clientId: "a" }),
-      makeMsg({ clientId: "b" }),
-      makeMsg({ clientId: "c" }),
+      makeMsg({ clientId: "a", roomId: "!a:server" }),
+      makeMsg({ clientId: "b", roomId: "!a:server" }),
+      makeMsg({ clientId: "c", roomId: "!b:server" }),
+      makeMsg({ clientId: "d", roomId: "!c:server", status: "synced", uploadProgress: 100 }),
     ]);
 
     const count = await repo.recoverStuckMedia();
 
     expect(count).toBe(3);
-    const all = await db.messages.toArray();
-    expect(all.every((m) => m.status === "failed")).toBe(true);
-    expect(all.every((m) => m.uploadProgress === undefined)).toBe(true);
+    const byClient = new Map((await db.messages.toArray()).map((m) => [m.clientId, m]));
+    for (const id of ["a", "b", "c"]) {
+      expect(byClient.get(id)!.status).toBe("failed");
+      expect(byClient.get(id)!.uploadProgress).toBeUndefined();
+    }
+    expect(byClient.get("d")!.status).toBe("synced");
   });
 
   it("respects custom maxAgeMs parameter", async () => {
-    // Message is 3 minutes old
-    const id = await db.messages.add(
-      makeMsg({ timestamp: Date.now() - 3 * 60 * 1000 }),
-    );
+    const id = await db.messages.add(makeMsg({ timestamp: Date.now() - 3 * 60 * 1000 }));
 
-    // With 5-minute cutoff, should NOT recover
-    let count = await repo.recoverStuckMedia(5 * 60 * 1000);
-    expect(count).toBe(0);
+    expect(await repo.recoverStuckMedia(5 * 60 * 1000)).toBe(0);
+    expect(await repo.recoverStuckMedia(1 * 60 * 1000)).toBe(1);
+    expect((await db.messages.get(id))!.status).toBe("failed");
+  });
 
-    // With 1-minute cutoff, should recover
-    count = await repo.recoverStuckMedia(1 * 60 * 1000);
-    expect(count).toBe(1);
-    const msg = await db.messages.get(id);
-    expect(msg!.status).toBe("failed");
+  it("returns 0 on an empty database", async () => {
+    expect(await repo.recoverStuckMedia()).toBe(0);
+  });
+});
+
+describe("MessageRepository.cleanupCancelledUploads", () => {
+  it("deletes old cancelled uploads in every room, keeps the rest", async () => {
+    const old = Date.now() - 10 * 60 * 1000;
+    await db.messages.bulkAdd([
+      makeMsg({ clientId: "a", roomId: "!a:server", status: "cancelled", timestamp: old }),
+      makeMsg({ clientId: "b", roomId: "!b:server", status: "cancelled", timestamp: old }),
+      makeMsg({ clientId: "recent", roomId: "!a:server", status: "cancelled", timestamp: Date.now() - 60_000 }),
+      makeMsg({ clientId: "pending", roomId: "!a:server", status: "pending", timestamp: old }),
+    ]);
+
+    const count = await repo.cleanupCancelledUploads();
+
+    expect(count).toBe(2);
+    const left = (await db.messages.toArray()).map((m) => m.clientId).sort();
+    expect(left).toEqual(["pending", "recent"]);
+  });
+
+  it("returns 0 when nothing is cancelled", async () => {
+    await db.messages.add(makeMsg());
+    expect(await repo.cleanupCancelledUploads()).toBe(0);
   });
 });
