@@ -774,7 +774,12 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   // Delayed retry passes for encrypted previews after initial sync (WEE-96):
   // covers RPC/Tor warm-up failures during the very first preview pass
   const PREVIEW_RETRY_PASS_DELAYS_MS = [10_000, 30_000, 90_000] as const;
-  const previewRetryTimers: ReturnType<typeof setTimeout>[] = [];
+  // Timers of the one-time post-sync tasks (schedulePostSyncTasks); cleanup()
+  // cancels them so a re-login never runs the previous session's passes.
+  const postSyncTimers: ReturnType<typeof setTimeout>[] = [];
+  // Bumped by cleanup(): a first full refresh that settles after logout must
+  // not schedule post-sync tasks into the next session.
+  let postSyncSession = 0;
   // Sidebar rows on screen, top to bottom (ContactList.loadVisibleRooms).
   // null until the list first reports: preview passes then cover every room.
   let visibleSidebarRoomIds: Set<string> | null = null;
@@ -3533,12 +3538,19 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     const changed = new Set(changedRoomIds);
     changedRoomIds.clear();
 
+    // Settles when this refresh's room rebuild is done (at once for the
+    // incremental path). The one-time post-sync tasks wait for it: on a large
+    // account the full rebuild takes tens of seconds, and tasks started on a
+    // fixed delay from here competed with it.
+    let refreshDone: Promise<void> = Promise.resolve();
     if (isInitial || forceFullRefresh) {
       lastFullRefresh = Date.now();
       // Full refresh needs all rooms from SDK
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const matrixRooms = matrixService.getRooms() as any[];
-      fullRoomRefresh(matrixRooms, kit, myUserId);
+      refreshDone = fullRoomRefresh(matrixRooms, kit, myUserId).catch((e) => {
+        console.warn("[chat-store] fullRoomRefresh failed:", e);
+      });
     } else {
       // Incremental: only process changed room IDs, don't scan all rooms
       incrementalRoomRefresh(kit, myUserId, changed);
@@ -3556,37 +3568,44 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     if (firstSyncComplete) {
       initialSyncStatus.value = "ready";
       clearInitialSyncTimer();
-      // Start background preloading after rooms are built
-      // Delay lets the UI render the room list and decrypt previews first
-      setTimeout(() => preloadVisibleRooms(), 500);
 
       // History continuity (stage 3): rooms with holes or unwritten events
       // go to the backfill queue, which may run from now on.
       historyBackfill.kick();
-      setTimeout(() => { void scheduleContinuityChecks(); }, 2_000);
 
-      // Sync unread counts from Matrix SDK → Dexie after initial sync.
-      // Heals any stale/poisoned counts left from previous sessions.
-      // Delay 3s to let Matrix SDK settle after PREPARED state.
-      setTimeout(() => syncAllUnreadFromMatrix(), 3000);
-
-      // Fix rooms with missing timestamps (heals stale data from older bugs).
-      setTimeout(() => fixRoomTimestamps(), 4000);
-
-      // Start preview polling for rooms without preview after initial load
-      setTimeout(() => syncPreviewPolling(), 1500);
-
-      // Retry "[encrypted]" previews after the RPC backend warms up (WEE-96):
-      // the initial pass often runs while getusersinfo still times out.
-      // Timers are tracked so cleanup() cancels them — otherwise a re-login
-      // within 90s would stack stale passes on top of the new session's own.
-      for (const delay of PREVIEW_RETRY_PASS_DELAYS_MS) {
-        previewRetryTimers.push(setTimeout(() => retryEncryptedPreviews(), delay));
-      }
-
-      // Schedule room cleanup 30s after init, then every 30 minutes
-      scheduleRoomCleanup();
+      // The list is on screen now (roomsInitialized above); the follow-up
+      // passes start once the room rebuild has finished.
+      const session = postSyncSession;
+      void refreshDone.then(() => {
+        if (session !== postSyncSession) return; // logged out meanwhile
+        schedulePostSyncTasks();
+      });
     }
+  };
+
+  /** One-time tasks after the first sync, timed from the end of the first
+   *  room rebuild. Timers are tracked so cleanup() cancels them. */
+  const schedulePostSyncTasks = () => {
+    const later = (delay: number, task: () => unknown) => {
+      postSyncTimers.push(setTimeout(() => { void task(); }, delay));
+    };
+    // Background preloading; the delay lets the UI decrypt previews first
+    later(500, () => preloadVisibleRooms());
+    // Preview polling for rooms without preview
+    later(1_500, () => syncPreviewPolling());
+    later(2_000, () => scheduleContinuityChecks());
+    // Sync unread counts from Matrix SDK → Dexie: heals stale/poisoned
+    // counts left from previous sessions.
+    later(3_000, () => syncAllUnreadFromMatrix());
+    // Fix rooms with missing timestamps (heals stale data from older bugs).
+    later(4_000, () => fixRoomTimestamps());
+    // Retry "[encrypted]" previews after the RPC backend warms up (WEE-96):
+    // the initial pass often runs while getusersinfo still times out.
+    for (const delay of PREVIEW_RETRY_PASS_DELAYS_MS) {
+      later(delay, () => retryEncryptedPreviews());
+    }
+    // Room cleanup 30s after init, then every 30 minutes
+    scheduleRoomCleanup();
   };
 
   /** Debounced refresh: batches multiple rapid calls into one (150ms window) */
@@ -8759,8 +8778,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     decryptedPreviewCache.clear();
     changedRoomIds.clear();
     decryptFailedRooms.clear();
-    for (const timer of previewRetryTimers) clearTimeout(timer);
-    previewRetryTimers.length = 0;
+    postSyncSession++;
+    for (const timer of postSyncTimers) clearTimeout(timer);
+    postSyncTimers.length = 0;
     visibleSidebarRoomIds = null;
     visibleSidebarOrder = [];
     visibleSidebarOwner = undefined;
