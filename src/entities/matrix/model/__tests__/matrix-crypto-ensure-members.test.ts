@@ -165,3 +165,98 @@ describe("PcryptoRoom.ensureMembers — participant keys", () => {
     expect(room.canBeEncrypt()).toBe(true);
   });
 });
+
+// Review 2026-10-08 (H3): the member list was read once, before the key load.
+// A member who joined while the keys loaded was left out of this message's
+// recipients and could not read it.
+describe("PcryptoRoom.ensureMembers — a member who joins during the key load", () => {
+  it("loads that member's keys too", async () => {
+    const alice = makeUser("aaaa55", 1);
+    const bob = makeUser("bbbb66", 2);
+    const carol = makeUser("cccc77", 3);
+    const everyone = [alice, bob, carol];
+    const state = new FakeRoomState();
+    state.join(alice.id, 1000);
+    let loaded = false;
+    const a = await makeParticipant({ user: alice, everyone, state, tetatet: false });
+    Object.assign(a.chat, {
+      membersLoaded: () => loaded,
+      loadMembersIfNeeded: async () => { state.join(bob.id, 2000); loaded = true; return true; },
+      getMyMembership: () => "join",
+    });
+    const room = await roomOf(a);
+    const requested: string[][] = [];
+    a.pcrypto.setHelpers({
+      getUsersInfo: async (ids) => {
+        requested.push([...ids]);
+        // Carol joins while the first key request is on the wire.
+        if (requested.length === 1) state.join(carol.id, 3000);
+        return everyone.filter((u) => ids.includes(u.id)).map((u) => ({ id: u.id, keys: u.publics, source: { id: u.sourceId } }));
+      },
+      isTetatetChat: () => false,
+      isChatPublic: () => false,
+      matrixId: (id) => `@${id}:server`,
+    });
+
+    await room.ensureMembers!();
+
+    expect(requested.flat()).toContain(carol.id);
+  });
+});
+
+describe("sending after a group's recipients change", () => {
+  async function joinedGroup() {
+    const alice = makeUser("aaaa88", 1);
+    const bob = makeUser("bbbb99", 2);
+    const newcomer = makeUser("ccccaa", 3);
+    const everyone = [alice, bob, newcomer];
+    const state = new FakeRoomState();
+    state.join(alice.id, 1000);
+    state.join(bob.id, 2000);
+    const sender = await makeParticipant({ user: alice, everyone, state, tetatet: false });
+    const room = await roomOf(sender);
+    state.join(newcomer.id, 3000);
+    const load = vi.fn(async (ids: string[]) => everyone.filter(user => ids.includes(user.id))
+      .map(user => ({ id: user.id, keys: user.publics, source: { id: user.sourceId } })));
+    sender.pcrypto.setHelpers({ getUsersInfo: load, isTetatetChat: () => false,
+      isChatPublic: () => false, matrixId: id => `@${id}:server` });
+    const send = async () => {
+      await room.ensureMembers!();
+      return room.encryptEvent("group message");
+    };
+    const read = async (content: Record<string, unknown>) => {
+      const recipient = await makeParticipant({ user: newcomer, everyone, state, tetatet: false });
+      return (await roomOf(recipient)).decryptEvent({
+        event_id: "$group", sender: `@${alice.id}:server`, origin_server_ts: Date.now(), content,
+      });
+    };
+    return { load, room, send, read, state };
+  }
+
+  it("retries a failed lookup and delivers the next group message to the new member", async () => {
+    const { load, send, read, state } = await joinedGroup();
+    load.mockRejectedValueOnce(new Error("RPC unavailable"));
+    await expect(send()).rejects.toThrow("participant keys not loaded");
+    expect(state.encryption).toHaveLength(0);
+    const content = await send();
+    await expect(read(content)).resolves.toEqual({ msgtype: "m.text", body: "group message" });
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it("waits for the in-flight lookup before encrypting for the same members", async () => {
+    const { load, room, send, read } = await joinedGroup();
+    const started = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const profiles = load.getMockImplementation()!;
+    load.mockImplementationOnce(async ids => { started.resolve(); await gate.promise; return profiles(ids); });
+    const first = room.ensureMembers!();
+    await started.promise;
+    const delivery = send();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    gate.resolve();
+    await first;
+    const content = await delivery;
+    await expect(read(content)).resolves.toEqual({ msgtype: "m.text", body: "group message" });
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+});

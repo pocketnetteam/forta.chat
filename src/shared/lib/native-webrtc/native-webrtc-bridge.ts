@@ -41,6 +41,7 @@ export interface NativeWebRTCPlugin {
 
   startLocalMedia(options: { peerId?: string; hasVideo: boolean }): Promise<void>;
   setAudioEnabled(options: { enabled: boolean }): Promise<void>;
+  releaseLocalCamera(options: { peerId: string }): Promise<void>;
   setVideoEnabled(options: { enabled: boolean }): Promise<void>;
   switchCamera(): Promise<void>;
 
@@ -56,8 +57,10 @@ export interface NativeWebRTCPlugin {
    */
   // Named by the finalize: native skips the close for a call a newer
   // launchCallUI has replaced, so a late finalize step cannot close the
-  // next call's connections. Unnamed, it closes everything.
-  closeAllPeerConnections(options?: { callId?: string }): Promise<{ skipped: boolean } | void>;
+  // next call's connections. Unnamed, it closes everything. `createdBefore`
+  // (ms since epoch) is when the call ended: a connection native created
+  // after it is the next call's invite and stays up (N1).
+  closeAllPeerConnections(options?: { callId?: string; createdBefore?: number }): Promise<{ skipped: boolean } | void>;
   getConnectionState(options: { peerId: string }): Promise<{ state: string }>;
 
   // ICE restart — perform a native ICE restart on the given PeerConnection.
@@ -79,6 +82,7 @@ export interface NativeWebRTCPlugin {
   }>;
 
   // Remote video state
+  confirmLocalVideoState(options: { callId: string; requestId: number; muted: boolean }): Promise<void>;
   updateRemoteVideoState(options: { muted: boolean }): Promise<void>;
 
   // Native Call UI
@@ -145,7 +149,7 @@ export interface NativeWebRTCPlugin {
 
   addListener(
     event: "onNativeVideoToggle",
-    handler: (data: { enabled: boolean }) => void
+    handler: (data: { callId: string; requestId: number; enabled: boolean }) => void
   ): Promise<PluginListenerHandle>;
 
   addListener(

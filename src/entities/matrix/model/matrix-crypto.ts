@@ -359,6 +359,7 @@ export class Pcrypto {
     // received yet" apart from "the peer has no keys" — canBeEncrypt() is
     // false in both cases.
     let keysLoadState: KeysLoadState = "idle";
+    let recipientLookup: Promise<void> | undefined;
 
     const version = 2;
     // Bumped (10 -> 11) to invalidate any decrypted-plaintext entries cached
@@ -756,7 +757,7 @@ export class Pcrypto {
               for (const [id, buf] of Object.entries(keys)) {
                 serialized[id] = Buffer.from(buf as Buffer).toString("base64");
               }
-              await pcrypto.ls?.set(ek, serialized).catch(() => {});
+              await pcrypto.ls?.set(ek, serialized).catch(() => { /* best-effort key cache; keys are refetched when missing */ });
             }
             return { keys, k };
           }
@@ -782,6 +783,12 @@ export class Pcrypto {
     }
 
     // ---- usershash — match of original lines 824-839 ----
+    // Keyed by membership alone, not by the members' public keys: the group's
+    // common-key event is reused until somebody joins or leaves. A member whose
+    // published keys change cannot read events wrapped for the old keys until
+    // the membership changes. Keys are derived from the account key, so this
+    // takes a deliberate republish of a different set (review 2026-10-08, H1);
+    // changing it means a new wire format, agreed with Bastyon.
     function usershash(): string {
       const _users = preparedUsers(0, version);
       return md5(
@@ -930,20 +937,23 @@ export class Pcrypto {
       },
 
       async ensureMembers(): Promise<void> {
-        // Rooms Pcrypto never encrypts need no recipients (same gate as prepare()).
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        if (((chat as any).getJoinedMemberCount?.() ?? 0) >= 50) return;
-        // fresh: a list possibly stale after a limited sync is reloaded first.
+        const joined = (chat as LazyMembersRoom).getJoinedMemberCount?.() ?? 0;
+        if (joined >= 50 || pcrypto.getIsChatPublic?.(chat)) return;
         await ensureRoomMembers(chat as LazyMembersRoom, { fresh: true });
-        // Local recompute from room state — members may also have arrived
-        // through sync or another caller since the last prepare().
-        const before = Object.keys(users).sort().join(",");
-        getusershistory();
-        if (Object.keys(users).sort().join(",") === before) return;
-        await getusersinfo(forcedRefreshesInFlight > 0);
-        // canBeEncrypt() reads usersinfo: after a failed request it still
-        // holds the old participants and would encrypt without the new ones.
-        if (keysLoadState === "failed") throw new Error("participant keys not loaded");
+        for (let pass = 0; ; pass++) {
+          getusershistory();
+          const ids = Object.keys(users);
+          // Each resolved profile has an entry, including accounts without keys.
+          // The member list itself changes before the async profile lookup finishes.
+          if (keysLoadState === "loaded" && ids.length === Object.keys(usersinfo).length &&
+            ids.every(id => Object.prototype.hasOwnProperty.call(usersinfo, id))) return;
+          if (pass === 3) throw new Error("participant keys not loaded");
+          recipientLookup ??= getusersinfo(forcedRefreshesInFlight > 0).finally(() => {
+            recipientLookup = undefined;
+          });
+          await recipientLookup;
+          if (keysLoadState === "failed") throw new Error("participant keys not loaded");
+        }
       },
 
       // ---- encryptEvent — routes to group or 1:1 path ----
@@ -1132,7 +1142,7 @@ export class Pcrypto {
           msgtype: "m.text",
         };
 
-        pcrypto.lse?.set(k, JSON.stringify(data)).catch(() => {});
+        pcrypto.lse?.set(k, JSON.stringify(data)).catch(() => { /* best-effort plaintext cache on the decrypt hot path */ });
 
         return data;
       },
@@ -1192,7 +1202,7 @@ export class Pcrypto {
           body: dec.decode(new Uint8Array(decryptedBuffer)),
           msgtype: "m.text",
         };
-        pcrypto.lse?.set(cacheKey, JSON.stringify(data)).catch(() => {});
+        pcrypto.lse?.set(cacheKey, JSON.stringify(data)).catch(() => { /* best-effort plaintext cache on the decrypt hot path */ });
 
         return data;
       },
@@ -1343,11 +1353,11 @@ export class Pcrypto {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             return await decrypt(key as any, encData);
           } catch (e) {
-            await pcrypto.ls?.clear(`${lcachekey}${pcrypto.user?.userinfo?.id}-${k}`).catch(() => {});
+            await pcrypto.ls?.clear(`${lcachekey}${pcrypto.user?.userinfo?.id}-${k}`).catch(() => { /* best-effort cache eviction; the error below is what matters */ });
             throw e;
           }
         }
-        await pcrypto.ls?.clear(`${lcachekey}${pcrypto.user?.userinfo?.id}-${k}`).catch(() => {});
+        await pcrypto.ls?.clear(`${lcachekey}${pcrypto.user?.userinfo?.id}-${k}`).catch(() => { /* best-effort cache eviction */ });
         throw new Error("emptykey");
       },
 
@@ -1396,7 +1406,7 @@ export class Pcrypto {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           return encrypt(text, key as any);
         }
-        await pcrypto.ls?.clear(`${lcachekey}${pcrypto.user?.userinfo?.id}-${k}`).catch(() => {});
+        await pcrypto.ls?.clear(`${lcachekey}${pcrypto.user?.userinfo?.id}-${k}`).catch(() => { /* best-effort cache eviction */ });
         throw new Error("emptykey");
       },
 

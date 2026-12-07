@@ -198,6 +198,8 @@ declare var pSDK: new (opts: {
   app: PocketnetInstanceType;
 }) => {
   userInfo: {
+    supportsVerifiedProfiles?: boolean;
+    load(addresses: string[], light: boolean, reload: boolean, requireVerified: true): Promise<Record<string, Record<string, unknown>>>;
     load(addresses: string[], light?: boolean, reload?: boolean): Promise<void>;
     get(address: string): UserDataSDK;
   };

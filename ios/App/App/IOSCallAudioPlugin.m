@@ -13,6 +13,11 @@
 CAP_PLUGIN(IOSCallAudioPlugin, "IOSCallAudio",
     CAP_PLUGIN_METHOD(requestRecordPermission, CAPPluginReturnPromise);
     CAP_PLUGIN_METHOD(probeAvailability, CAPPluginReturnPromise);
+    CAP_PLUGIN_METHOD(confirmCameraHandoff, CAPPluginReturnPromise);
+    CAP_PLUGIN_METHOD(checkMicrophoneHandoff, CAPPluginReturnPromise);
+    CAP_PLUGIN_METHOD(beginOutgoingRouting, CAPPluginReturnPromise);
+    CAP_PLUGIN_METHOD(cancelOutgoingRouting, CAPPluginReturnPromise);
+    CAP_PLUGIN_METHOD(confirmOutgoingInterruption, CAPPluginReturnPromise);
     CAP_PLUGIN_METHOD(start, CAPPluginReturnPromise);
     CAP_PLUGIN_METHOD(stop, CAPPluginReturnPromise);
     CAP_PLUGIN_METHOD(forceStop, CAPPluginReturnPromise);

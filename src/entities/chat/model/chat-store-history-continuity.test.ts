@@ -43,6 +43,7 @@ const fetchTokenBefore = vi.fn(async (_room: string, _eventId: string): Promise<
 
 const matrixRoom = () => ({
   roomId: ROOM,
+  findEventById: (id: string) => liveEvents.find((event) => event.event_id === id),
   getLiveTimeline: () => ({
     getEvents: () => liveEvents.map((e) => ({ event: e })),
     getPaginationToken: () => liveBackToken,
@@ -102,7 +103,7 @@ beforeEach(async () => {
   vi.spyOn(console, "warn").mockImplementation(() => {});
   db = new ChatDatabase(`test-continuity-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   await db.open();
-  messages = new MessageRepository(db);
+  messages = new MessageRepository(db, { address: "me", getMatrixId: () => "@me:s" });
   rooms = new RoomRepository(db);
   writer = new EventWriter(db, messages, rooms, new UserRepository(db));
   liveEvents = [];
@@ -241,10 +242,123 @@ describe("scroll-up from the stored token", () => {
 });
 
 describe("review follow-ups", () => {
+  it.each(["live", "history"])("retains the authenticated author of a pending %s echo across a database reopen", async (mode) => {
+    const pending = await messages.createLocal({ roomId: ROOM, senderId: "me", content: "mine" });
+    // Simulate an optimistic row saved before the full author field existed.
+    await db.messages.update(pending.localId!, { senderMatrixId: undefined });
+    const echo = { ...text("$sent", 300), sender: "@me:s", unsigned: { transaction_id: pending.clientId } };
+    if (mode === "live") {
+      await store.handleTimelineEvent(echo, ROOM);
+    } else {
+      await db.messages.add(storedRow("$anchor", 500));
+      store.activeRoomId = ROOM;
+      await db.rooms.update(ROOM, { paginationToken: "page" });
+      pages = { page: { chunk: [echo], end: null } };
+      await store.loadMoreMessages(ROOM);
+    }
+    db.close();
+    await db.open();
+    expect(await messages.getByClientId(pending.clientId)).toMatchObject({
+      eventId: "$sent", senderMatrixId: "@me:s", content: "mine",
+    });
+    expect(await db.messages.where("eventId").equals("$sent").count()).toBe(1);
+    const coldWriter = new EventWriter(db, messages, rooms, new UserRepository(db));
+    await expect(coldWriter.writeEdit(ROOM, {
+      targetEventId: "$sent", senderMatrixId: "@me:s", newContent: "updated",
+    })).resolves.toBe(true);
+    expect((await messages.getByClientId(pending.clientId))?.content).toBe("updated");
+  });
+
+  it.each(["live", "history"])("keeps another sender's %s event separate from an outgoing transaction", async (mode) => {
+    const pending = await messages.createLocal({ roomId: ROOM, senderId: "me", content: "mine" });
+    const other = { ...text("$another", 300), sender: "@me:another.example", unsigned: { transaction_id: pending.clientId } };
+    if (mode === "live") {
+      await store.handleTimelineEvent(other, ROOM);
+      await writer.flushWriteBuffer();
+    } else {
+      await db.messages.add(storedRow("$anchor", 500));
+      store.activeRoomId = ROOM;
+      await db.rooms.update(ROOM, { paginationToken: "page" });
+      pages = { page: { chunk: [other], end: null } };
+      await store.loadMoreMessages(ROOM);
+    }
+    expect((await messages.getByClientId(pending.clientId))?.eventId).toBeNull();
+    expect((await messages.getByEventId("$another"))?.clientId).toBe("srv_$another");
+  });
+
+  it("does not give a new history row the transaction key of a local row in another room", async () => {
+    const pending = await messages.createLocal({ roomId: "!other:s", senderId: "me", content: "mine" });
+    const echo = { ...text("$elsewhere", 300), sender: "@me:s", unsigned: { transaction_id: pending.clientId } };
+    store.activeRoomId = ROOM;
+    await db.rooms.update(ROOM, { paginationToken: "page" });
+    pages = { page: { chunk: [echo], end: null } };
+    await store.loadMoreMessages(ROOM);
+    expect(await db.messages.where("clientId").equals(pending.clientId).count()).toBe(1);
+    expect((await messages.getByEventId("$elsewhere"))?.clientId).toBe("srv_$elsewhere");
+  });
+
+  it.each(["echo-first", "confirmation-first"])("retains the local author without a transaction in the %s order", async (order) => {
+    const pending = await messages.createLocal({ roomId: ROOM, senderId: "me", content: "mine" });
+    expect(pending.senderMatrixId).toBe("@me:s");
+    // Legacy pending rows can first obtain their author from this device's send confirmation.
+    await db.messages.update(pending.localId!, { senderMatrixId: undefined });
+    const echo = { ...text("$sent", pending.timestamp), sender: "@me:s" };
+    if (order === "echo-first") await store.handleTimelineEvent(echo, ROOM);
+    await messages.confirmSent(pending.clientId, "$sent", ROOM);
+    if (order === "confirmation-first") await store.handleTimelineEvent(echo, ROOM);
+    db.close();
+    await db.open();
+    const coldWriter = new EventWriter(db, messages, rooms, new UserRepository(db));
+    await expect(coldWriter.writeEdit(ROOM, {
+      senderMatrixId: "@me:another.example", targetEventId: "$sent", newContent: "wrong",
+    })).resolves.toBe(false);
+    await expect(coldWriter.writeEdit(ROOM, {
+      senderMatrixId: "@me:s", targetEventId: "$sent", newContent: "updated",
+    })).resolves.toBe(true);
+    expect((await messages.getByClientId(pending.clientId))?.content).toBe("updated");
+  });
+
   const edit = (id: string, target: string, body: string, ts: number): Raw => ({
     type: "m.room.message",
     content: { msgtype: "m.text", body: `* ${body}`, "m.new_content": { msgtype: "m.text", body }, "m.relates_to": { rel_type: "m.replace", event_id: target } },
     event_id: id, sender: "@peer:s", origin_server_ts: ts,
+  });
+
+  it.each<[string, boolean]>([["@peer:s", true], ["@peer:other.example", false]])(
+    "authorizes a live edit by %s using the original event of a legacy cached row",
+    async (sender, accepted) => {
+      await db.messages.add(storedRow("$legacy", 100));
+      liveEvents = [text("$legacy", 100)];
+      await store.handleTimelineEvent({ ...edit("$e", "$legacy", "revision", 200), sender }, ROOM);
+      expect((await messages.getByEventId("$legacy"))?.content).toBe(accepted ? "revision" : "body $legacy");
+    },
+  );
+
+  it("replays a deferred legacy edit when a later page contains only cached originals", async () => {
+    await db.messages.bulkAdd([
+      storedRow("$legacy", 100), { ...storedRow("$other", 110), content: "already decrypted" },
+    ]);
+    await store.handleTimelineEvent(edit("$e", "$legacy", "revision", 200), ROOM);
+    expect((await messages.getByEventId("$legacy"))?.content).toBe("body $legacy");
+    const writes = vi.spyOn(writer, "writeMessages");
+    pages = { ctx0: { chunk: [text("$other", 110), text("$legacy", 100)], end: null } };
+    await store.loadMoreMessages(ROOM);
+    expect(await messages.getByEventId("$legacy")).toMatchObject({ senderMatrixId: "@peer:s", content: "revision" });
+    expect(await messages.getByEventId("$other")).toMatchObject({ senderMatrixId: "@peer:s", content: "already decrypted" });
+    expect(writes).not.toHaveBeenCalled();
+  });
+
+  it("requires the full Matrix author on a history page", async () => {
+    await db.messages.bulkAdd([storedRow("$old", 100), storedRow("$n1", 1_000)]);
+    liveEvents = [text("$n1", 1_000)];
+    await db.rooms.update(ROOM, { gapToken: "t0", gapBeforeTs: 1_000, gapAnchorTs: 100 });
+    pages = { t0: { chunk: [
+      { ...edit("$e2", "$m", "unaccepted", 700), sender: "@peer:another.example" },
+      edit("$e1", "$m", "author's revision", 600), text("$m", 500), text("$old", 100),
+    ], end: null } };
+    store.backfillRoom(ROOM);
+    await vi.waitFor(async () => expect((await room())?.gapToken).toBe(null));
+    expect((await messages.getByEventId("$m"))?.content).toBe("author's revision");
   });
 
   it("applies the newest of two edits from a newest-first page", async () => {

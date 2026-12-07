@@ -23,6 +23,7 @@ import android.util.Log
 import android.util.Rational
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.FrameLayout
@@ -58,7 +59,9 @@ class CallActivity : Activity(), SensorEventListener {
     companion object {
         private const val TAG = "CallActivity"
         private const val CONTROLS_HIDE_DELAY_MS = 5000L
-        private const val REQUEST_CAMERA_PERMISSION = 1002
+        private const val REQUEST_INITIAL_CAMERA = 1002
+        private const val REQUEST_ENABLE_CAMERA = 1003
+        private const val CAMERA_PERMISSION_OWNER = "cameraPermissionOwner"
 
         const val EXTRA_CALLER_NAME = "callerName"
         const val EXTRA_CALL_TYPE = "callType"
@@ -71,6 +74,31 @@ class CallActivity : Activity(), SensorEventListener {
         // Static callback for ICE connected state
         var onCallConnected: (() -> Unit)? = null
 
+        /**
+         * Whether the current call's media is connected, for a screen created
+         * after the fact (reopened from the ongoing-call notification): the
+         * onCallConnected callback has already fired by then, and the screen
+         * sat on "Connecting…" for the rest of the call.
+         */
+        @Volatile
+        var mediaConnected = false
+            private set
+
+        /**
+         * When the current call's media first connected (elapsedRealtime), so
+         * a screen reopened mid-call shows the call's duration, not the time
+         * since the screen opened.
+         */
+        @Volatile
+        var mediaConnectedAtMs = 0L
+            private set
+
+        fun markMediaConnected(connected: Boolean) {
+            if (connected && !mediaConnected) mediaConnectedAtMs = android.os.SystemClock.elapsedRealtime()
+            if (!connected) mediaConnectedAtMs = 0L
+            mediaConnected = connected
+        }
+
         // Static callback for native hangup button
         var onNativeHangup: (() -> Unit)? = null
 
@@ -78,7 +106,22 @@ class CallActivity : Activity(), SensorEventListener {
         var onRemoteVideo: (() -> Unit)? = null
 
         // Static callback for native video toggle (needs JS renegotiation)
-        var onNativeVideoToggle: ((Boolean) -> Unit)? = null
+        var onNativeVideoToggle: ((String, Int, Boolean) -> Unit)? = null
+
+        private val cameraRequests = CallCameraRequests()
+
+        fun confirmLocalVideoState(callId: String, requestId: Int, muted: Boolean) {
+            backstopHandler.post {
+                if (CallForegroundService.isStartStale(callId)) return@post
+                val enabled = cameraRequests.confirm(callId, requestId, muted) ?: return@post
+                WebRTCPlugin.manager?.setCapturedVideoEnabled(enabled)
+                currentInstance?.takeIf { it.liveCameraCallId() == callId }?.showLocalVideo(enabled)
+            }
+        }
+
+        fun endCameraRequests(callId: String) {
+            backstopHandler.post { cameraRequests.end(callId) }
+        }
 
         // Static callback for remote video mute state changes
         var onRemoteVideoMuted: ((Boolean) -> Unit)? = null
@@ -96,6 +139,7 @@ class CallActivity : Activity(), SensorEventListener {
          * [CallScreenBackstopPolicy.GRACE_MS], native closes it.
          */
         fun scheduleRemoteHangupClose(endedCallId: String?) {
+            endedCallId?.let(::endCameraRequests)
             backstopHandler.postDelayed({
                 val screen = currentInstance ?: return@postDelayed
                 if (screen.isFinishing || !CallScreenBackstopPolicy.closes(screen.shownCallId, endedCallId)) {
@@ -151,6 +195,7 @@ class CallActivity : Activity(), SensorEventListener {
     private var isConnected = false
     /** Matrix call id this screen shows, from the launch intent. */
     private var shownCallId = ""
+    private lateinit var cameraPermission: CallCameraPermission
 
     // Shared audio router — obtained via AudioRouter.getSharedInstance in
     // onCreate; lifecycle-wise the Activity only attaches / detaches its UI
@@ -181,11 +226,13 @@ class CallActivity : Activity(), SensorEventListener {
     }
 
     // Auto-hide controls
+    private data class RevealTap(val button: View, val x: Float, val y: Float, val upTime: Long)
+    private var revealTap: RevealTap? = null
+    private var consumeRepeat = false
+    private val actionButtons by lazy { listOf(btnMute, btnVideo, btnFlip, btnAudioRoute, btnHangup) }
+    private var controlsShown = true
     private val hideControlsRunnable = Runnable {
-        if (isConnected && callType == "video") {
-            topBar.animate().alpha(0f).setDuration(300).start()
-            controlsBar.animate().alpha(0f).setDuration(300).start()
-        }
+        if (isConnected && callType == "video") setControlsVisible(false)
     }
 
     // -----------------------------------------------------------------------
@@ -240,13 +287,14 @@ class CallActivity : Activity(), SensorEventListener {
         callerName = intent.getStringExtra(EXTRA_CALLER_NAME) ?: "Unknown"
         callType = intent.getStringExtra(EXTRA_CALL_TYPE) ?: "video"
         shownCallId = intent.getStringExtra(EXTRA_CALL_ID).orEmpty()
-        isVideoEnabled = callType == "video"
+        isVideoEnabled = cameraRequests.open(shownCallId, callType == "video")
+        cameraPermission = CallCameraPermission(savedInstanceState?.getString(CAMERA_PERMISSION_OWNER))
 
         callerNameText.text = callerName
         callStatusText.text = getString(R.string.call_connecting)
 
         // Mode setup
-        if (callType == "voice") {
+        if (!isVideoEnabled && callType == "voice") {
             voiceBg?.visibility = View.VISIBLE
             voiceCenter?.visibility = View.VISIBLE
             remoteVideoView.visibility = View.GONE
@@ -295,19 +343,29 @@ class CallActivity : Activity(), SensorEventListener {
         // Request camera permission if needed for video calls
         if (isVideoEnabled && checkSelfPermission(android.Manifest.permission.CAMERA)
             != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(android.Manifest.permission.CAMERA), REQUEST_CAMERA_PERMISSION)
+            requestCameraPermission(REQUEST_INITIAL_CAMERA)
         }
         updateButtonStates()
 
         currentInstance = this
         // Register for call end
-        onCallEnded = { runOnUiThread { finish() } }
+        onCallEnded = {
+            runOnUiThread {
+                cameraRequests.end(shownCallId)
+                finish()
+            }
+        }
         // Register for remote video
         onRemoteVideo = { runOnUiThread { onRemoteVideoReceived() } }
         // Register for remote video mute state
         onRemoteVideoMuted = { muted -> runOnUiThread { onRemoteVideoMuteChanged(muted) } }
         // Register for call connected
         onCallConnected = { runOnUiThread { handleCallConnected() } }
+        // A screen reopened mid-call: the mute the previous screen (or JS)
+        // applied lives on the native track, not in this new instance.
+        isMuted = WebRTCPlugin.manager?.isAudioEnabled() == false
+        updateButtonStates()
+        if (mediaConnected) handleCallConnected()
 
         Log.d(TAG, "CallActivity created: $callerName, type=$callType")
     }
@@ -354,32 +412,63 @@ class CallActivity : Activity(), SensorEventListener {
         requestCode: Int, permissions: Array<out String>, grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQUEST_CAMERA_PERMISSION &&
-            grantResults.isNotEmpty() &&
-            grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            // Camera permission granted — start local video
-            val mgr = WebRTCPlugin.manager ?: return
-            mgr.startLocalVideo("", localVideoView)
+        if (requestCode != REQUEST_INITIAL_CAMERA && requestCode != REQUEST_ENABLE_CAMERA) return
+        val granted = grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!cameraPermission.consume(liveCameraCallId(), granted)) return
+        if (requestCode == REQUEST_ENABLE_CAMERA) {
+            requestLocalVideo(true)
+        } else if (isVideoEnabled) {
+            WebRTCPlugin.manager?.startLocalVideo("", localVideoView)
             localVideoView.visibility = View.VISIBLE
             setupLocalVideoDrag()
         }
     }
 
+    private fun liveCameraCallId(): String? = shownCallId.takeIf {
+        it.isNotEmpty() && currentInstance === this && !isFinishing && !isDestroyed &&
+            cameraRequests.owns(it) && !CallForegroundService.isStartStale(it)
+    }
+
+    private fun requestCameraPermission(requestCode: Int) {
+        if (cameraPermission.request(shownCallId)) {
+            requestPermissions(arrayOf(android.Manifest.permission.CAMERA), requestCode)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(CAMERA_PERMISSION_OWNER, cameraPermission.owner)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         // SINGLE_TOP: JS launches the screen again once the call is answered.
-        intent.getStringExtra(EXTRA_CALL_ID)?.takeIf { it.isNotEmpty() }?.let { shownCallId = it }
+        val id = intent.getStringExtra(EXTRA_CALL_ID).orEmpty()
+        if (id.isNotEmpty() && id != shownCallId) {
+            revealTap = null
+            setIntent(intent)
+            shownCallId = id
+            callType = intent.getStringExtra(EXTRA_CALL_TYPE) ?: "voice"
+            showLocalVideo(cameraRequests.open(id, callType == "video"))
+        }
     }
 
     override fun onDestroy() {
+        // A finishing screen is destroyed after the next call's screen was
+        // created (hang up, redial within a few hundred ms): the callbacks and
+        // the router listener are that screen's by then, and clearing them
+        // left it unable to close, start its timer or show remote video.
+        val isCurrent = currentInstance === this || currentInstance == null
         if (currentInstance === this) currentInstance = null
         handler.removeCallbacks(timerRunnable)
         handler.removeCallbacks(hideControlsRunnable)
         pulseAnimator?.cancel()
-        onCallEnded = null
-        onCallConnected = null
-        onRemoteVideo = null
-        onRemoteVideoMuted = null
+        if (isCurrent) {
+            onCallEnded = null
+            onCallConnected = null
+            onRemoteVideo = null
+            onRemoteVideoMuted = null
+        }
         // Note: onNativeHangup is wired by WebRTCPlugin.load() and stays alive
 
         try {
@@ -396,7 +485,7 @@ class CallActivity : Activity(), SensorEventListener {
         // Ended). Stopping here would prematurely restore MODE_NORMAL while
         // the call might still be rebuilding the Activity after PiP exit
         // or screen-off recreation.
-        audioRouter.setUiListener(null)
+        if (isCurrent) audioRouter.setUiListener(null)
 
         super.onDestroy()
     }
@@ -432,8 +521,20 @@ class CallActivity : Activity(), SensorEventListener {
         btnAudioRoute.setOnClickListener { showAudioRouteSheet() }
         btnHangup.setOnClickListener { hangup() }
 
-        // Tap anywhere to toggle controls visibility
-        remoteVideoView.setOnClickListener { toggleControlsVisibility() }
+        // The call surface remains available when the peer replaces video with the voice background.
+        val surface = findViewById<View>(R.id.call_surface)
+        surface.setOnTouchListener { _, event ->
+            if (!controlsShown && event.actionMasked == MotionEvent.ACTION_UP) {
+                val button = actionButtons.firstOrNull { it.visibility == View.VISIBLE && it.containsTouch(event) }
+                revealTap = button?.let { RevealTap(it, event.rawX, event.rawY, event.eventTime) }
+            }
+            false // Let the surface perform its normal click, including accessibility handling.
+        }
+        surface.setOnClickListener {
+            if (!controlsShown || callType == "video" || isVideoEnabled || remoteVideoView.isShown) {
+                setControlsVisible(!controlsShown)
+            }
+        }
     }
 
     private var renderersInitialized = false
@@ -534,7 +635,15 @@ class CallActivity : Activity(), SensorEventListener {
 
     fun handleCallConnected() {
         runOnUiThread {
+            // WebRTCPlugin calls this on every ICE CONNECTED/COMPLETED, and a
+            // reconnect after a network drop sends another: each run posted one
+            // more self-rescheduling timer chain and reset the label to 00:00.
+            if (isConnected) return@runOnUiThread
             isConnected = true
+            val since = mediaConnectedAtMs
+            if (since > 0L) {
+                callDurationSeconds = ((android.os.SystemClock.elapsedRealtime() - since) / 1000L).toInt()
+            }
             callStatusText.text = "00:00"
             handler.post(timerRunnable)
             scheduleHideControls()
@@ -582,14 +691,30 @@ class CallActivity : Activity(), SensorEventListener {
     }
 
     private fun toggleVideo() {
-        if (!isVideoEnabled && checkSelfPermission(android.Manifest.permission.CAMERA)
+        val enabled = cameraRequests.nextEnabled()
+        if (enabled && checkSelfPermission(android.Manifest.permission.CAMERA)
             != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(android.Manifest.permission.CAMERA), REQUEST_CAMERA_PERMISSION)
+            requestCameraPermission(REQUEST_ENABLE_CAMERA)
             return
         }
-        isVideoEnabled = !isVideoEnabled
-        val mgr = WebRTCPlugin.manager
-        mgr?.setVideoEnabled(isVideoEnabled)
+        requestLocalVideo(enabled)
+    }
+
+    private fun requestLocalVideo(enabled: Boolean) {
+        val callId = liveCameraCallId() ?: return
+        val notify = onNativeVideoToggle ?: return
+        val requestId = cameraRequests.request(callId, enabled) ?: return
+        // Mute immediately. The SDK acquires the camera and confirms an upgrade
+        // before we enable capture or present the new state as successful.
+        if (!enabled) {
+            WebRTCPlugin.manager?.setCapturedVideoEnabled(false)
+            showLocalVideo(false)
+        }
+        notify(callId, requestId, enabled)
+    }
+
+    private fun showLocalVideo(enabled: Boolean) {
+        isVideoEnabled = enabled
         if (isVideoEnabled) {
             // Switch from voice to video mode
             voiceBg?.visibility = View.GONE
@@ -601,17 +726,12 @@ class CallActivity : Activity(), SensorEventListener {
 
             // Ensure renderers are initialized
             initVideoRenderers()
-            mgr?.startLocalVideo("", localVideoView)
-            setupLocalVideoDrag()
         } else {
             // Switch from video to voice mode
             localVideoView.visibility = View.GONE
             flipContainer?.visibility = View.GONE
         }
         updateButtonStates()
-
-        // Notify JS for SDP renegotiation (mid-call video toggle)
-        onNativeVideoToggle?.invoke(isVideoEnabled)
     }
 
     private fun flipCamera() {
@@ -699,6 +819,7 @@ class CallActivity : Activity(), SensorEventListener {
 
     private fun hangup() {
         // Signal JS side to hang up the call properly (sends m.call.hangup)
+        cameraRequests.end(shownCallId)
         onNativeHangup?.invoke()
         finish()
     }
@@ -721,16 +842,50 @@ class CallActivity : Activity(), SensorEventListener {
     // Controls visibility
     // -----------------------------------------------------------------------
 
-    private fun toggleControlsVisibility() {
-        val isVisible = topBar.alpha > 0.5f
-        if (isVisible) {
-            topBar.animate().alpha(0f).setDuration(300).start()
-            controlsBar.animate().alpha(0f).setDuration(300).start()
-        } else {
-            topBar.animate().alpha(1f).setDuration(300).start()
-            controlsBar.animate().alpha(1f).setDuration(300).start()
-            scheduleHideControls()
+    private fun View.containsTouch(event: MotionEvent): Boolean {
+        val origin = IntArray(2)
+        getLocationOnScreen(origin)
+        val x = event.rawX - origin[0]
+        val y = event.rawY - origin[1]
+        return x >= 0 && x < width && y >= 0 && y < height
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            // With animations disabled the old location can already contain a live Hangup button.
+            val first = revealTap
+            revealTap = null
+            consumeRepeat = first != null && controlsShown && first.button.isShown && first.button.containsTouch(event) &&
+                event.eventTime - first.upTime in 0..ViewConfiguration.getDoubleTapTimeout().toLong() &&
+                isWithinDoubleTapSlop(event.rawX - first.x, event.rawY - first.y)
         }
+        if (!consumeRepeat) return super.dispatchTouchEvent(event)
+        if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) consumeRepeat = false
+        return true
+    }
+
+    private fun isWithinDoubleTapSlop(dx: Float, dy: Float): Boolean {
+        val slop = ViewConfiguration.get(this).scaledDoubleTapSlop.toFloat()
+        return dx * dx + dy * dy <= slop * slop
+    }
+
+    private fun setControlsVisible(visible: Boolean) {
+        if (controlsShown == visible) return
+        controlsShown = visible
+        handler.removeCallbacks(hideControlsRunnable)
+        actionButtons.forEach { it.isEnabled = false }
+        for (bar in listOf(topBar, controlsBar)) {
+            bar.animate().cancel()
+            if (visible) bar.visibility = View.VISIBLE
+            bar.animate().alpha(if (visible) 1f else 0f).setDuration(300).withEndAction {
+                // A transparent button still receives taps, including the hangup button.
+                if (!visible && bar.visibility == View.VISIBLE) bar.visibility = View.INVISIBLE
+                if (visible && controlsShown && bar === controlsBar) {
+                    actionButtons.forEach { it.isEnabled = true }
+                }
+            }.start()
+        }
+        if (visible) scheduleHideControls()
     }
 
     private fun scheduleHideControls() {
@@ -797,8 +952,9 @@ class CallActivity : Activity(), SensorEventListener {
             controlsBar.visibility = View.GONE
             localVideoView.visibility = View.GONE
         } else {
-            topBar.visibility = View.VISIBLE
-            controlsBar.visibility = View.VISIBLE
+            val visibility = if (controlsShown) View.VISIBLE else View.INVISIBLE
+            topBar.visibility = visibility
+            controlsBar.visibility = visibility
             if (isVideoEnabled) {
                 localVideoView.visibility = View.VISIBLE
             }

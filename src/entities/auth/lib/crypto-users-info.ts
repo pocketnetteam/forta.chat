@@ -25,7 +25,7 @@ export interface CryptoUsersInfoDeps {
   /** Raw Bastyon address of the logged-in account. */
   selfAddress: string;
   requiredKeys: number;
-  loadUsersInfo: (addresses: string[], options: { update: boolean }) => Promise<void>;
+  loadUsersInfo: (addresses: string[], options: { update: boolean; requireVerified: true }) => Promise<Record<string, Record<string, unknown>> | void>;
   getUserData: (address: string) => unknown;
   readSelfIdentity: () => SelfCryptoIdentity | null;
   writeSelfIdentity: (identity: SelfCryptoIdentity & { name?: string }) => void;
@@ -104,15 +104,21 @@ export async function resolveCryptoUsersInfo(
   // from an explicit user retry (peer-keys "Retry" button), never from
   // an automatic recheck, so a stale cached peer profile (e.g. fetched
   // before they had keys) can't get stuck for the rest of the session.
+  let lookupFailed = false;
+  let verifiedProfiles: Record<string, Record<string, unknown>> | void = undefined;
   if (toLoad.length > 0) {
-    await deps.loadUsersInfo(toLoad, { update: forceUpdate }).catch((e) => {
+    verifiedProfiles = await deps.loadUsersInfo(toLoad, { update: forceUpdate, requireVerified: true }).catch((e) => {
+      lookupFailed = true;
       console.warn("[pcrypto] loadUsersInfo failed:", e);
     });
   }
 
   return ids.map((hexId, idx) => {
     const rawAddr = rawAddresses[idx];
-    const sdkUser = getSdkUser(rawAddr);
+    // The global SDK getter prefers full profiles, even after a fresher light lookup.
+    const sdkUser: SdkUser | null = verifiedProfiles && toLoad.includes(rawAddr)
+      ? verifiedProfiles[rawAddr] ?? null
+      : getSdkUser(rawAddr);
     const exported = sdkUser && typeof sdkUser.address === "string"
       ? (typeof sdkUser.export === "function" ? sdkUser.export(true) : sdkUser)
       : null;
@@ -162,6 +168,12 @@ export async function resolveCryptoUsersInfo(
       }
     }
 
+    // A cached profile can establish membership without published keys. A
+    // transport failure with no profile cannot establish that fact.
+    const knownProfile = sdkUser?.address === rawAddr && source.id != null;
+    if (lookupFailed && keys.length < deps.requiredKeys && !knownProfile) {
+      throw new Error("Participant profile unavailable");
+    }
     return { id: hexId, keys, source };
   });
 }

@@ -33,6 +33,24 @@ describe("isEventSendRequest", () => {
       isEventSendRequest("https://matrix.example/_matrix/client/v3/rooms/!r/state/m.room.name/", { method: "PUT" }),
     ).toBe(false);
   });
+
+  it("keeps the chat timeout on unknown types and redactions, and leaves call signalling to the SDK", () => {
+    const route = (type: string) => SEND_URL.replace("m.room.message", type);
+    const lookup = vi.fn(() => "m.call.negotiate");
+    for (const type of ["m.call.invite", "m.call.answer", "m.call.candidates", "m.call.select_answer",
+      "m.call.negotiate", "m.call.hangup", "m.call.reject", "m.call.replaces",
+      "m.call.sdp_stream_metadata_changed", "org.matrix.call.sdp_stream_metadata_changed",
+      "m.call.asserted_identity", "org.matrix.call.asserted_identity"]) {
+      expect(isEventSendRequest(route(type), { method: "PUT" }, lookup)).toBe(false);
+    }
+    expect(isEventSendRequest(route("m.call.custom_payload"), { method: "PUT" }, lookup)).toBe(true);
+    expect(isEventSendRequest(route("org.matrix.metadata"), { method: "PUT" }, lookup)).toBe(true);
+    expect(isEventSendRequest(route("m.room.encrypted"), { method: "PUT" })).toBe(true);
+    expect(isEventSendRequest(route("m.room.encrypted").replace("cli_1", "%"), { method: "PUT" }, lookup)).toBe(true);
+    const device = "https://matrix.example/_matrix/client/v3/sendToDevice/m.call.negotiate/cli_1";
+    expect(isEventSendRequest(device, { method: "PUT" }, lookup)).toBe(false);
+    expect(lookup).not.toHaveBeenCalled();
+  });
 });
 
 describe("createSendTimeoutFetch", () => {

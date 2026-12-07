@@ -17,6 +17,7 @@ import {
 import { classifyOpenedRoomHealth } from "./room-cleanup";
 import { sortMessagesTimelineAsc } from "../lib/message-utils";
 import { reuseIfUnchanged } from "../lib/message-memo";
+import { originalEventSender, ownEventTransaction, replacementEventSender } from "@/shared/lib/matrix/event-sender";
 import { toParsedMessages } from "../lib/parsed-message";
 import { resetPowerLevel, isUserBanned } from "../lib/room-guards";
 import { categorizeJoinError, validateRoomId, type JoinRoomResult } from "../lib/join-error";
@@ -69,6 +70,7 @@ import { parseCallLinkBody, callLinkPreview } from "@/shared/lib/call-link";
 import type { ChatDbKit, ParsedMessage, LocalRoom } from "@/shared/lib/local-db";
 import type { RoomChange } from "@/shared/lib/local-db";
 import { ChatDatabase, useLiveQuery, localToMessage, localToMessages, deriveOutboundStatus, readUserAliases, needsSystemPreviewRepair } from "@/shared/lib/local-db";
+import { logCatch } from "@/shared/lib/log-catch";
 import type { ChatRoom, FileInfo, ForwardingMessage, LinkPreview, Message, PeerKeysStatus, PollInfo, ReplyTo, TransferInfo } from "./types";
 import { MessageStatus, MessageType, POST_SHARE_ROOM_ID } from "./types";
 import { resolveCachedRoomsAddress } from "./cached-rooms-address";
@@ -114,6 +116,13 @@ function indexRawEvents(events: unknown[]): Map<string, Record<string, unknown>>
     if (raw && typeof raw.event_id === "string") byId.set(raw.event_id, raw);
   }
   return byId;
+}
+
+/** Legacy Dexie rows may only have a display address. Consult the local SDK
+ * timeline for the original event, without fetching on an edit's behalf. */
+function timelineOriginalSender(roomId: string, eventId: string): string | undefined {
+  const room = getMatrixClientService().getRoom(roomId) as { findEventById?: (id: string) => unknown } | null;
+  return originalEventSender(getRawEvent(room?.findEventById?.(eventId)), eventId, roomId);
 }
 
 /** Read `m.room.history_visibility` (stream rooms use `world_readable` — excluded from sidebar per bastyon-chat). */
@@ -774,7 +783,12 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   // Delayed retry passes for encrypted previews after initial sync (WEE-96):
   // covers RPC/Tor warm-up failures during the very first preview pass
   const PREVIEW_RETRY_PASS_DELAYS_MS = [10_000, 30_000, 90_000] as const;
-  const previewRetryTimers: ReturnType<typeof setTimeout>[] = [];
+  // Timers of the one-time post-sync tasks (schedulePostSyncTasks); cleanup()
+  // cancels them so a re-login never runs the previous session's passes.
+  const postSyncTimers: ReturnType<typeof setTimeout>[] = [];
+  // Bumped by cleanup(): a first full refresh that settles after logout must
+  // not schedule post-sync tasks into the next session.
+  let postSyncSession = 0;
   // Sidebar rows on screen, top to bottom (ContactList.loadVisibleRooms).
   // null until the list first reports: preview passes then cover every room.
   let visibleSidebarRoomIds: Set<string> | null = null;
@@ -1460,7 +1474,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
             return chatDbKitRef.value?.eventWriter.clearUnread(roomId);
           }
         })
-        .catch(() => {});
+        .catch(logCatch("[chat-store] Clear unread on room open"));
       return;
     }
 
@@ -1471,7 +1485,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       .reduce((max, m) => (m.timestamp > max ? m.timestamp : max), 0) ?? 0;
 
     if (lastInboundTs > 0) {
-      commitReadWatermark(roomId, lastInboundTs).catch(() => {});
+      commitReadWatermark(roomId, lastInboundTs).catch(logCatch("[chat-store] Read watermark commit"));
     }
   };
 
@@ -1986,7 +2000,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       getAllRooms: () => chatDbKitRef.value!.rooms.getAllRooms(),
       // Soft-delete (tombstone) instead of hard-delete: a mistaken orphan is
       // recoverable (revived on next sync, GC'd after 30 days) — no data loss.
-      deleteRooms: (ids) => chatDbKitRef.value!.rooms.bulkTombstoneRooms(ids, "removed").catch(() => {}),
+      deleteRooms: (ids) => chatDbKitRef.value!.rooms.bulkTombstoneRooms(ids, "removed").catch(logCatch("[chat-store] Room cleanup tombstone")),
       isRoomInSdk: (id) => !!matrixService.getRoom(id),
       getRoomHistoryVisibility: (id) => {
         try {
@@ -2503,7 +2517,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
       // Phase 1: cache (fast, from Dexie/localStorage)
       if (!messages.value[roomId]?.length) {
-        await loadCachedMessages(roomId).catch(() => {});
+        await loadCachedMessages(roomId).catch(logCatch("[chat-store] Cached messages load"));
       }
 
       if (generation !== currentViewportGeneration) return;
@@ -2724,7 +2738,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         const batch = remaining.slice(offset, offset + 3);
         if (batch.length === 0) return;
         Promise.all(batch.map(room => {
-          return messages.value[room.id]?.length ? Promise.resolve() : loadCachedMessages(room.id).catch(() => {});
+          return messages.value[room.id]?.length ? Promise.resolve() : loadCachedMessages(room.id).catch(logCatch("[chat-store] Cached messages preload"));
         })).then(() => {
           if (offset + 3 < remaining.length) {
             scheduleIdle(() => loadNextBatch(offset + 3), 100);
@@ -3533,12 +3547,19 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     const changed = new Set(changedRoomIds);
     changedRoomIds.clear();
 
+    // Settles when this refresh's room rebuild is done (at once for the
+    // incremental path). The one-time post-sync tasks wait for it: on a large
+    // account the full rebuild takes tens of seconds, and tasks started on a
+    // fixed delay from here competed with it.
+    let refreshDone: Promise<void> = Promise.resolve();
     if (isInitial || forceFullRefresh) {
       lastFullRefresh = Date.now();
       // Full refresh needs all rooms from SDK
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const matrixRooms = matrixService.getRooms() as any[];
-      fullRoomRefresh(matrixRooms, kit, myUserId);
+      refreshDone = fullRoomRefresh(matrixRooms, kit, myUserId).catch((e) => {
+        console.warn("[chat-store] fullRoomRefresh failed:", e);
+      });
     } else {
       // Incremental: only process changed room IDs, don't scan all rooms
       incrementalRoomRefresh(kit, myUserId, changed);
@@ -3556,37 +3577,44 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     if (firstSyncComplete) {
       initialSyncStatus.value = "ready";
       clearInitialSyncTimer();
-      // Start background preloading after rooms are built
-      // Delay lets the UI render the room list and decrypt previews first
-      setTimeout(() => preloadVisibleRooms(), 500);
 
       // History continuity (stage 3): rooms with holes or unwritten events
       // go to the backfill queue, which may run from now on.
       historyBackfill.kick();
-      setTimeout(() => { void scheduleContinuityChecks(); }, 2_000);
 
-      // Sync unread counts from Matrix SDK → Dexie after initial sync.
-      // Heals any stale/poisoned counts left from previous sessions.
-      // Delay 3s to let Matrix SDK settle after PREPARED state.
-      setTimeout(() => syncAllUnreadFromMatrix(), 3000);
-
-      // Fix rooms with missing timestamps (heals stale data from older bugs).
-      setTimeout(() => fixRoomTimestamps(), 4000);
-
-      // Start preview polling for rooms without preview after initial load
-      setTimeout(() => syncPreviewPolling(), 1500);
-
-      // Retry "[encrypted]" previews after the RPC backend warms up (WEE-96):
-      // the initial pass often runs while getusersinfo still times out.
-      // Timers are tracked so cleanup() cancels them — otherwise a re-login
-      // within 90s would stack stale passes on top of the new session's own.
-      for (const delay of PREVIEW_RETRY_PASS_DELAYS_MS) {
-        previewRetryTimers.push(setTimeout(() => retryEncryptedPreviews(), delay));
-      }
-
-      // Schedule room cleanup 30s after init, then every 30 minutes
-      scheduleRoomCleanup();
+      // The list is on screen now (roomsInitialized above); the follow-up
+      // passes start once the room rebuild has finished.
+      const session = postSyncSession;
+      void refreshDone.then(() => {
+        if (session !== postSyncSession) return; // logged out meanwhile
+        schedulePostSyncTasks();
+      });
     }
+  };
+
+  /** One-time tasks after the first sync, timed from the end of the first
+   *  room rebuild. Timers are tracked so cleanup() cancels them. */
+  const schedulePostSyncTasks = () => {
+    const later = (delay: number, task: () => unknown) => {
+      postSyncTimers.push(setTimeout(() => { void task(); }, delay));
+    };
+    // Background preloading; the delay lets the UI decrypt previews first
+    later(500, () => preloadVisibleRooms());
+    // Preview polling for rooms without preview
+    later(1_500, () => syncPreviewPolling());
+    later(2_000, () => scheduleContinuityChecks());
+    // Sync unread counts from Matrix SDK → Dexie: heals stale/poisoned
+    // counts left from previous sessions.
+    later(3_000, () => syncAllUnreadFromMatrix());
+    // Fix rooms with missing timestamps (heals stale data from older bugs).
+    later(4_000, () => fixRoomTimestamps());
+    // Retry "[encrypted]" previews after the RPC backend warms up (WEE-96):
+    // the initial pass often runs while getusersinfo still times out.
+    for (const delay of PREVIEW_RETRY_PASS_DELAYS_MS) {
+      later(delay, () => retryEncryptedPreviews());
+    }
+    // Room cleanup 30s after init, then every 30 minutes
+    scheduleRoomCleanup();
   };
 
   /** Debounced refresh: batches multiple rapid calls into one (150ms window) */
@@ -4032,7 +4060,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
               const ts = (event as any)?.getTs?.() ?? (event as any)?.event?.origin_server_ts ?? 0;
               if (ts > 0) pendingReadWatermarks.set(roomId, ts);
             }
-          }).catch(() => {});
+          }).catch(logCatch("[chat-store] Pending read receipt on resume"));
         }
         pendingReadReceipts.clear();
       }
@@ -4065,7 +4093,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
           syncAllUnreadFromMatrix();
         }
       });
-    }).catch(() => {});
+    }).catch(logCatch("[chat-store] App state listener"));
   }
 
   /** Find a Matrix event in the room timeline closest to (<=) the given timestamp.
@@ -4216,7 +4244,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
             pendingReadWatermarks.delete(roomId);
             watermarkQueuedAt.delete(roomId);
           }
-        }).catch(() => {});
+        }).catch(logCatch("[chat-store] Read receipt send"));
       }
     }
 
@@ -4345,7 +4373,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     if (flushPromise && roomId) {
       flushPromise.then(() => {
         if (activeRoomId.value === roomId) _liveQueryGen.value++;
-      }).catch(() => {});
+      }).catch(logCatch("[chat-store] Write buffer flush on room switch"));
     }
     if (roomId !== previousRoomId) {
       if (roomId) beginRoomOpenQuiet();
@@ -4526,7 +4554,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       const prevTs = watermarkCoalesceTs;
       watermarkCoalesceRoomId = null;
       watermarkCoalesceTs = 0;
-      commitReadWatermark(prevRoom, prevTs).catch(() => {});
+      commitReadWatermark(prevRoom, prevTs).catch(logCatch("[chat-store] Coalesced read watermark commit"));
     }
 
     watermarkCoalesceRoomId = roomId;
@@ -6085,6 +6113,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     roomId: string,
     { parseOnly }: { parseOnly?: ReadonlySet<string> } = {},
   ): Promise<Message[]> => {
+    const editKit = chatDbKitRef.value;
     // Ensure room crypto is initialized before parsing
     const roomCrypto = await ensureRoomCrypto(roomId);
 
@@ -6135,21 +6164,27 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
     // Apply edits to messages (decrypt if needed)
     const msgMap = new Map(msgs.map(m => [m.id, m]));
+    const originals = editEvents.length ? indexRawEvents(messageEvents) : undefined;
     for (const raw of editEvents) {
       const content = raw.content as Record<string, unknown>;
       const rel = content["m.relates_to"] as Record<string, unknown>;
       const targetId = rel.event_id as string;
       const target = msgMap.get(targetId);
-      if (target) {
-        target.content = await resolveEditText(raw, roomCrypto);
-        target.edited = true;
-
-        // Persist edit to Dexie so it survives reload
-        await chatDbKitRef.value?.eventWriter.writeEdit(roomId, {
+      const editorId = replacementEventSender(raw, roomId);
+      const originalSender = originalEventSender(originals?.get(targetId), targetId, roomId);
+      if (target && editorId && originalSender === editorId) {
+        const body = await resolveEditText(raw, roomCrypto);
+        if (editKit !== chatDbKitRef.value) return [];
+        const accepted = !editKit || await editKit.eventWriter.writeEdit(roomId, {
+          senderMatrixId: editorId,
           targetEventId: targetId,
-          newContent: target.content,
+          newContent: body,
           editTs: typeof raw.origin_server_ts === "number" ? raw.origin_server_ts : undefined,
-        });
+        }, originalSender);
+        if (accepted) {
+          target.content = body;
+          target.edited = true;
+        }
       }
     }
 
@@ -6294,7 +6329,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
       // Seed outbound watermark in Dexie — this is the key fix for initial load
       if (chatDbKitRef.value && roomId && readUpToTimestamp > 0) {
-        chatDbKitRef.value.rooms.updateOutboundWatermark(roomId, readUpToTimestamp).catch(() => {});
+        chatDbKitRef.value.rooms.updateOutboundWatermark(roomId, readUpToTimestamp).catch(logCatch("[chat-store] Outbound watermark seed"));
       }
       if (msgs.length === 0) return;
 
@@ -6473,18 +6508,30 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   /** Ids among `candidateIds` a history load has to parse, given what
    *  Dexie holds: one indexed read for the candidates and edit targets. */
   const planTimelineParse = async (
+    roomId: string,
     rawEvents: ReadonlyArray<Record<string, unknown> | null>,
     timeline: ReturnType<typeof describeTimeline>,
     candidateIds: readonly string[],
   ): Promise<Set<string>> => {
     const lookupIds = [...new Set([...candidateIds, ...timeline.edits.map((e) => e.targetId)])];
-    const storedRows = await chatDbKitRef.value!.messages.getByEventIds(lookupIds);
+    const kit = chatDbKitRef.value!;
+    const storedRows = await kit.messages.getByEventIds(lookupIds);
     const callIndex = indexCallEvents(rawEvents);
     const rawById = new Map(rawEvents.filter((r): r is Record<string, unknown> => !!r).map((r) => [r.event_id as string, r]));
+    const originals = storedRows.flatMap((row) => {
+      if (!row.localId || !row.eventId || row.senderMatrixId || row.roomId !== roomId) return [];
+      const senderMatrixId = originalEventSender(rawById.get(row.eventId), row.eventId, roomId);
+      return senderMatrixId ? [{ localId: row.localId, eventId: row.eventId, senderMatrixId }] : [];
+    });
+    if (originals.length) await kit.eventWriter.rememberOriginalSenders(roomId, originals);
     return selectEventIdsToParse({
       messageEventIds: candidateIds,
       stored: new Map(storedRows.map((r) => [r.eventId!, r])),
-      edits: timeline.edits,
+      // A replacement the parser would reject must not force another decrypt on every room open.
+      edits: timeline.edits.filter(({ eventId, targetId }) => {
+        const original = originalEventSender(rawById.get(targetId), targetId, roomId);
+        return !!original && original === originalEventSender(rawById.get(eventId), eventId, roomId);
+      }),
       hangupReadsMissed: (id) => {
         const raw = rawById.get(id);
         return raw?.type === "m.call.hangup" && isMissedCallHangup(raw, callIndex);
@@ -6560,14 +6607,14 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     // that turns an already stored hangup into a missed call.
     const hangupIds = window.filter((raw) => raw.type === "m.call.hangup").map((raw) => raw.event_id as string);
     const candidates = [...describeTimeline(page).messageEventIds, ...hangupIds];
-    const parseOnly = await planTimelineParse(all, timeline, candidates);
+    const parseOnly = await planTimelineParse(roomId, all, timeline, candidates);
     rememberRelations(roomId, page);
     if (parseOnly.size > 0) {
       const msgs = await parseTimelineEvents(all, roomId, { parseOnly });
       if (dbKit !== chatDbKitRef.value) return;
       if (msgs.length > 0) {
         perfCount("dexie:rw:open");
-        await dbKit.eventWriter.writeMessages(toParsedMessages(msgs, indexRawEvents(all)));
+        await dbKit.eventWriter.writeMessages(toParsedMessages(msgs, indexRawEvents(all), getMatrixClientService().getUserId()));
       }
     }
     if (dbKit !== chatDbKitRef.value) return;
@@ -6600,12 +6647,19 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       .sort((a, b) => ((a.origin_server_ts as number) ?? 0) - ((b.origin_server_ts as number) ?? 0));
     if (edits.length > 0) {
       const roomCrypto = await ensureRoomCrypto(roomId);
+      const originals = indexRawEvents(page);
       for (const raw of edits) {
+        const senderMatrixId = replacementEventSender(raw, roomId);
+        if (!senderMatrixId) continue;
+        const targetId = targetOf(raw)!;
+        const original = originalEventSender(originals.get(targetId), targetId, roomId)
+          ?? timelineOriginalSender(roomId, targetId);
         await dbKit.eventWriter.writeEdit(roomId, {
-          targetEventId: targetOf(raw)!,
+          senderMatrixId,
+          targetEventId: targetId,
           newContent: await resolveEditText(raw, roomCrypto),
           editTs: typeof raw.origin_server_ts === "number" ? raw.origin_server_ts : undefined,
-        });
+        }, original);
       }
     }
 
@@ -6811,7 +6865,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         return !clearedAtTs || ts === undefined || ts > clearedAtTs;
       });
       const timeline = describeTimeline(raws);
-      const pending = await planTimelineParse(raws, timeline, timeline.rowEventIds);
+      const pending = await planTimelineParse(roomId, raws, timeline, timeline.rowEventIds);
 
       const oldestId = timeline.rowEventIds[0];
       const backToken = matrixRoom.getLiveTimeline?.()?.getPaginationToken?.("b") ?? null;
@@ -6849,7 +6903,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       return !clearedAtTs || ts === undefined || ts > clearedAtTs;
     });
     const timeline = describeTimeline(raws);
-    if ((await planTimelineParse(raws, timeline, timeline.rowEventIds)).size > 0) {
+    if ((await planTimelineParse(roomId, raws, timeline, timeline.rowEventIds)).size > 0) {
       await loadRoomMessages(roomId, { scrollback: false, awaitWrite: true });
     }
     if ((await dbKit.rooms.getRoom(roomId))?.gapToken) backfillRoom(roomId, { front: true });
@@ -7056,7 +7110,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       const timeline = describeTimeline(rawEvents);
       let parseOnly: Set<string> | undefined;
       if (chatDbKitRef.value) {
-        parseOnly = await planTimelineParse(rawEvents, timeline, timeline.messageEventIds);
+        parseOnly = await planTimelineParse(roomId, rawEvents, timeline, timeline.messageEventIds);
         if (isAborted()) return;
       }
       const skippedCount = parseOnly ? timeline.messageEventIds.filter((id) => !parseOnly!.has(id)).length : 0;
@@ -7102,7 +7156,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       // write runs to the end even if the user leaves: the decryption is paid.
       if (chatDbKitRef.value) {
         const dbKit = chatDbKitRef.value;
-        const parsedMessages = toParsedMessages(msgs, indexRawEvents(eventsToParse));
+        const parsedMessages = toParsedMessages(msgs, indexRawEvents(eventsToParse), matrixService.getUserId());
         const dexieWriteWork = async () => {
           if (parsedMessages.length > 0) {
             perfCount("dexie:rw:open");
@@ -7171,7 +7225,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         timelineLength: allEvents.length,
         hasMoreHistory: matrixRoom.oldState?.paginationToken !== null,
         minTimelineEvents: MIN_TIMELINE_EVENTS,
-        pendingIds: await planTimelineParse(rawEvents, timeline, timeline.rowEventIds),
+        pendingIds: await planTimelineParse(roomId, rawEvents, timeline, timeline.rowEventIds),
       });
     } catch (e) {
       console.warn("[chat-store] isRoomInSyncWithSdk failed:", e);
@@ -7227,14 +7281,14 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       // expandMessageWindow() can serve older messages from local cache
       // without a network round-trip (Telegram-like instant history).
       if (chatDbKitRef.value && msgs.length > 0) {
-        const parsedMessages = toParsedMessages(msgs, indexRawEvents(timelineEvents));
+        const parsedMessages = toParsedMessages(msgs, indexRawEvents(timelineEvents), matrixService.getUserId());
         chatDbKitRef.value.eventWriter.writeMessages(parsedMessages).catch(e => {
           console.warn("[chat-store] loadMoreMessages Dexie write failed:", e);
         });
       }
 
       // Enrich any still-unresolved reply previews from Dexie (non-blocking)
-      enrichUnresolvedReplies(roomId).catch(() => {});
+      enrichUnresolvedReplies(roomId).catch(logCatch("[chat-store] Reply preview enrichment"));
 
       return true;
     } catch (e) {
@@ -7304,7 +7358,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       if (isAborted()) return true;
 
       if (chatDbKitRef.value && msgs.length > 0) {
-        const parsedMessages = toParsedMessages(msgs, indexRawEvents(events));
+        const parsedMessages = toParsedMessages(msgs, indexRawEvents(events), matrixService.getUserId());
         perfCount("dexie:rw:open");
         await chatDbKitRef.value.eventWriter.writeMessages(parsedMessages);
       }
@@ -7556,10 +7610,10 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       eventId: raw.event_id as string,
       roomId,
       senderId: msg.senderId,
+      senderMatrixId: originalEventSender(raw, msg.id, roomId),
       content: msg.content,
       timestamp: msg.timestamp,
       type: msg.type,
-      clientId: (raw.unsigned as any)?.transaction_id,
       fileInfo: msg.fileInfo,
       replyTo: msg.replyTo,
       forwardedFrom: msg.forwardedFrom,
@@ -7600,7 +7654,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         raw.event_id as string,
         roomId,
         JSON.stringify(raw),
-      ).catch(() => {});
+      ).catch(logCatch("[chat-store] Live decryption enqueue"));
     }
   };
 
@@ -7778,8 +7832,13 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
       // Handle edit events (m.replace) — update existing message, don't add new
       const editRelatesTo = content["m.relates_to"] as Record<string, unknown> | undefined;
-      if (editRelatesTo?.rel_type === "m.replace" && editRelatesTo?.event_id) {
-        const targetId = editRelatesTo.event_id as string;
+      if (editRelatesTo?.rel_type === "m.replace" && typeof editRelatesTo.event_id === "string") {
+        const targetId = editRelatesTo.event_id;
+        const kit = chatDbKitRef.value;
+        const editorId = replacementEventSender(raw, roomId);
+        if (!editorId) return;
+        const original = timelineOriginalSender(roomId, targetId);
+        if (original && original !== editorId) return;
         const newContent = content["m.new_content"] as Record<string, unknown> | undefined;
         const isEncrypted = newContent?.msgtype === "m.encrypted" || content.msgtype === "m.encrypted";
         let newBody: string;
@@ -7805,16 +7864,14 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         }
 
         const cleanBody = newBody.replace(/^\* /, "");
-
-        // Persist to Dexie (survives reload, triggers useLiveQuery)
-        chatDbKitRef.value?.eventWriter.writeEdit(roomId, {
+        if (kit !== chatDbKitRef.value) return;
+        const applied = kit ? await kit.eventWriter.writeEdit(roomId, {
+          senderMatrixId: editorId,
           targetEventId: targetId,
           newContent: cleanBody,
           editTs: typeof raw.origin_server_ts === "number" ? raw.origin_server_ts : undefined,
-        });
-
-        // Immediate in-memory update (no Dexie round-trip delay)
-        updateMessageContent(roomId, targetId, cleanBody);
+        }, original) : original === editorId;
+        if (applied && kit === chatDbKitRef.value) updateMessageContent(roomId, targetId, cleanBody);
         return;
       }
 
@@ -7834,11 +7891,13 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         if (chatDbKitRef.value) {
           // Check if this is an echo of a message sent from THIS device.
           // Match by clientId (unsigned.transaction_id) against pending messages.
-          const transactionId = (raw.unsigned as any)?.transaction_id;
+          const transactionId = ownEventTransaction(raw, eventId, roomId, myUserId);
           if (transactionId) {
-            const pending = await chatDbKitRef.value.messages.getByClientId(transactionId);
-            if (pending) {
-              // This device sent it — confirmSent() already handled or will handle
+            const kit = chatDbKitRef.value;
+            if (await kit.messages.rememberOwnEcho({
+              roomId, eventId, clientId: transactionId, senderId: matrixIdToAddress(myUserId), senderMatrixId: myUserId,
+            })) {
+              await kit.eventWriter.applyPendingEdit(eventId, roomId);
               return;
             }
           }
@@ -8150,9 +8209,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
             // Async: resolve precise timestamp, then commit watermark to Dexie
             resolveReceiptTimestamp(roomId, eventId, receiptTs).then(timestamp => {
               if (timestamp > 0 && chatDbKitRef.value) {
-                chatDbKitRef.value.rooms.markAsRead(roomId, timestamp).catch(() => {});
+                chatDbKitRef.value.rooms.markAsRead(roomId, timestamp).catch(logCatch("[chat-store] Own read receipt write"));
               }
-            }).catch(() => {});
+            }).catch(logCatch("[chat-store] Own read receipt timestamp"));
             continue;
           }
 
@@ -8165,9 +8224,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
                   readerAddress: matrixIdToAddress(userId),
                   roomId,
                   timestamp,
-                }).catch(() => {});
+                }).catch(logCatch("[chat-store] Peer read receipt write"));
               }
-            }).catch(() => {});
+            }).catch(logCatch("[chat-store] Peer read receipt timestamp"));
           }
         }
       }
@@ -8759,8 +8818,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     decryptedPreviewCache.clear();
     changedRoomIds.clear();
     decryptFailedRooms.clear();
-    for (const timer of previewRetryTimers) clearTimeout(timer);
-    previewRetryTimers.length = 0;
+    postSyncSession++;
+    for (const timer of postSyncTimers) clearTimeout(timer);
+    postSyncTimers.length = 0;
     visibleSidebarRoomIds = null;
     visibleSidebarOrder = [];
     visibleSidebarOwner = undefined;

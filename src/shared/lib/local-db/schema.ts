@@ -111,6 +111,7 @@ export interface LocalMessage {
   clientId: string;              // Client-generated UUID — idempotency key
   roomId: string;
   senderId: string;              // Bastyon address
+  senderMatrixId?: string;       // Full sender from the original Matrix event, absent on older rows
   content: string;               // Decrypted text content
   timestamp: number;             // Server timestamp, or local time for pending
 
@@ -880,7 +881,7 @@ export class ChatDatabase extends Dexie {
     // MAX_ATTEMPTS and reached the terminal decryptionStatus "failed",
     // which the normal boot/room-open recovery sweeps deliberately never
     // resurrect (to avoid retrying genuinely-undecryptable content forever
-    // — see DecryptionWorker.recoverAllStuckMessages). Since the cache bug
+    // — see DecryptionWorker.recoverLatestStuckMessages). Since the cache bug
     // is fixed, give them exactly one more chance by resetting them back to
     // "pending" so the existing recovery machinery picks them up normally.
     this.version(19).stores({
@@ -928,6 +929,31 @@ export class ChatDatabase extends Dexie {
           await rooms.update(roomId, { lastMessageDecryptionStatus: undefined });
         }
       }
+    });
+
+    // Version 20: index for the stuck-decryption recovery (key arrival, boot
+    // sweep). DecryptionWorker.recoverLatestStuckMessages finds the newest
+    // pending/failed message of a room with one reverse seek on
+    // [roomId+decryptionStatus+timestamp] instead of filtering the whole
+    // table (boot) or the room's whole history (every key arrival). Rows
+    // without decryptionStatus (unencrypted rooms) are not in the index.
+    // Index-only change: no upgrade function, the index is built on open.
+    this.version(20).stores({
+      rooms: "id, updatedAt, membership, isDeleted",
+      messages: "++localId, eventId, clientId, [roomId+timestamp], [roomId+status], [roomId+decryptionStatus+timestamp], senderId",
+      users: "address, updatedAt, aliasUpdatedAt",
+      pendingOps: "++id, [roomId+createdAt], status, clientId, [status+nextAttemptAt]",
+      syncState: "key",
+      attachments: "++id, messageLocalId, status",
+      decryptionQueue: "++id, eventId, roomId, status, [status+nextAttemptAt]",
+      listenedMessages: "messageId",
+      searchCache: "query, expiresAt",
+      channels: "address, syncOrder, updatedAt",
+      mediaCacheIndex: "mxc, accessedAt, roomId, category",
+      mediaCacheBlobs: "mxc",
+      callProviders: "++id",
+      aiChats: "id, updatedAt",
+      aiMessages: "++localId, id, [chatId+createdAt]",
     });
   }
 }

@@ -1,4 +1,5 @@
 import { PushNotifications } from '@capacitor/push-notifications';
+import type { PluginListenerHandle } from '@capacitor/core';
 import { isIOS, isNative } from '@/shared/lib/platform';
 import { PushData, type PushPayload } from './push-data-plugin';
 import { isIncomingCallsEnabled, syncIncomingCallsSettingToNative } from './incoming-calls-setting';
@@ -26,8 +27,8 @@ import { interopLog } from '@/shared/lib/interop';
  * Sygnal `app_id` per platform. Pushers of several devices coexist on the
  * same Matrix account, under one app_id when they are the same platform, so
  * a device only removes pushers with its own earlier tokens (see
- * {@link isLegacyPusherEntry}), never "same app_id, other token": that was
- * every other phone of the account.
+ * {@link isStalePusherEntry} and {@link isLegacyPusherEntry}), never "same
+ * app_id, other token": that was every other phone of the account.
  *
  * The app_id picks the Firebase project Sygnal sends through, and it must
  * match the native configs (`google-services.json`, `GoogleService-Info.plist`):
@@ -109,12 +110,62 @@ export function buildVoipPusherPayload(
 }
 
 /**
- * Whether a pusher entry is this device's own older pusher: the one for a
- * token this device registered before (native's replaced FCM token, or the
- * pushkey JS stored, see {@link OWN_PUSHKEY_KEY}), under any app_id. Moving to
- * a new Firebase project changes both the token and the app_id
- * (`fortaandroid` → `fortaandroid2`), and left alone the old pusher doubles
- * every push.
+ * Decide whether a pusher entry from `getPushers()` is stale and should be
+ * removed: same `app_id` as ours, a different `pushkey`, and that pushkey was
+ * registered by this install before (a rotated token). Pushers are per user,
+ * not per device: a pushkey this install never registered belongs to another
+ * phone on the same account, and deleting it — what the bare app_id match
+ * did — silenced calls and notifications there until it restarted and deleted
+ * ours in turn. Tokens that die without us are reported dead by the push
+ * gateway and removed by the homeserver.
+ */
+export function isStalePusherEntry(
+  p: { app_id?: string; pushkey?: string },
+  currentAppId: string,
+  currentToken: string,
+  ownPreviousPushkeys: readonly string[],
+): boolean {
+  return (
+    p.app_id === currentAppId &&
+    p.pushkey !== currentToken &&
+    typeof p.pushkey === 'string' &&
+    ownPreviousPushkeys.includes(p.pushkey)
+  );
+}
+
+const OWN_PUSHKEYS_LIMIT = 5;
+const ownPushkeysStorageKey = (appId: string) => `forta-chat:push_own_pushkeys:${appId}`;
+
+/** Pushkeys this install registered for `appId`, newest last. */
+export function ownPushkeys(appId: string): string[] {
+  try {
+    const raw = localStorage.getItem(ownPushkeysStorageKey(appId));
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    return Array.isArray(parsed) ? parsed.filter((k): k is string => typeof k === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Remember a pushkey this install registered, so a later rotation can clean it up. */
+export function rememberOwnPushkey(appId: string, pushkey: string): void {
+  try {
+    const keys = ownPushkeys(appId).filter((k) => k !== pushkey);
+    keys.push(pushkey);
+    localStorage.setItem(ownPushkeysStorageKey(appId), JSON.stringify(keys.slice(-OWN_PUSHKEYS_LIMIT)));
+  } catch {
+    // Best effort: without the list a rotated token is left for the gateway to expire.
+  }
+}
+
+/**
+ * Whether a pusher entry is this device's own older pusher, under any app_id:
+ * the one for a token this device registered before (native's replaced FCM
+ * token, or the last pushkey stored in {@link OWN_PUSHKEY_KEY} /
+ * {@link OWN_VOIP_PUSHKEY_KEY}). Moving to a new Firebase project changes both
+ * the token and the app_id (`fortaandroid` → `fortaandroid2`), so
+ * {@link isStalePusherEntry} never matches it, and left alone it doubles every
+ * push.
  *
  * Pushers with tokens this device never had belong to other devices of the
  * account and stay. A dead one (app reinstalled, data cleared) goes by
@@ -168,6 +219,12 @@ export function shouldRunJsPushDecryption(opts: { isIOS: boolean }): boolean {
 /** Logout waits no longer than this for the homeserver: offline it would hang. */
 export const LOGOUT_UNREGISTER_TIMEOUT_MS = 3_000;
 
+interface PusherClient {
+  setPusher(pusher: { app_id: string; pushkey: string; kind: string | null }): Promise<unknown>;
+  getPushers(): Promise<{ pushers: Array<{ app_id: string; pushkey: string; kind: string | null }> }>;
+  getUserId?(): string | null;
+}
+
 class PushService {
   private fcmToken: string | null = null;
   private voipToken: string | null = null;
@@ -175,6 +232,7 @@ class PushService {
   /** The last FCM token deletion; the next register() waits for it, or a quick
    *  login could register the very token that is being deleted. */
   private tokenReset: Promise<unknown> = Promise.resolve();
+  private listeners: Promise<PluginListenerHandle>[] = [];
   private matrixClient: any = null;
   private onCallPush: ((data: { callId: string; callerName: string; roomId: string; hasVideo: boolean }) => void) | null = null;
   private getRoomInfo: ((roomId: string) => { roomName: string; isGroup?: boolean } | null) | null = null;
@@ -293,74 +351,98 @@ class PushService {
    *  homeserver indexing latency. */
   private static readonly TARGETED_FETCH_GRACE_MS = 500;
 
+  private sessionGuard(): () => boolean {
+    const client = this.matrixClient;
+    const session = this.listeners;
+    return () => this.matrixClient === client && this.listeners === session;
+  }
+
+  private releaseListeners(): void {
+    const handles = this.listeners;
+    this.listeners = [];
+    void Promise.allSettled(handles.map(async handle => (await handle).remove()));
+  }
+
+  /** A DELETE may finish after a native token has rotated back to its key or
+   *  a new account already registered that key. Restore the current owner. */
+  private async removePusher(client: PusherClient, pusher: { app_id: string; pushkey: string; kind: string | null }): Promise<void> {
+    await client.setPusher({ ...pusher, kind: null });
+    const active = this.matrixClient;
+    if (!active) return;
+    if (pusher.pushkey === this.fcmToken && pusher.app_id === buildPusherPayload(pusher.pushkey, { isIOS }).app_id) {
+      await this.registerPusher(active, pusher.pushkey);
+    } else if (pusher.pushkey === this.voipToken &&
+        pusher.app_id === buildVoipPusherPayload(pusher.pushkey, this.voipEnvironment).app_id) {
+      await this.registerVoipPusher(active, pusher.pushkey, this.voipEnvironment);
+    }
+  }
+
   /** Sleep helper kept inline to avoid a util import for one call site. */
   private static sleep(ms: number): Promise<void> {
     return new Promise((r) => setTimeout(r, ms));
   }
 
-  private async registerPusher(matrixClient: any, token: string): Promise<void> {
-    // WEE-44 (H1, forta-bugs#766/#572/#356/#344/#556): the original code did
-    // `await setPusher(...)` once and swallowed the error. A single transient
-    // failure (network blip, 5xx from /_matrix/push, slow Matrix sync) left
-    // the device with a valid FCM token that the homeserver had never been
-    // told about — so no push ever arrived for that session.
-    // iOS/Android use buildPusherPayload so app_id stays platform-correct.
+  private async registerPusher(matrixClient: PusherClient, token: string): Promise<void> {
+    if (!matrixClient || this.matrixClient !== matrixClient) return;
+    this.fcmToken = token;
+    const session = this.sessionGuard();
+    const current = () => session() && this.fcmToken === token;
     const payload = buildPusherPayload(token, { isIOS });
-    let lastError: unknown = null;
-    for (let attempt = 1; attempt <= PushService.PUSHER_REGISTER_RETRIES; attempt++) {
+    if (!await this.putWithRetry(matrixClient, payload, current, true) || !current()) return;
+    try {
+      const dead = JSON.parse(localStorage.getItem('push_pusher_dead_letter') ?? 'null') as { token?: string } | null;
+      if (dead?.token === token) localStorage.removeItem('push_pusher_dead_letter');
+    } catch { /* localStorage may be unavailable */ }
+    const legacy = await this.confirmPusherRegistered(token);
+    if (current()) await this.cleanPreviousPushers(matrixClient, payload, OWN_PUSHKEY_KEY, legacy, current);
+  }
+
+  private async putWithRetry(client: PusherClient, payload: PusherPayload, current: () => boolean, regular: boolean): Promise<boolean> {
+    for (let attempt = 1; current(); attempt++) {
       try {
-        await matrixClient.setPusher(payload);
-        if (attempt > 1) {
-          console.info(`[PushService] Pusher registered on attempt ${attempt}`);
+        await client.setPusher(payload);
+        if (!current()) {
+          await this.takeBackLatePusher(client, payload);
+          return false;
         }
-        // Pusher is live — best-effort stale cleanup is a separate concern;
-        // its failure must not invalidate the successful registration above.
-        const legacyToken = await this.confirmPusherRegistered(token);
-        const previousToken = readOwnPushkey(OWN_PUSHKEY_KEY);
-        try {
-          if (legacyToken || (previousToken && previousToken !== token)) {
-            const { pushers } = await matrixClient.getPushers();
-            for (const p of pushers) {
-              if (isLegacyPusherEntry(p, legacyToken, token) || isLegacyPusherEntry(p, previousToken, token)) {
-                await matrixClient.setPusher({ ...p, kind: null });
-              }
-            }
+        // Also remember a newly live token when a later listing/removal fails.
+        rememberOwnPushkey(payload.app_id, payload.pushkey);
+        return true;
+      } catch (error) {
+        if (!current()) return false;
+        if (attempt === PushService.PUSHER_REGISTER_RETRIES) {
+          console.error('[PushService] Pusher registration failed:', error);
+          if (regular) {
+            try {
+              localStorage.setItem('push_pusher_dead_letter', JSON.stringify({ token: payload.pushkey, at: Date.now(), error: String(error) }));
+            } catch { /* localStorage may be unavailable */ }
           }
-          // Only after the removal: a failed one is retried on the next boot.
-          writeOwnPushkey(OWN_PUSHKEY_KEY, token);
-          if (legacyToken) await PushData.clearLegacyFcmToken({ token: legacyToken });
-        } catch (pe) {
-          console.warn('[PushService] Could not clean stale pushers:', pe);
+          return false;
         }
-        return;
-      } catch (e) {
-        lastError = e;
-        if (attempt < PushService.PUSHER_REGISTER_RETRIES) {
-          const delay = 1000 * 2 ** (attempt - 1); // 1s, 2s
-          console.warn(
-            `[PushService] setPusher attempt ${attempt}/${PushService.PUSHER_REGISTER_RETRIES} failed, retrying in ${delay}ms:`,
-            e,
-          );
-          await PushService.sleep(delay);
-        }
+        await PushService.sleep(1000 * 2 ** (attempt - 1));
       }
     }
-    // Dead-letter: all retries exhausted. Stash the token + timestamp so a
-    // later boot can re-attempt registration even if the user does not
-    // explicitly re-trigger PushNotifications.register().
-    console.error(
-      '[PushService] Pusher registration failed permanently after',
-      PushService.PUSHER_REGISTER_RETRIES,
-      'attempts:',
-      lastError,
-    );
+    return false;
+  }
+
+  private async cleanPreviousPushers(client: PusherClient, payload: PusherPayload, storageKey: string, legacyToken: string | null, current: () => boolean): Promise<void> {
+    const previous = ownPushkeys(payload.app_id);
+    const previousToken = readOwnPushkey(storageKey);
     try {
-      localStorage.setItem(
-        'push_pusher_dead_letter',
-        JSON.stringify({ token, at: Date.now(), error: String(lastError) }),
-      );
-    } catch {
-      /* localStorage may be unavailable in degraded WebViews — non-fatal */
+      const { pushers } = await client.getPushers();
+      for (const p of pushers) {
+        if (!current()) return;
+        if (isStalePusherEntry(p, payload.app_id, payload.pushkey, previous) ||
+            isLegacyPusherEntry(p, previousToken, payload.pushkey) ||
+            isLegacyPusherEntry(p, legacyToken, payload.pushkey)) {
+          await this.removePusher(client, p);
+        }
+      }
+      if (!current()) return;
+      writeOwnPushkey(storageKey, payload.pushkey);
+      if (legacyToken) await PushData.clearLegacyFcmToken({ token: legacyToken });
+    } catch (error) {
+      console.warn('[PushService] Could not clean stale pushers:', error);
     }
   }
 
@@ -390,6 +472,7 @@ class PushService {
   private async ensureCallHangupPushRule(matrixClient: any): Promise<void> {
     try {
       let rules: unknown = await matrixClient.getPushRules();
+      if (this.matrixClient !== matrixClient) return;
       if (!findCallHangupPushRule(rules)) {
         await matrixClient.addPushRule(
           'global',
@@ -398,7 +481,9 @@ class PushService {
           buildCallHangupPushRule(),
         );
         // addPushRule leaves client.pushRules stale, and the unread badge reads it.
+        if (this.matrixClient !== matrixClient) return;
         rules = await matrixClient.getPushRules();
+        if (this.matrixClient !== matrixClient) return;
         console.info('[PushService] Call hangup push rule added');
       }
       // Date the rule on this device now, before the first hangup it counts arrives.
@@ -418,6 +503,7 @@ class PushService {
     if (isIOS) return;
     try {
       let rules: unknown = await matrixClient.getPushRules();
+      if (this.matrixClient !== matrixClient) return;
       if (!findCallSelectAnswerPushRule(rules)) {
         await matrixClient.addPushRule(
           'global',
@@ -425,12 +511,37 @@ class PushService {
           CALL_SELECT_ANSWER_PUSH_RULE_ID,
           buildCallSelectAnswerPushRule(),
         );
+        if (this.matrixClient !== matrixClient) return;
         rules = await matrixClient.getPushRules();
+        if (this.matrixClient !== matrixClient) return;
         console.info('[PushService] Call select_answer push rule added');
       }
       callSelectAnswerRuleSince(matrixClient.getUserId?.() ?? '', rules, Date.now(), localStorage);
     } catch (e) {
       console.warn('[PushService] Could not ensure the call select_answer push rule:', e);
+    }
+  }
+
+  /**
+   * Remove a pusher a signed-out client registered after its logout. Not when
+   * the returning session of the same account already uses or may receive
+   * the same pushkey. Never throws.
+   */
+  private async takeBackLatePusher(staleClient: PusherClient, payload: PusherPayload): Promise<void> {
+    const shouldRemove = () => {
+      const active = this.matrixClient;
+      const isRegular = payload.app_id === PUSHER_APP_ID_ANDROID || payload.app_id === PUSHER_APP_ID_IOS;
+      const ownedToken = isRegular ? this.fcmToken : this.voipToken;
+      const ownedApp = isRegular ? payload.app_id : buildVoipPusherPayload('', this.voipEnvironment).app_id;
+      if (active === staleClient) return ownedToken !== payload.pushkey || ownedApp !== payload.app_id;
+      const user = active?.getUserId?.();
+      // A returning session may still be waiting for its first native token.
+      return !user || user !== staleClient.getUserId?.() || (!!ownedToken && (ownedToken !== payload.pushkey || ownedApp !== payload.app_id));
+    };
+    try {
+      if (shouldRemove()) await this.removePusher(staleClient, payload);
+    } catch (e) {
+      console.warn('[PushService] Could not take back a pusher registered after logout:', e);
     }
   }
 
@@ -447,28 +558,16 @@ class PushService {
     voipToken: string,
     environment: ApsEnvironment = 'production',
   ): Promise<void> {
-    if (!matrixClient) return;
+    // Not for a client that is no longer signed in: logout can land while
+    // init() awaits the VoIP token (review 2026-10-08, P2).
+    if (!matrixClient || this.matrixClient !== matrixClient) return;
     this.voipToken = voipToken;
     this.voipEnvironment = environment;
     const payload = buildVoipPusherPayload(voipToken, environment);
-    try {
-      await matrixClient.setPusher(payload);
-      try {
-        const previousToken = readOwnPushkey(OWN_VOIP_PUSHKEY_KEY);
-        if (previousToken && previousToken !== voipToken) {
-          const { pushers } = await matrixClient.getPushers();
-          for (const p of pushers) {
-            if (isLegacyPusherEntry(p, previousToken, voipToken)) {
-              await matrixClient.setPusher({ ...p, kind: null });
-            }
-          }
-        }
-        writeOwnPushkey(OWN_VOIP_PUSHKEY_KEY, voipToken);
-      } catch (pe) {
-        console.warn('[PushService] Could not clean stale VoIP pushers:', pe);
-      }
-    } catch (e) {
-      console.error('[PushService] Failed to register VoIP pusher:', e);
+    const session = this.sessionGuard();
+    const current = () => session() && this.voipToken === voipToken && this.voipEnvironment === environment;
+    if (await this.putWithRetry(matrixClient, payload, current, false) && current()) {
+      await this.cleanPreviousPushers(matrixClient, payload, OWN_VOIP_PUSHKEY_KEY, null, current);
     }
   }
 
@@ -486,6 +585,7 @@ class PushService {
     if (!shouldRunJsPushDecryption({ isIOS })) return;
     const { room_id: roomId, event_id: eventId } = data;
     if (!roomId || !this.matrixClient) return;
+    const current = this.sessionGuard();
 
     try {
       // 1. Already in timeline?
@@ -505,6 +605,7 @@ class PushService {
         const fetched = await this.tryTargetedFetch(roomId, eventId, {
           graceMs: PushService.TARGETED_FETCH_GRACE_MS,
         });
+        if (!current()) return;
         if (fetched) {
           await this.replaceNotification(roomId, eventId, fetched);
           return;
@@ -513,7 +614,7 @@ class PushService {
 
       // 3. SLOW PATH: wait for sync
       const result = await this.waitForDecryptedEvent(roomId, eventId, 15000);
-      if (!result) return;
+      if (!result || !current()) return;
       await this.replaceNotification(roomId, eventId, result);
     } catch (e) {
       console.warn('[PushService] Decrypt failed, keeping native notification:', e);
@@ -535,14 +636,16 @@ class PushService {
     opts: { graceMs?: number } = {},
   ): Promise<{ senderName: string; body: string } | null> {
     try {
+      const current = this.sessionGuard();
       const graceMs = opts.graceMs ?? 0;
       if (graceMs > 0) {
         await PushService.sleep(graceMs);
       }
       const { getMatrixClientService } = await import("@/entities/matrix/model/matrix-client");
+      if (!current()) return null;
       const matrixService = getMatrixClientService();
       const raw = await matrixService.fetchRoomEvent(roomId, eventId);
-      if (!raw) return null;
+      if (!raw || !current()) return null;
 
       if (raw.type === "m.room.message") {
         const content = raw.content as Record<string, unknown>;
@@ -609,6 +712,7 @@ class PushService {
   ): Promise<{ senderName: string; body: string } | null> {
     return new Promise((resolve) => {
       const client = this.matrixClient;
+      const current = this.sessionGuard();
       if (!client) { resolve(null); return; }
 
       // First check if event is already in timeline (sync may have beaten the push)
@@ -657,7 +761,7 @@ class PushService {
         if (resolved) return;
         cleanup();
         // Last attempt: check timeline once more
-        resolve(this.findDecryptedEvent(roomId, eventId));
+        resolve(current() ? this.findDecryptedEvent(roomId, eventId) : null);
       }, timeoutMs);
 
       client.on('Room.timeline', onTimeline);
@@ -781,19 +885,29 @@ class PushService {
   async init(matrixClient: any): Promise<void> {
     if (!isNative) return;
 
+    this.releaseListeners();
+    const session = this.listeners;
+    if (this.matrixClient !== matrixClient) {
+      this.fcmToken = null;
+      this.voipToken = null;
+    }
     this.matrixClient = matrixClient;
+    const current = this.sessionGuard();
     try {
       await PushData.markSessionActive();
     } catch (e) {
       console.warn('[PushService] markSessionActive failed:', e);
     }
+    if (!current()) return;
     void syncIncomingCallsSettingToNative();
     // init push service
 
     // 1. Request notification permission (Android 13+ shows OS dialog)
     const currentStatus = await PushNotifications.checkPermissions();
+    if (!current()) return;
     if (currentStatus.receive !== 'granted') {
       const permission = await PushNotifications.requestPermissions();
+      if (!current()) return;
       if (permission.receive !== 'granted') {
         console.warn('[PushService] Push permission not granted');
       }
@@ -801,41 +915,27 @@ class PushService {
 
 
     // 3. Listen for push data forwarded from native service
-    PushData.addListener('pushReceived', (data) => {
-      this.handlePushFromNative(data as PushPayload);
-    });
+    session.push(PushData.addListener('pushReceived', (data) => {
+      if (current()) this.handlePushFromNative(data as PushPayload);
+    }));
 
     // Listen for notification tap (Android source: PushDataPlugin emits
     // pushOpenRoom directly; on iOS the native PushData plugin no longer
     // emits this — see iOS handler below).
-    PushData.addListener('pushOpenRoom', (data) => {
+    session.push(PushData.addListener('pushOpenRoom', (data) => {
+      if (!current()) return;
       // push tap → open room
       window.dispatchEvent(new CustomEvent('push:openRoom', {
         detail: { roomId: data.roomId, eventId: data.eventId },
       }));
-    });
-
-    // iOS-specific tap source. UNUserNotificationCenter.delegate is owned
-    // by Capacitor's runtime; foreground/background taps surface as the
-    // standard PushNotifications.pushNotificationActionPerformed event.
-    // Cold-start taps are still buffered into PushData.getPendingIntent()
-    // by the native IOSPushIntent plugin.
-    if (isIOS) {
-      PushNotifications.addListener('pushNotificationActionPerformed', (action) => {
-        const data = (action.notification.data ?? {}) as Record<string, unknown>;
-        const roomId = typeof data.room_id === 'string' ? data.room_id : undefined;
-        if (!roomId) return;
-        const eventId = typeof data.event_id === 'string' ? data.event_id : undefined;
-        window.dispatchEvent(new CustomEvent('push:openRoom', {
-          detail: { roomId, eventId },
-        }));
-      });
-    }
-
+    }));
+    await Promise.all(session);
+    if (!current()) return;
 
     // Check for buffered push intent from cold-start (native fired before JS was ready)
     try {
       const pending = await PushData.getPendingIntent();
+      if (!current()) return;
       if (pending.roomId) {
         console.log('[PushService] Found pending push intent from cold start:', pending.roomId);
         window.dispatchEvent(new CustomEvent('push:openRoom', {
@@ -853,6 +953,7 @@ class PushService {
     // registration and no VoIP pusher, ever (iPhone XR, 2026-09-24). Firebase
     // on iOS is configured from GoogleService-Info.plist and aborts at launch
     // when it is missing, so an iOS build that got this far has it.
+    if (!current()) return;
     let fcmAvailable = true;
     if (!isIOS) {
       try {
@@ -864,6 +965,7 @@ class PushService {
       }
     }
 
+    if (!current()) return;
     if (!fcmAvailable) {
       console.warn(
         '[PushService] FCM not configured (no google-services.json at build time) — skipping PushNotifications.register()',
@@ -871,33 +973,41 @@ class PushService {
       return;
     }
 
-    await PushNotifications.removeAllListeners();
+    // iOS foreground/background taps come from Capacitor's notification delegate.
+    if (isIOS) {
+      session.push(PushNotifications.addListener('pushNotificationActionPerformed', (action) => {
+        if (!current()) return;
+        const data = (action.notification.data ?? {}) as Record<string, unknown>;
+        const roomId = typeof data.room_id === 'string' ? data.room_id : undefined;
+        if (!roomId) return;
+        const eventId = typeof data.event_id === 'string' ? data.event_id : undefined;
+        window.dispatchEvent(new CustomEvent('push:openRoom', {
+          detail: { roomId, eventId },
+        }));
+      }));
+    }
 
-    PushNotifications.addListener('registration', async ({ value: token }) => {
-      // FCM token received
-      this.fcmToken = token;
+    session.push(PushNotifications.addListener('registration', async ({ value: token }) => {
+      if (!current()) return;
       await this.registerPusher(matrixClient, token);
+      const activeToken = () => current() && this.fcmToken === token;
+      if (!activeToken()) return;
       await this.ensureCallHangupPushRule(matrixClient);
+      if (!activeToken()) return;
       await this.ensureCallSelectAnswerPushRule(matrixClient);
-      // WEE-44: if a previous boot left a dead-letter for the same token,
-      // a successful registration just now means we can safely clear it.
-      try {
-        const raw = localStorage.getItem('push_pusher_dead_letter');
-        if (raw) {
-          const dl = JSON.parse(raw) as { token?: string };
-          if (dl?.token === token) localStorage.removeItem('push_pusher_dead_letter');
-        }
-      } catch { /* non-fatal */ }
+      if (!activeToken()) return;
       await this.syncRoomNamesToNative();
-      await this.syncSenderNamesToNative();
-    });
+      if (activeToken()) await this.syncSenderNamesToNative();
+    }));
 
-    PushNotifications.addListener('registrationError', (error) => {
-      console.error('[PushService] Registration error:', error);
-    });
-
+    session.push(PushNotifications.addListener('registrationError', (error) => {
+      if (current()) console.error('[PushService] Registration error:', error);
+    }));
+    await Promise.all(session);
     await this.tokenReset;
+    if (!current()) return;
     await PushNotifications.register();
+    if (!current()) return;
 
     // 5. iOS-only: register a SECOND pusher for VoIP (PushKit). The
     // Swift IOSVoIPPushPlugin starts the PKPushRegistry in load(), so
@@ -906,24 +1016,36 @@ class PushService {
     // voipTokenReceived listener.
     if (isIOS) {
       try {
-        await IOSVoIPPush.addListener('voipTokenReceived', async ({ token, environment }) => {
+        let receivedToken = false;
+        session.push(IOSVoIPPush.addListener('voipTokenReceived', async ({ token, environment }) => {
+          if (!current()) return;
+          receivedToken = true;
           await this.registerVoipPusher(matrixClient, token, environment);
-        });
-        await IOSVoIPPush.addListener('voipTokenInvalidated', async () => {
-          // Best-effort cleanup of the stale VoIP pusher. We don't have
-          // the old token in scope, but the Matrix homeserver lists ALL
-          // pushers under our user — any fortaios.voip with a key not
-          // matching a current token gets dropped on the next
-          // registerVoipPusher() pass.
-          console.log('[PushService] VoIP token invalidated by iOS');
-        });
+        }));
+        session.push(IOSVoIPPush.addListener('voipTokenInvalidated', async () => {
+          if (!current()) return;
+          receivedToken = true;
+          const previous = this.voipToken;
+          this.voipToken = null;
+          if (previous) await this.takeBackLatePusher(matrixClient, buildVoipPusherPayload(previous, this.voipEnvironment));
+        }));
+        await Promise.all(session);
+        if (!current() || receivedToken) return;
         const { token, environment } = await IOSVoIPPush.getToken();
-        if (token) {
+        if (current() && !receivedToken && token) {
           await this.registerVoipPusher(matrixClient, token, environment);
         }
       } catch (e) {
         console.warn('[PushService] IOSVoIPPush wiring failed:', e);
       }
+    }
+  }
+
+  private async markLoggedOut(): Promise<void> {
+    try {
+      await PushData.markLoggedOut();
+    } catch (e) {
+      console.warn('[PushService] markLoggedOut failed:', e);
     }
   }
 
@@ -936,10 +1058,8 @@ class PushService {
    * pusher knows. Never throws.
    */
   settleSignedOutLaunch(): void {
-    if (!isNative) return;
-    Promise.resolve()
-      .then(() => PushData.markLoggedOut())
-      .catch((e) => console.warn('[PushService] markLoggedOut failed:', e));
+    if (!isNative || this.matrixClient) return;
+    void this.markLoggedOut();
     if (isIOS) return;
     this.tokenReset = Promise.resolve()
       .then(() => PushNotifications.unregister())
@@ -970,28 +1090,15 @@ class PushService {
     this.fcmToken = null;
     this.voipToken = null;
 
-    try {
-      await PushData.markLoggedOut();
-    } catch (e) {
-      console.warn('[PushService] markLoggedOut failed:', e);
-    }
-
-    // A registration that lands after this point must not put the pusher back.
-    try {
-      await PushNotifications.removeAllListeners();
-    } catch (e) {
-      console.warn('[PushService] removeAllListeners failed:', e);
-    }
-
-    // Promise.resolve().then: a call that throws synchronously still settles.
-    const removals: Promise<unknown>[] = [];
+    this.releaseListeners();
+    const removals: Promise<unknown>[] = [this.markLoggedOut()];
     if (matrixClient && fcmToken) {
-      const payload = { ...buildPusherPayload(fcmToken, { isIOS }), kind: null };
-      removals.push(Promise.resolve().then(() => matrixClient.setPusher(payload)));
+      const payload = buildPusherPayload(fcmToken, { isIOS });
+      removals.push(this.takeBackLatePusher(matrixClient, payload));
     }
     if (matrixClient && voipToken) {
-      const payload = { ...buildVoipPusherPayload(voipToken, voipEnvironment), kind: null };
-      removals.push(Promise.resolve().then(() => matrixClient.setPusher(payload)));
+      const payload = buildVoipPusherPayload(voipToken, voipEnvironment);
+      removals.push(this.takeBackLatePusher(matrixClient, payload));
     }
     if (!isIOS) {
       this.tokenReset = Promise.resolve().then(() => PushNotifications.unregister()).catch(() => undefined);

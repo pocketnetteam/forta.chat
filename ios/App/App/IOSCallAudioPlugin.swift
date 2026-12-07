@@ -1,6 +1,8 @@
 import Capacitor
 import Foundation
 import AVFoundation
+import CallKit
+import WebKit
 
 /// AVAudioSession lifecycle for VoIP calls. Owns the
 /// `.playAndRecord / .voiceChat (or .videoChat)` category that keeps
@@ -43,7 +45,32 @@ import AVFoundation
 /// Step 6 Task 6 will add AVAudioSession interruption handling
 /// (`AVAudioSession.interruptionNotification`) on top of this plugin.
 @objc(IOSCallAudioPlugin)
-public class IOSCallAudioPlugin: CAPPlugin {
+public class IOSCallAudioPlugin: CAPPlugin, CXCallObserverDelegate {
+
+    private let systemCalls = CXCallObserver()
+
+    private final class OutgoingRoute {
+        let generation: Int
+        let isVideo: Bool
+        let callId: String
+        var placed = false
+        var activated = false
+        var notified = false
+        var interrupted = false
+        let camera = OutgoingCameraHandoff()
+        var lastCameraState: WKMediaCaptureState?
+        var cameraObservation: NSKeyValueObservation?
+        var micObservation: NSKeyValueObservation?
+        var lossCheck: DispatchWorkItem?
+        var start: CAPPluginCall?
+        init(_ generation: Int, _ callId: String, _ callType: String?) {
+            self.callId = callId
+            self.generation = generation
+            self.isVideo = callType == "video"
+        }
+    }
+    // Access from the main queue only. This never stores a system call or its identifier.
+    private var outgoing: OutgoingRoute?
 
     // MARK: - Lifecycle
 
@@ -61,6 +88,11 @@ public class IOSCallAudioPlugin: CAPPlugin {
     ///     options, normally we cooperate; this is the catch-all)
     ///   - System alarm / timer firing in the foreground
     public override func load() {
+        systemCalls.setDelegate(self, queue: .main)
+        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.didBecomeActiveNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(routeLifeCycleChanged(_:)),
+                                                   name: name, object: nil)
+        }
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleAudioSessionInterruption(_:)),
@@ -103,6 +135,24 @@ public class IOSCallAudioPlugin: CAPPlugin {
         NotificationCenter.default.removeObserver(self)
     }
 
+    // On iOS 17.3 activating WebKit's first microphone can interrupt this
+    // process while WebKit continues recording. A system call or an inactive
+    // app always takes precedence. Outgoing Forta calls have no CallKit record.
+    private var mayBeCaptureHandoff: Bool {
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        return version.majorVersion == 17 && version.minorVersion == 3
+            && UIApplication.shared.applicationState == .active
+            && !hasExternalCall
+    }
+
+    @objc func checkMicrophoneHandoff(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            let eligible = self.mayBeCaptureHandoff
+            let active = eligible && self.bridge?.webView?.microphoneCaptureState == .active
+            call.resolve(["active": active])
+        }
+    }
+
     @objc private func handleAudioSessionInterruption(_ notification: Notification) {
         guard
             let info = notification.userInfo,
@@ -112,17 +162,32 @@ public class IOSCallAudioPlugin: CAPPlugin {
 
         switch type {
         case .began:
-            notifyListeners("audioInterruptionBegan", data: [:])
+            let reason = info[AVAudioSessionInterruptionReasonKey]
+            let defaultReason = reason == nil || (reason as? UInt) == AVAudioSession.InterruptionReason.default.rawValue
+            let unsuspended = (info[AVAudioSessionInterruptionWasSuspendedKey] as? NSNumber)?.boolValue != true
+            let timestamp = ProcessInfo.processInfo.systemUptime
+            DispatchQueue.main.async {
+                let eligible = defaultReason && unsuspended && self.mayBeCaptureHandoff
+                var data: [String: Any] = ["mayBeCaptureHandoff": eligible]
+                if let route = self.outgoing, route.activated {
+                    if let receipt = route.camera.began(at: timestamp, eligible: eligible && self.capturesActive) {
+                        data["cameraGeneration"] = route.generation
+                        data["cameraReceipt"] = receipt
+                    }
+                }
+                self.notifyListeners("audioInterruptionBegan", data: data)
+            }
         case .ended:
             // The .ended payload includes the interruption options,
             // most importantly `.shouldResume`. Forward it so JS can
             // decide whether to attempt a re-activate or stay silent.
-            var data: [String: Any] = [:]
-            if let optionsValue = info[AVAudioSessionInterruptionOptionKey] as? UInt {
-                let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-                data["shouldResume"] = options.contains(.shouldResume)
+            let shouldResume = (info[AVAudioSessionInterruptionOptionKey] as? UInt).map {
+                AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume)
             }
-            notifyListeners("audioInterruptionEnded", data: data)
+            DispatchQueue.main.async {
+                let data: [String: Any] = shouldResume.map { ["shouldResume": $0] } ?? [:]
+                self.notifyListeners("audioInterruptionEnded", data: data)
+            }
         @unknown default:
             break
         }
@@ -160,28 +225,193 @@ public class IOSCallAudioPlugin: CAPPlugin {
 
     // MARK: - Audio session lifecycle
 
-    @objc func start(_ call: CAPPluginCall) {
-        let isVideo = call.getString("callType") == "video"
-        let session = AVAudioSession.sharedInstance()
+    private static let requiresPlayoutHandoff: Bool = {
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        return version.majorVersion == 17 && version.minorVersion == 3
+    }()
 
-        let mode: AVAudioSession.Mode = isVideo ? .videoChat : .voiceChat
+    @objc func beginOutgoingRouting(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            guard Self.requiresPlayoutHandoff, let generation = call.getInt("generation"),
+                  let callId = call.getString("callId") else {
+                call.resolve(["deferred": false])
+                return
+            }
+            if self.outgoing?.generation != generation {
+                self.clearOutgoingRoute()
+                self.outgoing = OutgoingRoute(generation, callId, call.getString("callType"))
+            }
+            if call.getBool("placed") == true { self.outgoing?.placed = true }
+            self.evaluateOutgoingRoute()
+            call.resolve(["deferred": self.outgoing?.activated != true])
+        }
+    }
 
-        do {
-            try session.setCategory(.playAndRecord, mode: mode, options: Self.callOptions)
-            try session.setActive(true, options: [.notifyOthersOnDeactivation])
+    @objc func cancelOutgoingRouting(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            if let generation = call.getInt("generation"), self.outgoing?.generation == generation {
+                self.clearOutgoingRoute()
+            }
             call.resolve()
+        }
+    }
+
+    private var capturesActive: Bool {
+        bridge?.webView?.cameraCaptureState == .active && bridge?.webView?.microphoneCaptureState == .active
+    }
+
+    @objc func confirmCameraHandoff(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            guard let route = self.outgoing, route.generation == call.getInt("generation"),
+                  let receipt = call.getInt("receipt") else { call.resolve(["active": false]); return }
+            let healthy = self.mayBeCaptureHandoff && self.capturesActive && !route.interrupted
+            let confirmed = route.camera.confirm(receipt: receipt, at: ProcessInfo.processInfo.systemUptime, healthy: healthy)
+            call.resolve(["active": confirmed])
+        }
+    }
+
+    private func observeCapture(_ route: OutgoingRoute) {
+        guard let view = bridge?.webView else { return }
+        route.lastCameraState = view.cameraCaptureState
+        route.cameraObservation = view.observe(\.cameraCaptureState) { [weak self, weak route] view, _ in
+            // WK's enum KVO oldValue/newValue are nil on iOS 17. Read the actual
+            // property on main. An off-main transition cannot prove its ordering.
+            guard Thread.isMainThread else {
+                DispatchQueue.main.async {
+                    guard let self, let route, self.outgoing === route else { return }
+                    route.lastCameraState = self.bridge?.webView?.cameraCaptureState
+                    route.camera.changed(fromNone: false, active: false, at: ProcessInfo.processInfo.systemUptime)
+                }
+                return
+            }
+            guard let route, self?.outgoing === route else { return }
+            let state = view.cameraCaptureState
+            guard state != route.lastCameraState else { return }
+            let fromNone = route.lastCameraState == WKMediaCaptureState.none
+            route.lastCameraState = state
+            route.camera.changed(fromNone: fromNone, active: state == .active, at: ProcessInfo.processInfo.systemUptime)
+            if state == .muted { self?.checkMicrophoneLoss(route) }
+        }
+        route.micObservation = view.observe(\.microphoneCaptureState, options: [.new]) { [weak self, weak route] _, _ in
+            DispatchQueue.main.async {
+                guard let self, let route, self.outgoing === route else { return }
+                self.checkMicrophoneLoss(route)
+            }
+        }
+    }
+
+    private func checkMicrophoneLoss(_ route: OutgoingRoute) {
+        route.lossCheck?.cancel()
+        guard route.camera.observesLoss, !route.interrupted, bridge?.webView?.microphoneCaptureState != .active else { return }
+        let check = DispatchWorkItem { [weak self, weak route] in
+            guard let self, let route, self.outgoing === route, !route.interrupted,
+                  self.bridge?.webView?.microphoneCaptureState != .active else { return }
+            self.notifyListeners("audioInterruptionBegan", data: ["outgoingGeneration": route.generation])
+        }
+        route.lossCheck = check
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: check)
+    }
+
+    @objc func confirmOutgoingInterruption(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            guard let route = self.outgoing, route.generation == call.getInt("generation"),
+                  !route.activated || route.camera.observesLoss else { call.resolve(["active": false]); return }
+            if !self.hasExternalCall {
+                let lost = route.camera.observesLoss && self.bridge?.webView?.microphoneCaptureState != .active
+                // JS checks whether the user muted/held the call. Keep observing future CX events.
+                let mutedCamera = self.bridge?.webView?.cameraCaptureState == .muted && UIApplication.shared.applicationState != .background
+                call.resolve(["active": lost, "microphoneLost": lost, "cameraMuted": mutedCamera]); return
+            }
+            route.interrupted = true
+            route.start?.resolve(["cancelled": true])
+            route.start = nil
+            call.resolve(["active": true])
+        }
+    }
+
+    private func clearOutgoingRoute() {
+        let route = outgoing
+        outgoing = nil
+        route?.lossCheck?.cancel()
+        route?.start?.resolve(["cancelled": true])
+    }
+
+    private var hasExternalCall: Bool {
+        FortaCallKitOwnership.hasExternalActiveCall(in: systemCalls.calls)
+    }
+
+    public func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
+        // Registered on main. Read the current snapshot, not an earlier callback's call.
+        evaluateOutgoingRoute()
+    }
+
+    @objc private func routeLifeCycleChanged(_ notification: Notification) {
+        evaluateOutgoingRoute()
+    }
+
+    private func evaluateOutgoingRoute() {
+        guard let route = outgoing, !route.interrupted, !route.activated || route.camera.observesLoss else { return }
+        if hasExternalCall {
+            if !route.notified {
+                route.notified = true
+                notifyListeners("audioInterruptionBegan", data: ["outgoingGeneration": route.generation])
+            }
+            return
+        }
+        route.notified = false
+        guard !route.activated else { return }
+        let state = UIApplication.shared.applicationState
+        guard OutgoingAudioActivation.permits(
+            placed: route.placed, playoutConfirmed: route.start != nil,
+            foreground: state == .active, background: state == .background
+        ) else { return }
+        do {
+            try activate(isVideo: route.isVideo)
+            route.activated = true
+            observeCapture(route)
+            route.start?.resolve()
         } catch {
-            // Surface as a plugin error so the bridge can downgrade to
-            // best-effort (call-service swallows the rejection — audio
-            // routing failure must not block the call from connecting,
-            // matching Android's `startAudioRouting failed` policy).
-            call.reject("AVAudioSession.start failed: \(error.localizedDescription)", nil, error)
+            route.start?.reject("AVAudioSession.start failed: \(error.localizedDescription)", nil, error)
+        }
+        route.start = nil
+    }
+
+    private func activate(isVideo: Bool) throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playAndRecord, mode: isVideo ? .videoChat : .voiceChat, options: Self.callOptions)
+        try session.setActive(true)
+    }
+
+    @objc func start(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            if Self.requiresPlayoutHandoff, let generation = call.getInt("outgoingGeneration") {
+                guard let route = self.outgoing, route.generation == generation, !route.interrupted else {
+                    call.resolve(["cancelled": true]); return
+                }
+                if route.activated { call.resolve(); return }
+                route.start = call
+                self.evaluateOutgoingRoute()
+                return
+            }
+            do {
+                try self.activate(isVideo: call.getString("callType") == "video")
+                call.resolve()
+            } catch {
+                call.reject("AVAudioSession.start failed: \(error.localizedDescription)", nil, error)
+            }
         }
     }
 
     @objc func stop(_ call: CAPPluginCall) {
-        deactivate(reason: "stop")
-        call.resolve()
+        DispatchQueue.main.async {
+            if let expected = call.getString("callId"), let current = self.outgoing, current.callId != expected {
+                call.resolve()
+                return
+            }
+            self.clearOutgoingRoute()
+            self.deactivate(reason: "stop")
+            call.resolve()
+        }
     }
 
     /// Brute-force teardown. Same implementation as `stop()` on iOS:
@@ -191,8 +421,11 @@ public class IOSCallAudioPlugin: CAPPlugin {
     /// audio-watchdog can call `nativeCallBridge.forceStopAudio()`
     /// without an `if (isAndroid)` branch.
     @objc func forceStop(_ call: CAPPluginCall) {
-        deactivate(reason: "forceStop")
-        call.resolve()
+        DispatchQueue.main.async {
+            self.clearOutgoingRoute()
+            self.deactivate(reason: "forceStop")
+            call.resolve()
+        }
     }
 
     private func deactivate(reason: String) {

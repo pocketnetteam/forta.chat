@@ -1,4 +1,6 @@
 import Dexie from "dexie";
+import { matrixIdToAddress } from "@/entities/chat/lib/chat-helpers";
+import { matrixSenderId } from "@/shared/lib/matrix/event-sender";
 import type { ChatDatabase, LocalMessage, LocalMessageStatus } from "./schema";
 import { MessageType } from "@/entities/chat/model/types";
 import type { ReplyTo } from "@/entities/chat/model/types";
@@ -100,6 +102,32 @@ function missedCallRepairPatch(existing: LocalMessage, incoming: LocalMessage): 
   };
 }
 
+/** Backfill the full author only from another copy of this exact event and room. */
+function serverRepairPatch(existing: LocalMessage, incoming: LocalMessage): Partial<LocalMessage> | null {
+  if (existing.roomId !== incoming.roomId || (existing.eventId && existing.eventId !== incoming.eventId)) return null;
+  const repair = encryptedRepairPatch(existing, incoming) ?? missedCallRepairPatch(existing, incoming);
+  if (!existing.senderMatrixId && incoming.senderMatrixId &&
+      (existing.eventId || (existing.clientId === incoming.clientId && existing.senderId === incoming.senderId))) {
+    return { ...repair, senderMatrixId: incoming.senderMatrixId };
+  }
+  return repair;
+}
+
+type EchoIdentity = Pick<LocalMessage, "roomId" | "eventId" | "clientId" | "senderId" | "senderMatrixId">;
+
+function matchesEcho(existing: LocalMessage, incoming: EchoIdentity): boolean {
+  return existing.roomId === incoming.roomId && existing.clientId === incoming.clientId &&
+    (!existing.eventId || existing.eventId === incoming.eventId) && existing.senderId === incoming.senderId &&
+    (!existing.senderMatrixId || !incoming.senderMatrixId || existing.senderMatrixId === incoming.senderMatrixId);
+}
+
+/** Unmatched device transactions must not share the key used for this device's send/confirm operations. */
+function serverRow(message: LocalMessage): LocalMessage {
+  if (!message.senderMatrixId || !message.eventId) return message;
+  const clientId = `srv_${message.eventId}`;
+  return message.clientId === clientId ? message : { ...message, clientId };
+}
+
 /** Order-insensitive equality of two reaction maps (users compared as sets;
  *  emojis with a zero count ignored). */
 export function reactionsEqual(a: LocalMessage["reactions"], b: LocalMessage["reactions"]): boolean {
@@ -131,7 +159,13 @@ function isLocalOnlyPhantom(m: LocalMessage): boolean {
 }
 
 export class MessageRepository {
-  constructor(private db: ChatDatabase) {}
+  constructor(private db: ChatDatabase, private owner?: { address: string; getMatrixId: () => string | null }) {}
+
+  private localSender(address: string): string | undefined {
+    if (!this.owner || address !== this.owner.address) return;
+    const sender = matrixSenderId(this.owner.getMatrixId());
+    return sender && matrixIdToAddress(sender) === address ? sender : undefined;
+  }
 
   // ---------------------------------------------------------------------------
   // Reads
@@ -249,6 +283,7 @@ export class MessageRepository {
       clientId,
       roomId: params.roomId,
       senderId: params.senderId,
+      senderMatrixId: this.localSender(params.senderId),
       content: params.content,
       timestamp: now,
       type: msgType,
@@ -305,6 +340,21 @@ export class MessageRepository {
     return content;
   }
 
+  /** A verified live echo can arrive before confirmSent. Keep pending media state until the send completes. */
+  async rememberOwnEcho(echo: EchoIdentity): Promise<boolean> {
+    if (!echo.eventId || !echo.senderMatrixId || !echo.clientId) return false;
+    return this.db.transaction("rw", this.db.messages, async () => {
+      const rows = await this.db.messages.where("clientId").equals(echo.clientId)
+        .filter(row => matchesEcho(row, echo)).limit(2).toArray();
+      const row = rows[0];
+      if (rows.length !== 1 || !row.localId) return false;
+      if (!row.eventId || !row.senderMatrixId) {
+        await this.db.messages.update(row.localId, { eventId: echo.eventId, senderMatrixId: echo.senderMatrixId });
+      }
+      return true;
+    });
+  }
+
   /** Insert or update a message from the server (incoming sync).
    *  Returns "inserted" | "updated" | "duplicate". */
   async upsertFromServer(msg: LocalMessage, clearedAtTs?: number): Promise<"inserted" | "updated" | "duplicate"> {
@@ -316,7 +366,7 @@ export class MessageRepository {
     // 1. Check if this is our own message echo (match by clientId)
     if (msg.clientId) {
       const existing = await this.getByClientId(msg.clientId);
-      if (existing) {
+      if (existing && matchesEcho(existing, msg)) {
         // Self-heal local fileInfo when the optimistic insert wrote a
         // blob:/data: URL (createLocal in use-messages.ts puts the local
         // preview blob URL into fileInfo.url) and the server echo carries
@@ -331,7 +381,7 @@ export class MessageRepository {
         const healedFileInfo = healFileInfoFromEcho(existing.fileInfo, msg.fileInfo);
         // Inbound rows get clientId `srv_<eventId>` (EventWriter), so a
         // re-write of someone else's message lands here, not in step 2.
-        const repair = encryptedRepairPatch(existing, msg) ?? missedCallRepairPatch(existing, msg) ?? {};
+        const repair = serverRepairPatch(existing, msg) ?? {};
 
         // If upload is still in-flight (has localBlobUrl) and hasn't failed,
         // only store eventId — let confirmMediaSent handle the final status transition.
@@ -365,9 +415,9 @@ export class MessageRepository {
 
     // 2. Check if eventId already exists (duplicate sync)
     if (msg.eventId) {
-      const byEvent = await this.getByEventId(msg.eventId);
+      const byEvent = await this.db.messages.where("eventId").equals(msg.eventId).filter((row) => row.roomId === msg.roomId).first();
       if (byEvent) {
-        const patch = encryptedRepairPatch(byEvent, msg) ?? missedCallRepairPatch(byEvent, msg);
+        const patch = serverRepairPatch(byEvent, msg);
         if (patch && byEvent.localId) {
           await this.db.messages.update(byEvent.localId, patch);
           return "updated";
@@ -377,7 +427,7 @@ export class MessageRepository {
     }
 
     // 3. New message from another user
-    await this.db.messages.add(msg);
+    await this.db.messages.add(serverRow(msg));
     return "inserted";
   }
 
@@ -393,6 +443,7 @@ export class MessageRepository {
       .map((m) => m.eventId)
       .filter((id): id is string => id !== null);
 
+    const roomKey = (room: string, id: string) => JSON.stringify([room, id]);
     // Collect existing eventIds
     const existingEventIds = new Set<string>();
     if (eventIds.length > 0) {
@@ -401,13 +452,14 @@ export class MessageRepository {
         .anyOf(eventIds)
         .toArray();
       const incomingByEventId = new Map(
-        messages.filter((m) => m.eventId).map((m) => [m.eventId!, m]),
+        messages.filter((m) => m.eventId).map((m) => [roomKey(m.roomId, m.eventId!), m]),
       );
       for (const e of existingEvents) {
         if (!e.eventId) continue;
-        existingEventIds.add(e.eventId);
-        const incoming = incomingByEventId.get(e.eventId);
-        const patch = incoming && (encryptedRepairPatch(e, incoming) ?? missedCallRepairPatch(e, incoming));
+        const incoming = incomingByEventId.get(roomKey(e.roomId, e.eventId));
+        if (!incoming) continue;
+        existingEventIds.add(roomKey(e.roomId, e.eventId));
+        const patch = serverRepairPatch(e, incoming);
         if (patch && e.localId) await this.db.messages.update(e.localId, patch);
       }
     }
@@ -422,11 +474,15 @@ export class MessageRepository {
         .where("clientId")
         .anyOf(clientIds)
         .toArray();
+      const incomingByClient = new Map(messages.filter((m) => m.clientId).map((m) => [roomKey(m.roomId, m.clientId!), m]));
       for (const e of existingByClient) {
-        if (e.clientId) existingClientIds.add(e.clientId);
+        if (!e.clientId) continue;
+        const key = roomKey(e.roomId, e.clientId);
+        const incoming = incomingByClient.get(key);
+        if (!incoming || !matchesEcho(e, incoming)) continue;
+        existingClientIds.add(key);
         // Also update pending messages with server eventId
-        if (e.status === "pending" || e.status === "syncing") {
-          const incoming = messages.find((m) => m.clientId === e.clientId);
+        if (!e.eventId || e.status === "pending" || e.status === "syncing") {
           if (incoming?.eventId && e.localId) {
             // Self-heal: same rationale as upsertFromServer — adopt the
             // server-side fileInfo when the optimistic local copy still
@@ -435,6 +491,7 @@ export class MessageRepository {
             const healedFileInfo = healFileInfoFromEcho(e.fileInfo, incoming.fileInfo);
             await this.db.messages.update(e.localId, {
               eventId: incoming.eventId,
+              ...(incoming.senderMatrixId ? { senderMatrixId: incoming.senderMatrixId } : {}),
               status: "synced" as LocalMessageStatus,
               serverTs: incoming.serverTs ?? incoming.timestamp,
               ...(healedFileInfo ? { fileInfo: healedFileInfo } : {}),
@@ -446,12 +503,12 @@ export class MessageRepository {
 
     const filtered = messages.filter(
       (m) =>
-        (!m.eventId || !existingEventIds.has(m.eventId)) &&
-        (!m.clientId || !existingClientIds.has(m.clientId)),
+        (!m.eventId || !existingEventIds.has(roomKey(m.roomId, m.eventId))) &&
+        (!m.clientId || !existingClientIds.has(roomKey(m.roomId, m.clientId))),
     );
 
     if (filtered.length > 0) {
-      await this.db.messages.bulkAdd(filtered);
+      await this.db.messages.bulkAdd(filtered.map(serverRow));
     }
   }
 
@@ -661,17 +718,12 @@ export class MessageRepository {
   }
 
   /** Update the eventId on a pending message (after server confirms) */
-  async confirmSent(clientId: string, eventId: string): Promise<void> {
+  async confirmSent(clientId: string, eventId: string, roomId?: string): Promise<void> {
     await this.db.transaction("rw", this.db.messages, async () => {
-      await this.removeEchoDuplicates(clientId, eventId);
-      await this.db.messages
-        .where("clientId")
-        .equals(clientId)
-        .modify({
-          eventId,
-          status: "synced" as LocalMessageStatus,
-          serverTs: Date.now(),
-        });
+      const local = await this.reconcileConfirmedRow(clientId, eventId, roomId);
+      if (local?.localId) await this.db.messages.update(local.localId, {
+        eventId, status: "synced", serverTs: Date.now(),
+      });
     });
   }
 
@@ -684,21 +736,28 @@ export class MessageRepository {
    *  twice while the peer sees it once. The local row wins (it carries the
    *  clientId, link preview, blob URL); reactions from the echo carry over.
    *  Must run inside a transaction that covers `messages`. */
-  private async removeEchoDuplicates(clientId: string, eventId: string): Promise<void> {
-    // No local row to keep (cancelled / cleaned up) — the echo is the only copy.
-    const local = await this.db.messages.where("clientId").equals(clientId).first();
-    if (!local) return;
+  private async reconcileConfirmedRow(clientId: string, eventId: string, roomId?: string): Promise<LocalMessage | undefined> {
+    const rows = await this.db.messages.where("clientId").equals(clientId)
+      .filter(row => (!roomId || row.roomId === roomId) && (!row.eventId || row.eventId === eventId)).limit(2).toArray();
+    const local = rows[0];
+    if (rows.length !== 1 || !local.localId) return;
+    const owner = this.localSender(local.senderId);
+    if (local.senderMatrixId && owner && local.senderMatrixId !== owner) return;
+    if (owner && !local.senderMatrixId) await this.db.messages.update(local.localId, { senderMatrixId: owner });
+    const author = local.senderMatrixId ?? owner;
     const echoes = await this.db.messages
       .where("eventId")
       .equals(eventId)
-      .filter((m) => m.clientId !== clientId)
+      .filter((m) => m.clientId !== clientId && m.roomId === local.roomId && m.senderId === local.senderId &&
+        (!m.senderMatrixId || !author || m.senderMatrixId === author))
       .toArray();
-    if (echoes.length === 0) return;
+    if (echoes.length === 0) return local;
     const echoReactions = echoes.find((m) => m.reactions && Object.keys(m.reactions).length > 0)?.reactions;
     if (echoReactions && (!local.reactions || Object.keys(local.reactions).length === 0)) {
       await this.db.messages.update(local.localId!, { reactions: echoReactions });
     }
     await this.db.messages.bulkDelete(echoes.map((m) => m.localId!));
+    return local;
   }
 
   /** Update upload progress for a media message */
@@ -717,24 +776,35 @@ export class MessageRepository {
     roomId: string,
   ): Promise<void> {
     await this.db.transaction('rw', [this.db.messages, this.db.rooms], async () => {
-      await this.removeEchoDuplicates(clientId, eventId);
-      await this.db.messages
-        .where("clientId")
-        .equals(clientId)
-        .modify({
-          eventId,
-          status: "synced" as LocalMessageStatus,
-          serverTs: Date.now(),
-          fileInfo: serverFileInfo,
-          uploadProgress: undefined,
-          localBlobUrl: undefined,
-        });
+      const local = await this.reconcileConfirmedRow(clientId, eventId, roomId);
+      if (!local?.localId) return;
+      await this.db.messages.update(local.localId, {
+        eventId,
+        status: "synced",
+        serverTs: Date.now(),
+        fileInfo: serverFileInfo,
+        uploadProgress: undefined,
+        localBlobUrl: undefined,
+      });
       // Update room list status — mirrors what syncSendMessage does in sync-engine.ts:228-231
       await this.db.rooms.update(roomId, {
         lastMessageLocalStatus: "synced" as LocalMessageStatus,
         lastMessageEventId: eventId,
       });
     });
+  }
+
+  /** Every `[roomId, status]` key of the `[roomId+status]` index whose status
+   *  matches. `messages` has no standalone `status` index — `where("status")`
+   *  throws SchemaError — so cross-room status lookups walk the distinct keys
+   *  of the compound index (one key-cursor step per room × status) and then
+   *  query each room through the index. */
+  private async roomStatusKeys(status: LocalMessageStatus): Promise<[string, LocalMessageStatus][]> {
+    const keys: unknown[] = await this.db.messages.orderBy("[roomId+status]").uniqueKeys();
+    return keys.filter(
+      (k): k is [string, LocalMessageStatus] =>
+        Array.isArray(k) && typeof k[0] === "string" && k[1] === status,
+    );
   }
 
   /** Recover media messages stuck in "pending" from a previous session.
@@ -744,27 +814,33 @@ export class MessageRepository {
    *  @param maxAgeMs — only recover messages older than this (default 2 min) */
   async recoverStuckMedia(maxAgeMs = 2 * 60 * 1000): Promise<number> {
     const cutoff = Date.now() - maxAgeMs;
-    // Note: "status" has no standalone index (only [roomId+status] compound).
-    // Dexie falls back to a table scan, but this runs once at startup and
-    // the JS filter narrows results quickly — acceptable tradeoff.
-    return this.db.messages
-      .where("status")
-      .equals("pending")
-      .filter((m) => m.uploadProgress !== undefined && m.timestamp < cutoff)
-      .modify({
-        status: "failed" as LocalMessageStatus,
-        uploadProgress: undefined,
-      });
+    let count = 0;
+    for (const key of await this.roomStatusKeys("pending")) {
+      count += await this.db.messages
+        .where("[roomId+status]")
+        .equals(key)
+        .filter((m) => m.uploadProgress !== undefined && m.timestamp < cutoff)
+        .modify({
+          status: "failed" as LocalMessageStatus,
+          uploadProgress: undefined,
+        });
+    }
+    return count;
   }
 
   /** Remove cancelled upload messages older than the cutoff (cleanup from previous sessions) */
   async cleanupCancelledUploads(maxAgeMs = 5 * 60 * 1000): Promise<number> {
     const cutoff = Date.now() - maxAgeMs;
-    const cancelled = await this.db.messages
-      .where("status")
-      .equals("cancelled")
-      .filter((m) => m.timestamp < cutoff)
-      .toArray();
+    const cancelled: LocalMessage[] = [];
+    for (const key of await this.roomStatusKeys("cancelled")) {
+      cancelled.push(
+        ...(await this.db.messages
+          .where("[roomId+status]")
+          .equals(key)
+          .filter((m) => m.timestamp < cutoff)
+          .toArray()),
+      );
+    }
 
     if (cancelled.length === 0) return 0;
 

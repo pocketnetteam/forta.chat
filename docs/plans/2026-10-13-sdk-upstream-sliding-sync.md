@@ -261,3 +261,46 @@ upstream внутри. Мажор отличается от нынешнего `
 - Synapse поддерживает MSC4222 (`state_after`, SDK 44 запрашивает всегда), но выключен
   (`experimental_features.msc4222_enabled`, по умолчанию false) — сервер параметр игнорирует.
 
+
+## Ручная проверка на устройстве
+
+Перенесено из `docs/manual-verification.md` 2026-12-03: в релизном коде этого ещё нет,
+проверять при включении. После включения вернуть запись в `manual-verification.md`.
+
+### matrix-js-sdk-bastyon 44.0.0 (upstream v44) вместо 23.2.5 и откат обратно
+- Коммит: (коммит с `sync-store-reset.ts`); форк — ветка `bastyon` в `C:\inetpub2022\matrix-js-sdk`
+- Почему нужен человек: SDK обновлён на 10 мажорных версий. Тесты форка и Forta проходят, сборка
+  собирается, но звонки (ICE через реальные STUN/TURN), загрузки, старт из кэша, воркер стора на старом
+  WebView и откат поверх новой базы видны только на устройстве. План:
+  `docs/plans/2026-10-13-sdk-upstream-sliding-sync.md`, этап 2.
+- На чём: Android 7–9 (старый WebView), современный Android, iPhone (iOS 15+), Electron, веб.
+- Как поставить: `npx -y pnpm@12.3.4 --dir C:/inetpub2022/matrix-js-sdk pack`, затем в Forta
+  `npm install --no-save C:/inetpub2022/matrix-js-sdk/matrix-js-sdk-bastyon-44.0.0.tgz`.
+  `node_modules/matrix-js-sdk-bastyon/git-revision.txt` = HEAD ветки `bastyon`. Откат: `npm ci`.
+  После каждой смены SDK удалить `node_modules/.vite` (или `npx vite --host --force`): Vite пересобирает
+  зависимости только при смене lock-файла, а `--no-save` его не меняет — иначе dev-сервер отдаст старый SDK.
+- Шаги:
+  1. Запуск поверх установки с 23.2.5, затем перезапуск.
+     - **Ожидается:** первый запуск — список чатов из кэша, без полного `/sync`; в консоли
+       `LocalIndexedDBStoreBackend.connect: upgrading from 4`. Второй запуск — без «upgrading».
+  2. Аудио- и видеозвонок в обе стороны (Forta ↔ Forta, Forta ↔ bastyon-chat на 23.x).
+     - **Ожидается:** соединение есть. В консоли `createPeerConnection() iceServers` — 5 записей
+       (2 `turn`, 2 `stun`, 1 `stunGlobal`), у обеих сторон одинаковые для одного звонка.
+       Видео — фронтальная камера.
+  3. Отправить картинку, файл, голосовое; сменить аватар.
+     - **Ожидается:** загрузки проходят, прогресс есть (в DevTools запросы `/upload` идут через fetch,
+       `access_token` в query).
+  4. Отредактировать сообщение, ответить, поставить реакцию.
+     - **Ожидается:** правка видна у обеих сторон (в том числе в bastyon-chat на 23.x).
+  5. Android 7–9: запуск, в консоли нет ошибок воркера стора (`sync-store.worker`).
+  6. iPhone на iOS 15–17.3 и Android с WebView < 119 (`chrome://version` / Настройки → WebView).
+     - **Ожидается:** вход, список чатов, отправка, звонок работают; в консоли нет
+       `Promise.withResolvers is not a function` / `WeakRef is not defined` (полифиллы форка `src/bastyon/runtime-polyfills.ts`).
+  7. Перелогин при отозванном токене: войти, на сервере удалить устройство/токен (или подменить
+     `accessToken` в кэше сессии), сделать любое действие.
+     - **Ожидается:** в консоли `[matrix] access token rejected, logging in again`, действие проходит,
+       выхода из аккаунта нет (патч `tokenRefreshFunction` в форке).
+  8. Откат: вернуть 23.2.5 (`npm ci`), собрать, запустить поверх базы, созданной 44.
+     - **Ожидается:** в консоли `matrix-js-sdk-v7:… was written by a newer SDK, rebuilding it`, затем
+       полный `/sync`; чаты и сообщения на месте (Dexie не тронут), приложение работает.
+- Статус: ☐ не проверено

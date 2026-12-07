@@ -820,12 +820,25 @@ export class AppInitializer {
    *  Original bastyon-chat uses light=true: psdk.userInfo.load(addresses, true, reload)
    *  This uses userInfoLight storage, queue-based processing, and maxcount=70.
    *  Pass update:true to bypass SDK cache and fetch fresh getuserprofile (e.g. key checks). */
-  async loadUsersInfo(addresses: string[], options?: { update?: boolean }): Promise<void> {
-    if (!this.psdk || !addresses.length) return;
-    // Must pass light=true to match original bastyon-chat behavior
-
-
-    await this.psdk.userInfo.load(addresses, true, options?.update ?? false);
+  async loadUsersInfo(addresses: string[], options: { update?: boolean; requireVerified: true }): Promise<Record<string, Record<string, unknown>> | void>;
+  async loadUsersInfo(addresses: string[], options?: { update?: boolean }): Promise<void>;
+  async loadUsersInfo(addresses: string[], options?: { update?: boolean; requireVerified?: boolean }): Promise<Record<string, Record<string, unknown>> | void> {
+    if (!addresses.length) return;
+    if (!this.psdk) {
+      if (options?.requireVerified) throw new Error("Participant profile service unavailable");
+      return;
+    }
+    const profiles = this.psdk.userInfo;
+    const update = options?.update ?? false;
+    if (options?.requireVerified && profiles.supportsVerifiedProfiles) {
+      return profiles.load(addresses, true, update, true);
+    }
+    await profiles.load(addresses, true, update);
+    // Older cached SDK scripts cannot distinguish an unknown profile from a
+    // failed request. The caller can still fall back to complete local keys.
+    if (options?.requireVerified && addresses.some(id => !profiles.get(id))) {
+      throw new Error("Participant profile lookup incomplete");
+    }
   }
 
   /** Load user info for multiple addresses into full (non-light) cache.

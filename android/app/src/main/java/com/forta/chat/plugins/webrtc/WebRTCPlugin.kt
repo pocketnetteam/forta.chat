@@ -13,6 +13,7 @@ import com.getcapacitor.PermissionState
 import com.getcapacitor.annotation.CapacitorPlugin
 import com.getcapacitor.annotation.Permission
 import org.webrtc.*
+import java.util.concurrent.Executors
 
 /**
  * Capacitor plugin bridging JavaScript WebRTC signaling to native WebRTC engine.
@@ -33,6 +34,8 @@ class WebRTCPlugin : Plugin() {
 
     companion object {
         private const val TAG = "WebRTCPlugin"
+        // Keep the Capacitor thread free for hangup/close while Camera2 opens.
+        private val cameraOpenWorker = Executors.newSingleThreadExecutor()
 
         // Singleton manager — survives across plugin method calls
         @Volatile
@@ -40,6 +43,9 @@ class WebRTCPlugin : Plugin() {
             private set
 
     }
+
+    /** The manager this plugin instance created, for its own teardown. */
+    private var ownManager: NativeWebRTCManager? = null
 
     override fun load() {
         // WEE-47 (#834): construct the manager but DO NOT call initialize().
@@ -51,7 +57,7 @@ class WebRTCPlugin : Plugin() {
         // not needed until the SDK actually creates the first peer
         // connection or local media stream; [ensureInitialized] guarantees
         // it is set up exactly once on the first call-time entry point.
-        manager = NativeWebRTCManager(context)
+        manager = NativeWebRTCManager(context).also { ownManager = it }
 
         // Wire CallActivity native hangup → JS event
         com.forta.chat.plugins.calls.CallActivity.onNativeHangup = {
@@ -59,9 +65,11 @@ class WebRTCPlugin : Plugin() {
         }
 
         // Wire CallActivity native video toggle → JS event for renegotiation
-        com.forta.chat.plugins.calls.CallActivity.onNativeVideoToggle = { enabled ->
+        com.forta.chat.plugins.calls.CallActivity.onNativeVideoToggle = { callId, requestId, enabled ->
             notifyListeners("onNativeVideoToggle", JSObject().apply {
                 put("enabled", enabled)
+                put("callId", callId)
+                put("requestId", requestId)
             })
         }
 
@@ -193,7 +201,12 @@ class WebRTCPlugin : Plugin() {
                     // Notify CallActivity when connected
                     if (state == PeerConnection.IceConnectionState.CONNECTED ||
                         state == PeerConnection.IceConnectionState.COMPLETED) {
+                        com.forta.chat.plugins.calls.CallActivity.markMediaConnected(true)
                         com.forta.chat.plugins.calls.CallActivity.onCallConnected?.invoke()
+                    } else if (state == PeerConnection.IceConnectionState.CLOSED ||
+                        state == PeerConnection.IceConnectionState.FAILED ||
+                        state == PeerConnection.IceConnectionState.NEW) {
+                        com.forta.chat.plugins.calls.CallActivity.markMediaConnected(false)
                     }
                 }
 
@@ -364,10 +377,14 @@ class WebRTCPlugin : Plugin() {
         // if the centralized permission gate was bypassed.
         if (getPermissionState("microphone") != PermissionState.GRANTED) {
             Log.w(TAG, "[WebRTCAudio] startLocalMedia without mic permission — failing fast")
-            notifyListeners("onAudioError", JSObject().apply {
-                put("type", "permission_denied")
-                put("message", "Microphone permission not granted")
-            })
+            // A scoped upgrade reports its refusal to its own Matrix call. An
+            // unscoped permission event would also fail a newer call in the slot.
+            if (call.getString("peerId") == null) {
+                notifyListeners("onAudioError", JSObject().apply {
+                    put("type", "permission_denied")
+                    put("message", "Microphone permission not granted")
+                })
+            }
             call.reject("RECORD_AUDIO permission not granted — must be requested before startLocalMedia")
             return
         }
@@ -379,6 +396,18 @@ class WebRTCPlugin : Plugin() {
         val peerId = call.getString("peerId") ?: ""
         val hasVideo = call.getBoolean("hasVideo", true) ?: true
 
+        if (call.hasOption("peerId")) {
+            cameraOpenWorker.execute {
+                try {
+                    if (mgr.startCallMedia(peerId, hasVideo)) call.resolve()
+                    else call.reject("Camera request no longer owns this connection", "stale_peer")
+                } catch (e: Exception) {
+                    Log.w(TAG, "Camera acquisition failed for peer $peerId", e)
+                    call.reject("Could not acquire call media", "capture_failed", e)
+                }
+            }
+            return
+        }
         try {
             mgr.startLocalAudio(peerId)
         } catch (e: AudioInitException) {
@@ -398,8 +427,9 @@ class WebRTCPlugin : Plugin() {
         }
         Log.d("WebRTCAudio", "doStartLocalMedia: audio started for peerId=$peerId, hasVideo=$hasVideo")
 
-        if (hasVideo) {
-            mgr.startLocalVideo(peerId)
+        if (hasVideo && !mgr.startLocalVideo(peerId)) {
+            call.reject("Camera unavailable or still closing", "capture_failed")
+            return
         }
         call.resolve()
     }
@@ -408,6 +438,14 @@ class WebRTCPlugin : Plugin() {
     fun setAudioEnabled(call: PluginCall) {
         val enabled = call.getBoolean("enabled", true) ?: true
         manager?.setAudioEnabled(enabled)
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun releaseLocalCamera(call: PluginCall) {
+        val peerId = call.getString("peerId")
+        if (peerId.isNullOrEmpty()) { call.reject("Missing peerId"); return }
+        manager?.releaseCallCamera(peerId)
         call.resolve()
     }
 
@@ -495,6 +533,7 @@ class WebRTCPlugin : Plugin() {
     @PluginMethod
     fun dismissCallUI(call: PluginCall) {
         val callId = call.getString("callId")
+        callId?.let { com.forta.chat.plugins.calls.CallActivity.endCameraRequests(it) }
         // The call screen is process-wide like the service: a finalize that
         // reaches native after the next call's launchCallUI must not close that
         // call's screen (`redial5`, 2026-09-18: the conversation went on with
@@ -515,6 +554,19 @@ class WebRTCPlugin : Plugin() {
         com.forta.chat.plugins.calls.CallForegroundService.updateStatus(
             context, status, duration
         )
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun confirmLocalVideoState(call: PluginCall) {
+        val callId = call.getString("callId")
+        val requestId = call.getInt("requestId")
+        val muted = call.getBoolean("muted")
+        if (callId.isNullOrEmpty() || requestId == null || muted == null) {
+            call.reject("Missing camera toggle acknowledgement")
+            return
+        }
+        com.forta.chat.plugins.calls.CallActivity.confirmLocalVideoState(callId, requestId, muted)
         call.resolve()
     }
 
@@ -562,7 +614,10 @@ class WebRTCPlugin : Plugin() {
             call.resolve(JSObject().apply { put("skipped", true) })
             return
         }
-        manager?.closeAllPeerConnections()
+        // N1: when the call ended. A connection created after it — the next
+        // call's invite — stays up; see ReleaseScopePolicy.
+        manager?.closeAllPeerConnections(call.getLong("createdBefore"))
+        com.forta.chat.plugins.calls.CallActivity.markMediaConnected(false)
         call.resolve(JSObject().apply { put("skipped", false) })
     }
 
@@ -619,8 +674,13 @@ class WebRTCPlugin : Plugin() {
     }
 
     override fun handleOnDestroy() {
-        manager?.dispose()
-        manager = null
+        // Only this bridge's manager: an app relaunched while the old activity
+        // was still finishing loads the new plugin first, and clearing the
+        // shared slot left every later WebRTC call "Manager not initialized".
+        val own = ownManager
+        ownManager = null
+        own?.dispose()
+        if (manager === own) manager = null
         super.handleOnDestroy()
     }
 }

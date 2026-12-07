@@ -1,3 +1,4 @@
+import { matrixSenderId, storedEventSender } from "@/shared/lib/matrix/event-sender";
 import type { ChatDatabase, LocalMessage } from "./schema";
 import type { MessageRepository } from "./message-repository";
 import type { RoomRepository } from "./room-repository";
@@ -29,6 +30,7 @@ export interface ParsedMessage {
   eventId: string;
   roomId: string;
   senderId: string;
+  senderMatrixId?: string;
   content: string;
   timestamp: number;
   type: MessageType;
@@ -64,6 +66,8 @@ export interface ParsedReaction {
 
 /** A parsed edit event */
 export interface ParsedEdit {
+  /** Full sender of the Matrix replacement event, including its homeserver. */
+  senderMatrixId: string;
   targetEventId: string;
   newContent: string;
   editTs?: number;  // origin_server_ts of edit event — for out-of-order guard
@@ -299,7 +303,7 @@ export class EventWriter {
 
     // Apply stashed edits for newly inserted messages (outside the transaction)
     for (const item of items) {
-      if (item.parsed.eventId && this.pendingEdits.has(item.parsed.eventId)) {
+      if (item.parsed.eventId && this.pendingEdits.length) {
         await this.applyPendingEdit(item.parsed.eventId, item.roomId);
       }
       // Apply stashed poll votes/end for newly inserted poll.start messages
@@ -364,11 +368,8 @@ export class EventWriter {
       // synced to Dexie via bulkSyncRooms during room refresh cycles.
     });
 
+    if (parsed.eventId && this.pendingEdits.length) await this.applyPendingEdit(parsed.eventId, parsed.roomId);
     if (out.result === "inserted") {
-      // Apply any edit that arrived before the base message
-      if (parsed.eventId) {
-        await this.applyPendingEdit(parsed.eventId, parsed.roomId);
-      }
       // Apply any stashed poll votes/end that arrived before this poll.start
       if (parsed.eventId && parsed.type === MessageType.poll) {
         await this.applyPendingPollUpdates(parsed.eventId);
@@ -408,7 +409,7 @@ export class EventWriter {
 
     // Apply any stashed edits for messages that just landed
     for (const m of messages) {
-      if (m.eventId && this.pendingEdits.has(m.eventId)) {
+      if (m.eventId && this.pendingEdits.length) {
         await this.applyPendingEdit(m.eventId, m.roomId);
       }
       // Apply any stashed poll votes/end for poll.start messages
@@ -704,65 +705,89 @@ export class EventWriter {
   // Edits
   // ---------------------------------------------------------------------------
 
-  /** Edits whose base message hasn't arrived yet (keyed by target eventId) */
-  private pendingEdits = new Map<string, { roomId: string; edit: ParsedEdit; stashedAt: number }>();
-  private static readonly PENDING_EDIT_TTL_MS = 5 * 60_000; // 5 minutes
+  private pendingEdits: Array<{ roomId: string; edit: ParsedEdit; stashedAt: number }> = [];
+  private static readonly PENDING_EDIT_TTL_MS = 5 * 60_000;
   private static readonly PENDING_EDIT_MAX_SIZE = 200;
 
-  /** Apply an edit to a message in the local DB, updating room preview if needed */
-  async writeEdit(roomId: string, edit: ParsedEdit): Promise<void> {
-    const exists = await this.db.messages
-      .where("eventId")
-      .equals(edit.targetEventId)
-      .count();
+  private stashEdit(roomId: string, edit: ParsedEdit): void {
+    const now = Date.now();
+    const fresh = this.pendingEdits.filter((entry) => now - entry.stashedAt <= EventWriter.PENDING_EDIT_TTL_MS);
+    const same = fresh.find((entry) => entry.roomId === roomId
+      && entry.edit.targetEventId === edit.targetEventId && entry.edit.senderMatrixId === edit.senderMatrixId);
+    if (same && (same.edit.editTs ?? 0) > (edit.editTs ?? 0)) return;
+    this.pendingEdits = [...fresh.filter((entry) => entry !== same), { roomId, edit, stashedAt: now }]
+      .slice(-EventWriter.PENDING_EDIT_MAX_SIZE);
+  }
 
-    if (exists === 0) {
-      // Base message not in Dexie yet — stash for later
-      this.pendingEdits.set(edit.targetEventId, { roomId, edit, stashedAt: Date.now() });
-      this.evictStalePendingEdits();
-      return;
-    }
-
-    // Wrap edit + room preview in a single transaction to prevent races
-    await this.db.transaction("rw", [this.db.messages, this.db.rooms], async () => {
-      await this.messageRepo.editLocal(edit.targetEventId, edit.newContent, edit.editTs);
-
-      // Update room preview if the edited message is the last one shown
-      const room = await this.roomRepo.getRoom(roomId);
-      if (room?.lastMessageEventId === edit.targetEventId) {
-        await this.db.rooms.update(roomId, {
-          lastMessagePreview: edit.newContent,
-        });
+  /** Backfill author metadata alone when history skips decrypting an already cached original. */
+  async rememberOriginalSenders(
+    roomId: string,
+    originals: ReadonlyArray<{ localId: number; eventId: string; senderMatrixId: string }>,
+  ): Promise<void> {
+    await this.db.transaction("rw", this.db.messages, async () => {
+      const current = await this.db.messages.bulkGet(originals.map((original) => original.localId));
+      for (const [index, original] of originals.entries()) {
+        const row = current[index];
+        if (!row || row.roomId !== roomId || row.eventId !== original.eventId || row.senderMatrixId) continue;
+        const retained = storedEventSender(row.encryptedBody, original.eventId, roomId);
+        if (retained && retained !== original.senderMatrixId) continue;
+        await this.db.messages.update(original.localId, { senderMatrixId: original.senderMatrixId });
       }
     });
-
-    this.onChange?.(roomId);
+    for (const original of originals) await this.applyPendingEdit(original.eventId, roomId);
   }
 
-  /** Apply a stashed edit after its base message has been written */
+  /** Authorize and apply a replacement atomically. originalSender is from an independent
+   * copy of the base event in this room, never from the replacement's content. */
+  async writeEdit(roomId: string, edit: ParsedEdit, originalSender?: string): Promise<boolean> {
+    if (!matrixSenderId(edit.senderMatrixId)) return false;
+    const result = await this.db.transaction("rw", [this.db.messages, this.db.rooms], async () => {
+      const targets = await this.db.messages.where("eventId").equals(edit.targetEventId)
+        .filter((msg) => msg.roomId === roomId).limit(2).toArray();
+      if (targets.length > 1) return false;
+      const target = targets[0];
+      if (!target) {
+        this.stashEdit(roomId, edit);
+        // A verified original in this history page can be shown before its first DB insert.
+        return originalSender === edit.senderMatrixId ? "verified" : false;
+      }
+      const authors = [
+        target.senderMatrixId,
+        storedEventSender(target.encryptedBody, edit.targetEventId, roomId),
+        originalSender,
+      ].filter((id): id is string => id !== undefined);
+      if (!authors.length) {
+        this.stashEdit(roomId, edit);
+        return false;
+      }
+      if (!target.localId || !authors.every((id) => id === edit.senderMatrixId)) return false;
+      if (target.lastEditTs !== undefined && (edit.editTs ?? 0) < target.lastEditTs) return false;
+
+      await this.db.messages.update(target.localId, {
+        senderMatrixId: edit.senderMatrixId, content: edit.newContent, edited: true,
+        version: target.version + 1,
+        ...(edit.editTs !== undefined ? { lastEditTs: edit.editTs } : {}),
+      });
+      const room = await this.roomRepo.getRoom(roomId);
+      if (room?.lastMessageEventId === edit.targetEventId) {
+        await this.db.rooms.update(roomId, { lastMessagePreview: edit.newContent });
+      }
+      return true;
+    });
+    if (result === true) this.onChange?.(roomId);
+    return !!result;
+  }
+
+  /** Replay only the replacements for the original that has just been written. */
   async applyPendingEdit(eventId: string, roomId: string): Promise<void> {
-    const stashed = this.pendingEdits.get(eventId);
-    if (!stashed) return;
-    this.pendingEdits.delete(eventId);
-    await this.writeEdit(roomId, stashed.edit);
-  }
-
-  /** Evict stale or overflow entries from the pending edits buffer */
-  private evictStalePendingEdits(): void {
-    const now = Date.now();
-    for (const [key, entry] of this.pendingEdits) {
-      if (now - entry.stashedAt > EventWriter.PENDING_EDIT_TTL_MS) {
-        this.pendingEdits.delete(key);
-      }
-    }
-    // Hard cap: drop oldest entries if over limit
-    if (this.pendingEdits.size > EventWriter.PENDING_EDIT_MAX_SIZE) {
-      const sorted = [...this.pendingEdits.entries()]
-        .sort((a, b) => a[1].stashedAt - b[1].stashedAt);
-      const toRemove = sorted.slice(0, sorted.length - EventWriter.PENDING_EDIT_MAX_SIZE);
-      for (const [key] of toRemove) {
-        this.pendingEdits.delete(key);
-      }
+    if (!this.pendingEdits.length) return;
+    const matches = (entry: { roomId: string; edit: ParsedEdit }) =>
+      entry.roomId === roomId && entry.edit.targetEventId === eventId;
+    const pending = this.pendingEdits.filter(matches);
+    if (!pending.length) return;
+    this.pendingEdits = this.pendingEdits.filter((entry) => !matches(entry));
+    for (const entry of pending) {
+      if (Date.now() - entry.stashedAt <= EventWriter.PENDING_EDIT_TTL_MS) await this.writeEdit(roomId, entry.edit);
     }
   }
 
@@ -948,6 +973,7 @@ export class EventWriter {
       clientId: parsed.clientId ?? `srv_${parsed.eventId}`,
       roomId: parsed.roomId,
       senderId: parsed.senderId,
+      senderMatrixId: matrixSenderId(parsed.senderMatrixId),
       content: parsed.content,
       timestamp: parsed.timestamp,
       type: parsed.type,

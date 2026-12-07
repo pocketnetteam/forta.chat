@@ -70,6 +70,7 @@ import {
 import { connectMatrixWithRetry } from "../lib/connect-matrix-with-retry";
 import { runDeleteAccount, type DeleteAccountStep } from "../lib/delete-account";
 import { removePeertubeAccount } from "@/shared/lib/peertube/remove-peertube-account";
+import { logCatch } from "@/shared/lib/log-catch";
 import { armMatrixReconnect, onForeground } from "../lib/matrix-reconnect";
 import { createKeyPair } from "./key-pair";
 import { generateEncryptionKeys, clearEncryptionKeysCache } from "./encryption-keys";
@@ -549,7 +550,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
             });
           } catch (e) {
             console.error("[pcrypto] getUsersInfo error:", e);
-            return ids.map((id) => ({ id, keys: [] as string[] }));
+            throw e;
           }
         },
         isTetatetChat: (room: unknown) =>
@@ -593,6 +594,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
             console.warn("[auth] decryption key preload failed:", e);
           });
         },
+        () => matrixService.getUserId(),
       );
       chatStore.setChatDbKit(chatDbKit);
       useAiChatStore().setChatDbKit(chatDbKit);
@@ -658,7 +660,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
               import('@/shared/lib/push').then(({ pushService }) => {
                 pushService.syncRoomNamesToNative();
                 pushService.syncSenderNamesToNative();
-              }).catch(() => {});
+              }).catch(logCatch("[auth] Native push name sync"));
             }
             // After recovering from sync error — force full room refresh to catch missed events
             if (wasDisconnected && state === "SYNCING") {
@@ -725,7 +727,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
                 // getusersinfo() only skips its *own* forceUpdate flag, so a
                 // genuinely new member's keys are still fetched.
                 const roomCrypto = pcrypto.value?.rooms[roomId];
-                (roomCrypto ? roomCrypto.prepare().catch(() => {}) : Promise.resolve())
+                (roomCrypto ? roomCrypto.prepare().catch(logCatch("[auth] Room crypto prepare")) : Promise.resolve())
                   .then(() => chatStore.checkPeerKeys(roomId))
                   .catch(() => { /* best-effort */ });
               }
@@ -784,7 +786,9 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
           try {
             const callService = useCallService();
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            callService.handleIncomingCall(call as any);
+            callService.handleIncomingCall(call as any).catch((err: unknown) => {
+              console.error("[auth] Failed to handle incoming call:", err);
+            });
           } catch (err) {
             console.error("[auth] Failed to handle incoming call:", err);
             try { (call as any).reject?.(); } catch { /* ignore */ }
@@ -922,7 +926,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
           appInitializer.getBlockHeight().then((height) => {
             noteBlockHeight(height);
             if (height > 0) pcrypto.value!.setBlock({ height });
-          }).catch(() => {});
+          }).catch(() => { /* offline is normal here; the next interval tick retries */ });
         }, 60_000);
 
         // Best-effort blockchain WS — speeds up wallet refresh, registration
@@ -1176,8 +1180,8 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
             import("@capacitor/app").then(({ App: CapApp }) => {
               CapApp.addListener("appStateChange", ({ isActive }) => {
                 backgroundSyncManager.setAppState(isActive);
-              }).then(handle => { _appStateHandle = handle; }).catch(() => {});
-            }).catch(() => {});
+              }).then(handle => { _appStateHandle = handle; }).catch(logCatch("[auth] App state listener"));
+            }).catch(logCatch("[auth] Capacitor App import"));
           }
         }
 
@@ -1354,6 +1358,12 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
    *  Skips if registration is already in progress (register() handles it). */
   const verifyAndRepublishKeys = async () => {
     if (!address.value || !privateKey.value) return;
+    // The account this check is for. Read again after every await: an account
+    // switch between them published A's profile under B's address and keys
+    // (review 2026-10-08, H2).
+    const subjectAddress = address.value;
+    const subjectKey = privateKey.value;
+    const accountChanged = () => address.value !== subjectAddress || privateKey.value !== subjectKey;
 
     // Don't interfere with active registration — register() manages its own poll
     if (registrationPending.value || pendingRegProfile.value) {
@@ -1362,7 +1372,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
     }
 
     // Step 1: Quick check via local SDK cache.
-    const userData = appInitializer.getUserData(address.value);
+    const userData = appInitializer.getUserData(subjectAddress);
     const cachedKeyCount = countCachedKeys(userData);
 
     // Step 2: Cache may be stale/empty after login — verify via fresh SDK
@@ -1372,12 +1382,13 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
     if (cachedKeyCount < REQUIRED_ENCRYPTION_KEYS) {
       console.log("[auth] Cache shows", cachedKeyCount, "keys, verifying via RPC...");
       try {
-        const rawProfiles = await appInitializer.loadUsersInfoRaw([address.value]);
+        const rawProfiles = await appInitializer.loadUsersInfoRaw([subjectAddress]);
         blockchainKeyCount = countPublishedKeys(rawProfiles[0]);
       } catch (e) {
         console.warn("[auth] RPC key check failed, skipping re-publish:", e);
         blockchainCheckFailed = true;
       }
+      if (accountChanged()) return;
     }
 
     // checkUnspents only affects the republish-vs-needs-funds split; query it
@@ -1388,8 +1399,9 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
       !blockchainCheckFailed &&
       (blockchainKeyCount ?? 0) < REQUIRED_ENCRYPTION_KEYS;
     const hasUnspents = mayNeedRepublish
-      ? await appInitializer.checkUnspents(address.value)
+      ? await appInitializer.checkUnspents(subjectAddress)
       : false;
+    if (accountChanged()) return;
 
     const action = resolveKeyRepublishAction({
       cachedKeyCount,
@@ -1424,14 +1436,14 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
       case "republish": {
         likelyBastyonUser.value = true;
         interopLog("auth", "existing account missing Forta keys — re-publishing in background, likely Bastyon-registered");
-        const encPublicKeys = generateEncryptionKeys(privateKey.value).map(k => k.public);
+        const encPublicKeys = generateEncryptionKeys(subjectKey).map(k => k.public);
         const profile = {
           name: userData?.name ?? "",
           language: userData?.language ?? "en",
           about: userData?.about ?? "",
         };
         const image = userData?.image ?? "";
-        const republishAddress = address.value;
+        const republishAddress = subjectAddress;
         // Fire-and-forget: the broadcast is a blockchain round-trip that must
         // not add latency to login. It can no longer hang the UI (never flips
         // registrationPending) and failure is non-fatal — login proceeds either
@@ -1439,6 +1451,11 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
         void (async () => {
           try {
             await appInitializer.syncNodeTime();
+            // The broadcast signs with the signed-in account's key.
+            if (accountChanged()) {
+              console.warn("[auth] Background key re-publish dropped: the account changed");
+              return;
+            }
             await appInitializer.registerUserProfile(republishAddress, profile, encPublicKeys, image);
             console.log("[auth] Encryption keys re-published in background (existing-account login)");
           } catch (e) {
@@ -1613,7 +1630,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
     // Releases local-ai's native runtime contexts (not the account's AI-chat
     // history — that lives in Dexie and is wiped by deleteChatDb() below,
     // roadmap 2.4/7.2). Never throws; no-op if no client was ever created.
-    useLocalAiStore().releaseRuntime().catch(() => {});
+    useLocalAiStore().releaseRuntime().catch(() => { /* releaseRuntime never throws; guard only */ });
 
     // ── 1.5. Stop best-effort blockchain WS BEFORE Matrix teardown so its
     //         handlers can't try to refresh torn-down stores. ──
@@ -1678,7 +1695,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
     // torn down. Otherwise the Filesystem entries leak to disk under the
     // new user's session.
     await clearMediaCache();
-    await deleteChatDb().catch(() => {});
+    await deleteChatDb().catch(logCatch("[auth] Logout: delete chat DB"));
 
     // ── 6. Delete legacy IndexedDB cache ──
     deleteLegacyCache();
@@ -2592,7 +2609,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
       // Release the outgoing account's local-ai runtime before the incoming
       // account's ensureClient() opens a new per-account SQLite database —
       // otherwise both accounts' contexts could be live at once (plan §4.2).
-      await useLocalAiStore().releaseRuntime().catch(() => {});
+      await useLocalAiStore().releaseRuntime().catch(() => { /* releaseRuntime never throws; guard only */ });
       // Stop blockchain WS before Matrix so its handlers can't fire against
       // torn-down stores; initMatrix() below will re-start it for the new account.
       try { blockchainWs.stop(); } catch { /* ignore */ }

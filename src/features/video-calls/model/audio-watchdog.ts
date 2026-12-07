@@ -2,10 +2,13 @@ import { App as CapApp } from "@capacitor/app";
 import { isIOS, isNative } from "@/shared/lib/platform";
 import { nativeCallBridge } from "@/shared/lib/native-calls";
 import {
-  IOSCallAudio,
+  IOSCallAudio, type IOSInterruption,
   isRecentCallKitRelease,
 } from "@/shared/lib/native-calls/native-call-bridge.ios";
 import { useCallStore } from "@/entities/call";
+import { interruptedPlayoutGeneration, observePassiveCameraRoute, ownsIOSOutgoingRouting } from "./ios-outgoing-audio-routing";
+import { confirmFreshCamera, expectsCamera, expectsMicrophone } from "./ios-camera-handoff";
+import { confirmInitialMicrophone } from "./ios-microphone-handoff";
 
 /**
  * App-resume audio watchdog. Detects when the device is stuck in
@@ -27,6 +30,62 @@ import { useCallStore } from "@/entities/call";
 
 let listenerAttached = false;
 let interruptionListenerAttached = false;
+
+let interruptionSequence = 0;
+
+async function onInterruption(data?: IOSInterruption): Promise<void> {
+  try {
+    const store = useCallStore();
+    const call = store.matrixCall;
+    const id = call?.callId ?? store.activeCall?.callId;
+    if (!id) return;
+    let stillInterrupted = () => true;
+    if (data?.outgoingGeneration !== undefined) {
+      const generation = data.outgoingGeneration;
+      if (!call || !ownsIOSOutgoingRouting(call, generation)) return;
+      const confirmed = await IOSCallAudio.confirmOutgoingInterruption({ generation });
+      if (!confirmed.active || store.matrixCall !== call || !ownsIOSOutgoingRouting(call, generation)) return;
+      if (confirmed.microphoneLost) {
+        // A user-muted mic alone is expected. An OS-muted camera together with
+        // the actual peer audio sink pausing is independent evidence of loss.
+        stillInterrupted = () => expectsMicrophone(call) || (confirmed.cameraMuted === true && call.isMicrophoneMuted() && expectsCamera(call)
+          && !call.isRemoteOnHold() && !call.isLocalOnHold() && interruptedPlayoutGeneration(call) === generation);
+        if (!stillInterrupted()) return;
+      }
+    } else if (data?.cameraGeneration !== undefined) {
+      if (!call || !ownsIOSOutgoingRouting(call, data.cameraGeneration)) return;
+    } else if (isRecentCallKitRelease()) return;
+    const sequence = ++interruptionSequence;
+    const scope = data?.outgoingGeneration ?? data?.cameraGeneration;
+    const isCurrent = () => sequence === interruptionSequence && store.matrixCall === call && stillInterrupted()
+      && (scope === undefined || (call && ownsIOSOutgoingRouting(call, scope)))
+      && (store.activeCall?.callId ?? store.matrixCall?.callId) === id && call?.state !== "ended";
+    if (data?.cameraGeneration !== undefined) {
+      const generation = data.cameraGeneration;
+      const receipt = data.cameraReceipt;
+      if (call && receipt !== undefined && store.activeCall?.direction === "outgoing" &&
+        await confirmFreshCamera(call, isCurrent, async () => (await IOSCallAudio.confirmCameraHandoff({ generation, receipt })).active)) {
+        observePassiveCameraRoute(call, generation);
+        return;
+      }
+    } else if (data?.mayBeCaptureHandoff === true && store.activeCall?.direction === "outgoing" && call
+      && await confirmInitialMicrophone(call, isCurrent)) return;
+    if (!isCurrent()) return;
+
+    const { useCallService } = await import("@/features/video-calls/model/call-service");
+    if (!isCurrent()) return;
+    console.warn("[audio-watchdog] AVAudioSession interruption began → hanging up active call");
+    useCallService().hangup();
+  } catch (e) {
+    console.warn("[audio-watchdog] interruption handler failed:", e);
+  }
+}
+
+export function onIOSPeerAudioPaused(): void {
+  const call = useCallStore().matrixCall;
+  const generation = call && interruptedPlayoutGeneration(call);
+  if (typeof generation === "number") void onInterruption({ outgoingGeneration: generation });
+}
 
 export async function setupAudioWatchdog(): Promise<void> {
   if (listenerAttached) return;
@@ -108,36 +167,7 @@ export async function setupAudioWatchdog(): Promise<void> {
   if (isIOS && !interruptionListenerAttached) {
     interruptionListenerAttached = true;
     try {
-      await IOSCallAudio.addListener("audioInterruptionBegan", () => {
-        try {
-          const callStore = useCallStore();
-          if (!callStore.activeCall && !callStore.matrixCall) return;
-          // The adapter ends the CallKit record right after the answer to
-          // hand the audio hardware to WebKit; CallKit then deactivates the
-          // session it had activated, and that arrives here as an
-          // interruption. It is our own doing, not a phone call.
-          if (isRecentCallKitRelease()) {
-            console.log("[audio-watchdog] interruption follows our CallKit release — ignoring");
-            return;
-          }
-          console.warn(
-            "[audio-watchdog] AVAudioSession interruption began → hanging up active call",
-          );
-          // Use the call-service's hangup path so the teardown ordering
-          // (stopAudioRouting → reportCallEnded → peer disconnect)
-          // matches the user-driven hangup case. Dynamic-import to keep
-          // the audio-watchdog free of the heavy WebRTC graph at load
-          // time. `useCallService()` is a factory — call it inside the
-          // .then to grab the live service instance, then invoke hangup.
-          void import("@/features/video-calls/model/call-service")
-            .then(({ useCallService }) => useCallService().hangup())
-            .catch((e) => {
-              console.warn("[audio-watchdog] call-service import failed:", e);
-            });
-        } catch (e) {
-          console.warn("[audio-watchdog] interruption handler failed:", e);
-        }
-      });
+      await IOSCallAudio.addListener("audioInterruptionBegan", onInterruption);
     } catch (e) {
       // IOSCallAudio may not be registered (e.g. plugin not yet built
       // in a dev session); that's a v1 deployment issue, not a runtime
