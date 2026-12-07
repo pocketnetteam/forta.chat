@@ -13,7 +13,7 @@ const screens = [{ name: "Screen 1", id: "screen:1:0" }, { name: "Screen 2", id:
 
 // Boot the real main process against inert OS adapters so the suite exercises
 // the handlers registered on the window's Electron session.
-async function setup(devUrl?: string, packaged = !devUrl) {
+async function setup(devUrl?: string, packaged = !devUrl, platform = "linux") {
   const url = (!packaged && devUrl) || entry;
   const frame = { url, detached: false };
   const session = {
@@ -25,18 +25,20 @@ async function setup(devUrl?: string, packaged = !devUrl) {
     mainFrame: frame, getURL: () => frame.url, session, isDestroyed: () => false,
     setWindowOpenHandler: vi.fn(), openDevTools: vi.fn(),
   });
-  const win = Object.assign(new EventEmitter(), { webContents, isDestroyed: () => false, loadURL: vi.fn() });
+  const win = Object.assign(new EventEmitter(), { webContents, isDestroyed: () => false, loadURL: vi.fn(),
+    isMinimized: () => true, restore: vi.fn(), show: vi.fn(), focus: vi.fn() });
   const getSources = vi.fn(async () => screens);
   const showMessageBox = vi.fn(async () => ({ response: 2 }));
   const app = Object.assign(new EventEmitter(), {
     requestSingleInstanceLock: () => true, whenReady: () => Promise.resolve(),
-    setLoginItemSettings: vi.fn(), getLocale: () => "en-US", isPackaged: packaged,
+    setLoginItemSettings: vi.fn(), getLocale: () => "en-US", isPackaged: packaged, focus: vi.fn(),
   });
+  const ipc = new EventEmitter();
   const modules: Record<string, unknown> = {
     electron: {
       app, BrowserWindow: function () { return win; },
       protocol: { handle: vi.fn(), registerSchemesAsPrivileged: vi.fn() },
-      ipcMain: { on: vi.fn(), handle: vi.fn() }, desktopCapturer: { getSources },
+      ipcMain: Object.assign(ipc, { handle: vi.fn() }), desktopCapturer: { getSources },
       dialog: { showMessageBox },
     },
     "electron-squirrel-startup": false,
@@ -48,7 +50,7 @@ async function setup(devUrl?: string, packaged = !devUrl) {
   };
   runInNewContext(readFileSync(main, "utf8"), {
     require: (id: string) => Object.hasOwn(modules, id) ? modules[id] : requireMain(id),
-    process: { argv: [], env: { VITE_DEV_SERVER_URL: devUrl }, platform: "linux" },
+    process: { argv: [], env: { VITE_DEV_SERVER_URL: devUrl }, platform },
     __dirname: dirname(main), console, URL,
   }, { filename: main });
   await Promise.resolve();
@@ -68,7 +70,7 @@ async function setup(devUrl?: string, packaged = !devUrl) {
     permission(sender, kind, answer, details);
     return answer.mock.calls[0][0];
   };
-  return { win, frame, capture, invokeCapture, allowed, options, getSources, showMessageBox, webContents };
+  return { app, ipc, win, frame, capture, invokeCapture, allowed, options, getSources, showMessageBox, webContents };
 }
 
 describe("Electron call screen sharing", () => {
@@ -157,5 +159,49 @@ describe("Electron call screen sharing", () => {
     expect(allowed("media", {}, webContents, "check", "https://example.invalid")).toBe(false);
     frame.url = "https://example.invalid";
     expect(allowed("display-capture")).toBe(false);
+  });
+});
+
+describe("Electron incoming call activation", () => {
+  it.each([
+    ["darwin", "incoming-call", true],
+    ["darwin", undefined, false],
+    ["darwin", { steal: true }, false],
+    ["win32", "incoming-call", false],
+    ["linux", "incoming-call", false],
+  ] as const)("platform %s, reason %j", async (platform, reason, activate) => {
+    const { app, ipc, win, webContents, frame } = await setup(undefined, true, platform);
+    frame.url += "#/chat/room";
+    ipc.emit("win:show", { sender: webContents, senderFrame: frame }, reason);
+    expect(win.restore).toHaveBeenCalledOnce();
+    expect(win.show).toHaveBeenCalledOnce();
+    expect(win.focus).toHaveBeenCalledOnce();
+    expect(app.focus).toHaveBeenCalledTimes(activate ? 1 : 0);
+    if (activate) expect(app.focus).toHaveBeenCalledWith({ steal: true });
+  });
+
+  it("only lets the application's main document request macOS activation", async () => {
+    const { app, ipc, webContents, frame } = await setup(undefined, true, "darwin");
+    const show = (sender: unknown, senderFrame: unknown) =>
+      ipc.emit("win:show", { sender, senderFrame }, "incoming-call");
+    show({}, frame);
+    show(webContents, { ...frame });
+    frame.url = "https://example.org/";
+    show(webContents, frame);
+    expect(app.focus).not.toHaveBeenCalled();
+  });
+
+  it("passes the call reason across the isolated preload bridge", () => {
+    const exposed = vi.fn();
+    const send = vi.fn();
+    runInNewContext(readFileSync(new URL("../../../../electron/preload.cjs", import.meta.url), "utf8"), {
+      require: () => ({ contextBridge: { exposeInMainWorld: exposed }, ipcRenderer: { send } }),
+      process: { platform: "darwin" },
+    });
+    const api = exposed.mock.calls.find(([key]) => key === "electronAPI")![1];
+    api.show("incoming-call");
+    api.show();
+    api.show({ steal: true });
+    expect(send.mock.calls).toEqual([["win:show", "incoming-call"], ["win:show"], ["win:show"]]);
   });
 });

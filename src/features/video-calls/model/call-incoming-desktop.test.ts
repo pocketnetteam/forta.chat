@@ -51,6 +51,7 @@ describe('desktop incoming call window', () => {
     await handleIncomingCall(call);
     expect(mockSetActiveCall).toHaveBeenCalledTimes(1);
     expect(show).toHaveBeenCalledTimes(1);
+    expect(show).toHaveBeenCalledWith("incoming-call");
   });
 
   it.each(['disabled', 'expired', 'busy'] as const)('does not reveal a window for a %s invite', async (reason) => {
