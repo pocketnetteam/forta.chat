@@ -135,6 +135,7 @@ export function initChatDb(
   onChange?: (roomId: string) => void,
   fetchPreviewFn?: (url: string) => Promise<import("@/entities/chat/model/types").LinkPreview | null>,
   preloadKeysFn?: (addresses: string[]) => void,
+  getMatrixUserId?: () => string | null,
 ): ChatDbKit {
   // If same user, return existing kit
   if (currentKit && currentUserId === userId) {
@@ -150,7 +151,7 @@ export function initChatDb(
   }
 
   const db = new ChatDatabase(userId);
-  const messages = new MessageRepository(db);
+  const messages = new MessageRepository(db, getMatrixUserId ? { address: userId, getMatrixId: getMatrixUserId } : undefined);
   const rooms = new RoomRepository(db);
   const channels = new ChannelRepository(db);
   const users = new UserRepository(db);

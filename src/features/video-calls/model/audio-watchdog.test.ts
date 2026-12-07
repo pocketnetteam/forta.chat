@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, type Mock } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from "vitest";
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -41,9 +41,14 @@ vi.mock("@/shared/lib/native-calls", () => ({
   },
 }));
 
-let iosInterruptionHandler: (() => void) | null = null;
+type NativeBegan = (data?: import('@/shared/lib/native-calls/native-call-bridge.ios').IOSInterruption) => Promise<void>;
+const mockCameraHandoff = vi.fn();
+const mockCaptureCheck = vi.fn();
+const mockBeginRouting = vi.fn().mockResolvedValue({ deferred: true });
+const mockConfirmInterruption = vi.fn();
+let iosInterruptionHandler: NativeBegan | null = null;
 const mockIOSCallAudioAddListener: Mock = vi.fn(
-  async (event: string, handler: () => void) => {
+  async (event: string, handler: NativeBegan) => {
     if (event === "audioInterruptionBegan") {
       iosInterruptionHandler = handler;
     }
@@ -54,6 +59,11 @@ const mockIOSCallAudioAddListener: Mock = vi.fn(
 vi.mock("@/shared/lib/native-calls/native-call-bridge.ios", () => ({
   IOSCallAudio: {
     addListener: mockIOSCallAudioAddListener,
+    checkMicrophoneHandoff: mockCaptureCheck,
+    confirmCameraHandoff: mockCameraHandoff,
+    beginOutgoingRouting: mockBeginRouting,
+    cancelOutgoingRouting: vi.fn().mockResolvedValue(undefined),
+    confirmOutgoingInterruption: mockConfirmInterruption,
   },
   // No CallKit release in these cases: every interruption here is a real
   // phone call taking the session, so the watchdog must hang up.
@@ -393,6 +403,211 @@ describe("setupAudioWatchdog — iOS AVAudioSession interruption (Step 6 Task 6)
     await setupAudioWatchdog();
     await setupAudioWatchdog();
     expect(mockIOSCallAudioAddListener).toHaveBeenCalledTimes(1);
+  });
+
+  describe("the outgoing WebKit microphone activation on iOS 17.3", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      mockCaptureCheck.mockReset().mockResolvedValue({ active: true });
+    });
+    afterEach(() => vi.useRealTimers());
+
+    async function place() {
+      const track: { readyState: MediaStreamTrackState; muted: boolean; enabled: boolean } = { readyState: "live", muted: false, enabled: true };
+      const stream = { getAudioTracks: () => [track] };
+      const call = { state: "wait_local_media", callId: "outgoing", localUsermediaStream: undefined as typeof stream | undefined };
+      mockCallStore.matrixCall = call;
+      mockCallStore.activeCall = { callId: call.callId, direction: "outgoing" };
+      const mod = await reload();
+      await mod.setupAudioWatchdog();
+      const { noteOutgoingMicrophone } = await import("./ios-microphone-handoff");
+      const feed = (published = true) => {
+        if (published) call.localUsermediaStream = stream;
+        noteOutgoingMicrophone(call, stream);
+      };
+      return { call, track, feed, began: () => iosInterruptionHandler!({ mayBeCaptureHandoff: true }) };
+    }
+
+    it.each(["capture first", "interruption first"])("preserves the call for a paired, healthy startup (%s)", async (order) => {
+      const { call, feed, began } = await place();
+      if (order === "capture first") {
+        feed();
+        call.state = "connected";
+        await vi.advanceTimersByTimeAsync(48);
+        began();
+      } else {
+        began();
+        await vi.advanceTimersByTimeAsync(60);
+        feed();
+      }
+      await vi.advanceTimersByTimeAsync(700);
+      expect(mockCallServiceHangup).not.toHaveBeenCalled();
+      expect(mockCaptureCheck).toHaveBeenCalledOnce();
+      began();
+      await vi.advanceTimersByTimeAsync(700);
+      expect(mockCallServiceHangup).toHaveBeenCalledOnce();
+    });
+
+    it.each(["muted", "ended", "replaced track", "no capture", "system interruption", "no native reply"])("ends the same call on %s", async (cause) => {
+      const { call, track, feed, began } = await place();
+      if (cause !== "no capture") feed();
+      began();
+      if (cause === "muted") track.muted = true;
+      if (cause === "ended") track.readyState = "ended";
+      if (cause === "replaced track") call.localUsermediaStream = { getAudioTracks: () => [{ ...track }] };
+      if (cause === "system interruption") mockCaptureCheck.mockResolvedValue({ active: false });
+      if (cause === "no native reply") mockCaptureCheck.mockReturnValue(new Promise(() => {}));
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(mockCallServiceHangup).toHaveBeenCalledOnce();
+    });
+
+    it("preserves the captured microphone while crypto or TURN still delays feed publication", async () => {
+      const { feed, began } = await place();
+      feed(false);
+      began();
+      await vi.advanceTimersByTimeAsync(800);
+      expect(mockCaptureCheck).toHaveBeenCalledOnce();
+      expect(mockCallServiceHangup).not.toHaveBeenCalled();
+    });
+
+    it("expires the first capture without treating a subsequent feeds change as another startup", async () => {
+      const { call, feed, began } = await place();
+      feed();
+      await vi.advanceTimersByTimeAsync(5000);
+      call.state = "connected";
+      feed();
+      began();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(mockCallServiceHangup).toHaveBeenCalledOnce();
+      expect(mockCaptureCheck).not.toHaveBeenCalled();
+    });
+
+    it("does not end a replacement instance even if it reuses the call ID", async () => {
+      const { call, began } = await place();
+      began();
+      mockCallStore.matrixCall = { ...call };
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(mockCallServiceHangup).not.toHaveBeenCalled();
+    });
+
+    it("a second interruption wins while the first is being checked", async () => {
+      const { feed, began } = await place();
+      feed();
+      began();
+      await vi.advanceTimersByTimeAsync(15);
+      began();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mockCallServiceHangup).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(mockCallServiceHangup).toHaveBeenCalledOnce();
+    });
+
+    it("does not end a call that already ended while native was checking", async () => {
+      const { call, feed, began } = await place();
+      let finish!: (data: { active: boolean }) => void;
+      mockCaptureCheck.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+      feed();
+      began();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(mockCaptureCheck).toHaveBeenCalledOnce();
+      call.state = "ended";
+      finish({ active: false });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(mockCallServiceHangup).not.toHaveBeenCalled();
+    });
+
+    it("handles incoming interruptions without consuming an outgoing capture", async () => {
+      const { call, feed, began } = await place();
+      mockCallStore.activeCall = { callId: call.callId, direction: "incoming" };
+      feed();
+      began();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mockCallServiceHangup).toHaveBeenCalledOnce();
+      expect(mockCaptureCheck).not.toHaveBeenCalled();
+    });
+
+    it.each(["current", "ended elsewhere", "replacement", "failed snapshot"])("checks an external system call against the pending generation (%s)", async scenario => {
+      const { call } = await place();
+      const { prepareIOSOutgoingRouting } = await import("./ios-outgoing-audio-routing");
+      prepareIOSOutgoingRouting(call, "voice");
+      const { generation } = mockBeginRouting.mock.lastCall![0];
+      if (scenario === "failed snapshot") mockConfirmInterruption.mockRejectedValueOnce(new Error("bridge unavailable"));
+      else mockConfirmInterruption.mockResolvedValueOnce({ active: scenario !== "ended elsewhere" });
+      iosInterruptionHandler!({ outgoingGeneration: generation });
+      if (scenario === "replacement") mockCallStore.matrixCall = { ...call };
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mockCallServiceHangup).toHaveBeenCalledTimes(scenario === "current" ? 1 : 0);
+    });
+
+    it("honours an explicit system interruption immediately during capture", async () => {
+      const { feed } = await place();
+      feed();
+      iosInterruptionHandler!({ mayBeCaptureHandoff: false });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(mockCallServiceHangup).toHaveBeenCalledOnce();
+      expect(mockCaptureCheck).not.toHaveBeenCalled();
+    });
+  });
+
+  it("keeps the original call on a paired camera activation and prioritizes later independent CX despite deliberate mute", async () => {
+    const { setupAudioWatchdog, onIOSPeerAudioPaused } = await reload();
+    const { beginCameraCommand } = await import("./ios-camera-handoff");
+    const { prepareIOSOutgoingRouting, observeRemotePlayout } = await import("./ios-outgoing-audio-routing");
+    const mic = { readyState: 'live', enabled: true, muted: false, kind: 'audio' } as MediaStreamTrack;
+    const camera = { ...mic, kind: 'video' } as MediaStreamTrack;
+    const senders = [mic, camera].map(track => ({ track }));
+    const remote = { getAudioTracks: () => [mic] } as unknown as MediaStream;
+    const sink = { muted: false, paused: false, isConnected: true, currentTime: 0, volume: 1, srcObject: remote };
+    const call = {
+      state: 'connected', callId: 'live', peerConn: { getSenders: () => senders },
+      remoteUsermediaStream: remote,
+      localUsermediaStream: { getAudioTracks: () => [mic], getVideoTracks: () => [camera] },
+      isMicrophoneMuted: vi.fn(() => false), isLocalVideoMuted: vi.fn(() => false), isRemoteOnHold: vi.fn(() => false), isLocalOnHold: () => false,
+    };
+    mockCallStore.matrixCall = call;
+    mockCallStore.activeCall = { callId: call.callId, direction: 'outgoing' };
+    await setupAudioWatchdog();
+    prepareIOSOutgoingRouting(call, 'voice');
+    const { generation } = mockBeginRouting.mock.lastCall![0];
+    observeRemotePlayout(call, sink as unknown as HTMLMediaElement, 'playing');
+    sink.currentTime = 0.3;
+    observeRemotePlayout(call, sink as unknown as HTMLMediaElement, 'timeupdate');
+    mockCameraHandoff.mockResolvedValueOnce({ active: true });
+    beginCameraCommand(call as unknown as import('matrix-js-sdk-bastyon/lib/webrtc/call').MatrixCall)(camera, mic);
+    await iosInterruptionHandler!({ cameraGeneration: generation, cameraReceipt: 1 });
+    expect(mockCameraHandoff).toHaveBeenCalledWith({ generation, receipt: 1 });
+    expect(mockCallServiceHangup).not.toHaveBeenCalled();
+
+    call.isMicrophoneMuted.mockReturnValue(true);
+    mockConfirmInterruption.mockResolvedValueOnce({ active: true, microphoneLost: true });
+    await iosInterruptionHandler!({ outgoingGeneration: generation });
+    expect(mockCallServiceHangup).not.toHaveBeenCalled();
+    mockConfirmInterruption.mockResolvedValueOnce({ active: true });
+    await iosInterruptionHandler!({ outgoingGeneration: generation });
+    expect(mockCallServiceHangup).toHaveBeenCalledOnce();
+
+    sink.paused = true;
+    call.isRemoteOnHold.mockReturnValue(true);
+    mockConfirmInterruption.mockResolvedValueOnce({ active: true, microphoneLost: true, cameraMuted: true });
+    await iosInterruptionHandler!({ outgoingGeneration: generation });
+    expect(mockCallServiceHangup).toHaveBeenCalledTimes(1);
+    call.isRemoteOnHold.mockReturnValue(false);
+    call.isLocalVideoMuted.mockReturnValue(true);
+    mockConfirmInterruption.mockResolvedValueOnce({ active: true, microphoneLost: true, cameraMuted: true });
+    await iosInterruptionHandler!({ outgoingGeneration: generation });
+    expect(mockCallServiceHangup).toHaveBeenCalledTimes(1);
+    call.isLocalVideoMuted.mockReturnValue(false);
+    mockConfirmInterruption.mockResolvedValueOnce({ active: true, microphoneLost: true, cameraMuted: true });
+    onIOSPeerAudioPaused();
+    await vi.waitFor(() => expect(mockCallServiceHangup).toHaveBeenCalledTimes(2));
+    call.isMicrophoneMuted.mockReturnValue(false);
+    mockConfirmInterruption.mockResolvedValueOnce({ active: true, microphoneLost: true });
+    await iosInterruptionHandler!({ outgoingGeneration: generation });
+    expect(mockCallServiceHangup).toHaveBeenCalledTimes(3);
+    mockCallStore.matrixCall = { ...call };
+    await iosInterruptionHandler!({ cameraGeneration: generation, cameraReceipt: 2 });
+    await iosInterruptionHandler!({ outgoingGeneration: generation });
+    expect(mockCallServiceHangup).toHaveBeenCalledTimes(3);
   });
 
   it("does NOT throw if IOSCallAudio.addListener fails (plugin not registered in dev / older builds)", async () => {

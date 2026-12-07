@@ -94,6 +94,9 @@ describe('pushService.unregisterForLogout', () => {
 
   it('deletes the Android pusher and the FCM token, after telling native to drop pushes', async () => {
     const { svc, internals } = await loadService();
+    const removeRegistration = vi.fn();
+    PushNotifications.addListener.mockResolvedValue({ remove: removeRegistration });
+    await svc.init({ setPusher: vi.fn() });
     const client = signedIn(internals);
 
     await svc.unregisterForLogout();
@@ -102,7 +105,7 @@ describe('pushService.unregisterForLogout', () => {
       expect.objectContaining({ pushkey: 'fcm-token', app_id: 'fortaandroid', kind: null }),
     );
     expect(PushNotifications.unregister).toHaveBeenCalledOnce();
-    expect(PushNotifications.removeAllListeners).toHaveBeenCalled();
+    expect(removeRegistration).toHaveBeenCalled();
     expect(PushData.markLoggedOut.mock.invocationCallOrder[0]).toBeLessThan(
       client.setPusher.mock.invocationCallOrder[0],
     );
@@ -214,6 +217,18 @@ describe('pushService.unregisterForLogout', () => {
       finishDelete();
       await init;
       expect(PushNotifications.register).toHaveBeenCalledOnce();
+      expect(PushData.markLoggedOut.mock.invocationCallOrder[0]).toBeLessThan(
+        PushData.markSessionActive.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('ignores a delayed signed-out launch callback after login has started', async () => {
+      const { svc } = await loadService();
+      await svc.init({ setPusher: vi.fn() });
+      svc.settleSignedOutLaunch();
+      await Promise.resolve();
+      expect(PushData.markLoggedOut).not.toHaveBeenCalled();
+      expect(PushNotifications.unregister).not.toHaveBeenCalled();
     });
   });
 });

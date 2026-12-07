@@ -68,7 +68,8 @@ function makeClient(rules: unknown[]): Client {
 
 async function ensure(client: Client): Promise<void> {
   const mod = await import('./push-service');
-  const svc = mod.pushService as unknown as { ensureCallHangupPushRule: (c: Client) => Promise<void> };
+  const svc = mod.pushService as unknown as { matrixClient: Client; ensureCallHangupPushRule: (c: Client) => Promise<void> };
+  svc.matrixClient = client;
   return svc.ensureCallHangupPushRule(client);
 }
 
@@ -133,4 +134,81 @@ describe('PushService registration', () => {
     expect(client.addPushRule.mock.calls.map((c) => c[2])).toEqual(['com.forta.call.hangup', 'com.forta.call.select_answer']);
     expect(client.setPusher.mock.invocationCallOrder[0]).toBeLessThan(client.addPushRule.mock.invocationCallOrder[0]);
   });
+
+  // C04 (calls review 2026-10-04): a token event can reach the listener of the
+  // account that was signed in before; it must not set that account's pusher.
+  it('sets nothing for the previous account when its listener gets a token after a switch', async () => {
+    const mod = await import('./push-service');
+    const previous = makeClient([RULES_WITHOUT]);
+    const current = makeClient([RULES_WITHOUT]);
+    await mod.pushService.init(previous);
+    const staleListener = listeners.registration;
+    await mod.pushService.init(current);
+    await staleListener({ value: 'token-previous' });
+    expect(previous.setPusher).not.toHaveBeenCalled();
+    expect(previous.addPushRule).not.toHaveBeenCalled();
+  });
+
+  it('keeps the active registration listener when a previous permission check finishes late', async () => {
+    const { PushNotifications } = await import('@capacitor/push-notifications');
+    const { pushService } = await import('./push-service');
+    let release!: () => void;
+    vi.mocked(PushNotifications.checkPermissions).mockImplementationOnce(() =>
+      new Promise(resolve => { release = () => resolve({ receive: 'granted' }); }));
+    const previous = makeClient([RULES_WITH]);
+    const current = makeClient([RULES_WITH]);
+    const pending = pushService.init(previous);
+    await vi.waitFor(() => expect(release).toBeDefined());
+    await pushService.init(current);
+    release();
+    await pending;
+    await listeners.registration({ value: 'active-token' });
+    expect(current.setPusher).toHaveBeenCalledWith(expect.objectContaining({ pushkey: 'active-token' }));
+    expect(previous.setPusher).not.toHaveBeenCalled();
+  });
+
+  it('keeps the failed registration for the next boot until that token succeeds', async () => {
+    vi.useFakeTimers();
+    try {
+      localStorage.clear();
+      const { pushService } = await import('./push-service');
+      const client = makeClient([RULES_WITH]);
+      client.setPusher.mockRejectedValue(new Error('offline'));
+      await pushService.init(client);
+      const pending = listeners.registration({ value: 'retry-me' });
+      await vi.advanceTimersByTimeAsync(3000);
+      await pending;
+      expect(JSON.parse(localStorage.getItem('push_pusher_dead_letter') ?? 'null')).toMatchObject({ token: 'retry-me' });
+      client.setPusher.mockResolvedValue(undefined);
+      await listeners.registration({ value: 'retry-me' });
+      expect(localStorage.getItem('push_pusher_dead_letter')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('adds no push rules for an account that logged out while its pusher was being set', async () => {
+    const mod = await import('./push-service');
+    const svc = mod.pushService as unknown as { matrixClient: unknown };
+    const client = makeClient([RULES_WITHOUT]);
+    await mod.pushService.init(client);
+    client.setPusher.mockImplementationOnce(async () => {
+      svc.matrixClient = null; // logout landed while the pusher PUT was in flight
+    });
+    await listeners.registration({ value: 'token-abc' });
+    expect(client.setPusher).toHaveBeenCalled();
+    expect(client.addPushRule).not.toHaveBeenCalled();
+  });
+  it('skips the rule write if the account leaves during the rules lookup', async () => {
+    const { pushService } = await import('./push-service');
+    const client = makeClient([RULES_WITHOUT]);
+    await pushService.init(client);
+    client.getPushRules.mockReset().mockImplementationOnce(async () => {
+      (pushService as unknown as { matrixClient: unknown }).matrixClient = null;
+      return RULES_WITHOUT;
+    });
+    await listeners.registration({ value: 'token-abc' });
+    expect(client.addPushRule).not.toHaveBeenCalled();
+  });
+
 });

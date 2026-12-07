@@ -80,6 +80,14 @@ describe("AppInitializer.loadUsersBatch — runtime behavior", () => {
     expect(mockUserInfoLoad).not.toHaveBeenCalledWith(addresses, true, expect.anything());
   });
 
+  it("verifies each recipient in the legacy SDK and keeps its three-argument load contract", async () => {
+    const init = createAppInitializer();
+    await expect(init.loadUsersInfo(["cached"], { requireVerified: true })).resolves.toBeUndefined();
+    expect(mockUserInfoLoad).toHaveBeenLastCalledWith(["cached"], true, false);
+    mockUserInfoGet.mockReturnValueOnce(null);
+    await expect(init.loadUsersInfo(["unknown"], { requireVerified: true })).rejects.toThrow("incomplete");
+  });
+
   it("exposes cached profiles via getUserData after batch load", async () => {
     const init = createAppInitializer();
     const addr = "PAddr1111111111111111111111111111";

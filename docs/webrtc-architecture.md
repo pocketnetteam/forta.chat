@@ -79,7 +79,19 @@
 
 | Путь | Назначение |
 |------|------------|
-| `src/features/video-calls/model/call-service.ts` | Главный сервис звонков: оркестрация, интеграция с SDK |
+| `src/features/video-calls/model/call-service.ts` | Фасад `useCallService()`: собирает функции модулей ниже (с 2026-10 логика разнесена по модулям) |
+| `src/features/video-calls/model/call-outgoing.ts` | Исходящий звонок: ожидание Matrix, блокировка повторного набора, размещение |
+| `src/features/video-calls/model/call-incoming.ts` | Входящий звонок: бронь слота, проверки «занято», другая вкладка, отложенные решения натива, рингер |
+| `src/features/video-calls/model/call-answer.ts` | Ответ, отклонение, отбой, помощники нативного ответа |
+| `src/features/video-calls/model/call-events.ts` | Подписка на события MatrixCall, освобождение медиа (`releaseLocalMedia`, `releaseUnadoptedMedia`) |
+| `src/features/video-calls/model/call-media.ts` | Микрофон, камера, демонстрация экрана, смена устройств, сохранённые устройства |
+| `src/features/video-calls/model/call-timers.ts` | Таймаут входящего (30 с) и сторож соединения (30 с) |
+| `src/features/video-calls/model/call-feeds.ts` | Сопоставление состояний SDK и потоков собеседника |
+| `src/features/video-calls/model/call-engine-setup.ts` | Android: установка нативного прокси WebRTC и перезапуск ICE при смене сети (при импорте) |
+| `src/features/video-calls/model/call-native-screen.ts` | Единственная точка запуска нативного экрана звонка |
+| `src/features/video-calls/model/call-peer-info.ts` | Имя и аватар собеседника |
+| `src/features/video-calls/model/call-tor-facts.ts` | Факты Tor и ICE для отчётов о баге, предупреждение «звонок мимо Tor» |
+| `src/features/video-calls/model/finalize-call.ts` | Единственный выход звонка: остановка маршрутизации (по `callId`), отчёт натива, закрытие экрана и соединений |
 | `src/features/video-calls/model/use-media-devices.ts` | Composable для перечисления устройств (камера, микрофон, динамик) |
 | `src/features/video-calls/model/call-tab-lock.ts` | Блокировка звонков между вкладками через BroadcastChannel |
 | `src/features/video-calls/model/call-sounds.ts` | Звуки звонков (рингтон, гудок, конец) через Web Audio API |
@@ -910,52 +922,11 @@ async function handleIncomingCall(matrixCall: MatrixCall) {
 }
 ```
 
-### Пример 3: Toggle камеры с восстановлением устройства
+### Camera upgrades during a voice call
 
-```typescript
-async function toggleCamera() {
-    const call = callStore.matrixCall as MatrixCall | null;
-    if (!call) return;
+The toggle in [call-media.ts](../src/features/video-calls/model/call-media.ts) awaits the SDK's actual muted state. A failed camera start leaves the existing voice call available and allows another attempt. The Android screen matches the result to the call and request that initiated it. Native Camera2 confirms a new capture after its first frame. When capture finishes after hangup, the SDK stops the late tracks.
 
-    // Защита от повторных вызовов
-    if (toggleCameraLock) {
-        console.warn("[call-service] toggleCamera already in progress");
-        return;
-    }
-    toggleCameraLock = true;
-
-    try {
-        const wantMuted = !callStore.videoMuted;
-        console.log("[call-service] toggleCamera → %s", wantMuted ? "off" : "on");
-
-        // SDK управляет track.enabled и может запросить новый stream
-        await call.setLocalVideoMuted(wantMuted);
-        callStore.videoMuted = wantMuted;
-
-        // Апгрейд voice → video если включаем камеру
-        if (!wantMuted && callStore.activeCall?.type === "voice") {
-            callStore.setActiveCall({ ...callStore.activeCall, type: "video" });
-        }
-        updateFeeds(call);
-
-        // При включении камеры SDK может выбрать не то устройство
-        // Восстанавливаем сохранённое
-        if (!wantMuted) {
-            const savedVideo = localStorage.getItem("bastyon_call_video_device") ?? "";
-            if (savedVideo) {
-                const newTrack = call.localUsermediaStream?.getVideoTracks()[0];
-                const currentId = newTrack?.getSettings()?.deviceId ?? "";
-                if (currentId && currentId !== savedVideo) {
-                    console.log("[call-service] toggleCamera: re-applying saved video device");
-                    await setVideoDevice(savedVideo);
-                }
-            }
-        }
-    } finally {
-        toggleCameraLock = false;
-    }
-}
-```
+The room transport preserves the SDK's call-signalling policy when audio is upgraded to video. The short deadline for sending chat messages still applies to chat. An HTTP acknowledgement and the peer's SDP answer can arrive in either order. The SDK regression tests cover this independently of camera acquisition.
 
 ---
 

@@ -111,6 +111,7 @@ export interface LocalMessage {
   clientId: string;              // Client-generated UUID — idempotency key
   roomId: string;
   senderId: string;              // Bastyon address
+  senderMatrixId?: string;       // Full sender from the original Matrix event, absent on older rows
   content: string;               // Decrypted text content
   timestamp: number;             // Server timestamp, or local time for pending
 

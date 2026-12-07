@@ -38,7 +38,7 @@
 | Пуши и уведомления | 5 |
 | Bastyon, PKOIN, аккаунт | 10 |
 | Сеть: прокси, Tor, Electron | 3 |
-| Звонки — ведёт другой разработчик, в общий QA-проход не входят | 6 |
+| Звонки — ведёт другой разработчик, в общий QA-проход не входят | 35 |
 
 ---
 
@@ -883,7 +883,8 @@
 ## Пуши и уведомления
 
 ### Пуши приходят на все Android-телефоны одного аккаунта
-- Коммит: (коммит с `push_own_pushkey` в `src/shared/lib/push/push-service.ts`)
+- Коммит: (коммит с `push_own_pushkey` в `src/shared/lib/push/push-service.ts`) и `b74ebd0b` (список своих pushkey
+  по app_id); при слиянии upstream 1.13.8 обе проверки работают вместе
 - Почему нужен человек: тесты проверяют, какие pusher'ы удаляются, на моках; что Sygnal
   действительно доставляет на оба устройства и что мёртвый pusher после переустановки сервер
   убирает сам, видно только на реальных аппаратах.
@@ -1279,6 +1280,11 @@
 
 ## Звонки — ведёт другой разработчик, в общий QA-проход не входят
 
+Записи с «Desktop screen sharing consent» до конца раздела пришли из `master` при слиянии
+2026-12-07 (ветка звонков `refactor/calls-cleanup-2026-10` и `fix/bughunt-2026-10`); среди них
+есть и не-звонковые фиксы той же ветки (iOS Tor-загрузки, пуши iOS, баннер «Непрочитанные») —
+их проверяет тот же разработчик вместе со своей веткой.
+
 ### VoIP-pusher iOS регистрируется под app_id своей среды APNs
 - Коммит: (коммит с `ApsEnvironment` в `VoIPPushCoordinator.swift`)
 - Почему нужен человек: Swift-часть не собирается и не тестируется на Windows; среда
@@ -1342,6 +1348,7 @@
   Samsung не возникает и внедрить его снаружи нельзя — для него по-прежнему нужен Xiaomi / HONOR / realme.
 - Статус: ☐ логика защиты проверена на Samsung с внедрённой гонкой 2026-09-21; отложенный `onDestroy` ждёт другого
   аппарата
+- Статус: ☑ релиз dbf8c20 (тест 1.13.9) 2026-10-05 — серия 10 голосовых звонков веб TEST1 → Samsung TEST2 (плюс 12 звонков в прогонах fzweb/fz9): все соединились за 13,6–20,7 с, после каждого `dumpsys audio` = MODE_NORMAL, в Telecom нет живых Connection, микрофон свободен (`.bench/runs/rel/s*-gate.log`).
 
 ### Переключатель движка WebRTC меняет поведение
 - Коммит: `d0261dc2`
@@ -1366,6 +1373,7 @@
   3. В созданной задаче найти секцию с таймлайном аудио и убедиться, что события
      режима и маршрутизации записаны.
 - Статус: ☐ не проверено
+- Статус: ☑ релиз dbf8c20 (тест 1.13.9) 2026-10-08 — настоящий отчёт из CI-сборки: greenShirtMystery/forta-bugs#1441. Раздел «Audio timeline» есть и описывает последний звонок: `start voice`, `MODE_IN_COMMUNICATION`, `route telecom EARPIECE`, отбой `force_stop teardown DISCONNECT` на 36 856 мс.
 
 ### Факты ICE и Tor в отчёте
 - Коммит: e9ec3f09
@@ -1422,6 +1430,7 @@
 - Статус: ☐ шаг 2 — тосты при наборе и ответе прошли на Samsung 2026-09-15, строка `Tor` в отчёте
   не проверена; шаг 3 — `turns:` на 443 нет (2026-09-10, по конфигурации звонка у веба); шаг 1
   ждёт отчёта с CI-сборки
+- Статус: ◐ релиз dbf8c20 (тест 1.13.9) 2026-10-08 — шаг 1: в #1441 строка `ICE candidates | relay=0 host=1 srflx=0 (TURN servers: ?)` есть. Шаг 2 не пройден: при Tor «Всегда» отчёт дважды не отправился («Не удалось отправить», токен действителен — проверено GET к репозиторию, HTTP 200), после выключения Tor ушёл сразу; поэтому строка `Tor during calls` в отчёте только `off`. Открыто: отчёты о багах не уходят при включённом Tor.
 
 ### Full-screen intent и качелька громкости
 - Коммит: 1adc0949
@@ -1585,3 +1594,384 @@
     этого значения отчёт строит строку `| Full-screen intent | REVOKED |` (`collect-call-diagnostics.ts`, формат строки —
     `bug-report-sender.test.ts`).
 - Статус: ☐ Pixel: шаги 1–3 прошли 2026-09-17; Samsung: шаги 1 и 3 прошли 2026-09-14, шаг 2 не проверен
+- Статус: ◐ релиз dbf8c20 (тест 1.13.9) 2026-10-08 — строка `Full-screen intent | allowed` в #1441 есть; вариант `REVOKED` не проверен: для него нужно отозвать разрешение в системных настройках, стенд это не трогал.
+
+### Desktop screen sharing consent and display selection
+- Commit lookup: `git log -1 -- electron/display-capture.cjs`
+- Devices: macOS with the system picker and a Windows or Linux desktop using the fallback dialog, with two displays.
+- Steps: start a test call, select the second display and confirm the peer sees only that display. Stop sharing, request it again, and cancel. Confirm no new video reaches the peer and voice continues. Repeat after reloading the call window while the picker is open.
+- Status: ☐ Native desktop picker checks pending.
+
+### Starting an outgoing call on iOS 17.3
+- Cold-launch Forta in the foreground on an iPhone running iOS 17.3.x. Place a voice call to a test peer with microphone permission already granted. Verify that the peer receives the invitation and both phones receive audio. Repeat after a fresh launch.
+- During a separate test call, interrupt audio with a genuine cellular call, Siri or a system alarm. Verify that Forta ends the affected call, including during setup, and that a subsequent call can use the microphone. If the external interruption overlaps the very first microphone capture, record whether iOS marked the app inactive, a system call present, or WebKit capture inactive.
+- Baseline on iPhone XR (iOS 17.3.1): in three fresh launches, acquiring the microphone without placing a call produced a native interruption within 1 ms of obtaining a live audio track. In a separate outgoing call, the interruption handler ended the call even when native audio routing had not started.
+- On the same XR, remote audio playback could also interrupt an active host audio session. Holding only the remote audio element's stream assignment for 1.8 s moved the disconnection with it. Activating the host at the element's first `playing` event still failed. Activating it after a subsequent `timeupdate` showed that the same stream's clock had advanced preserved two-way audio. Check the first microphone capture and the start of remote playback separately.
+- Check system call priority both while the invitation is ringing and after remote audio has started. An independent test CallKit provider with a generic handle can exercise system arbitration without a phone number. Verify that Forta's own incoming-call reports still follow the normal busy handling.
+- On 2026-12-04 the signed release candidate on XR preserved the outgoing call on both cold launches despite the initial microphone interruption. Remote playback advanced by 0.245–0.249 s before native routing started. Both phones received audio. One connected call survived a background/foreground transition and the other recovered from a Samsung camera permission denial and a rapid off/on cycle.
+- On the same XR, a signed diagnostic build added an independent local CallKit provider. Its incoming call ended the pending invitation before the Samsung answered and interrupted a separate established call. Both phones released the calls. On the stock build, reporting and clearing Forta's own incoming call during a pending invitation left the outgoing call ringing until normal timeout. Carrier calls, Siri and alarms coinciding with the very first microphone capture still require separate device checks.
+- Returning from the background before the peer answered revealed another failure on that candidate. The host had activated audio while the call was ringing. On return, Forta received an interruption 22 ms after remote playback began and ended the call. On the corrected stock build, returning after 4.59 s in the background before the answer preserved the call and two-way video. In a separate cold launch Samsung answered while XR was still in the background. Audio counters on Samsung advanced in both directions before XR returned, and the same call remained connected after 18.85 s away.
+
+### Camera recovery during an established voice call
+- Commit lookup: `git log -1 -- patches/matrix-js-sdk-bastyon+23.2.5.patch`
+- Hardware coverage: Android Camera2 and iOS WKWebView can handle competing capture sessions differently from synthetic cameras.
+- Devices: an Android phone with the native call screen and an iPhone, paired with a test peer.
+- Steps:
+  1. Establish a voice call. On Android with camera permission initially absent, enable video and grant permission. Observe remote moving frames after the first tap and check that voice continues.
+  2. Enable the other participant's camera. Repeat with both participants tapping together. Confirm two-way audio and moving video on both screens.
+  3. Temporarily deny the camera, restore access, then retry on the same call. Verify that the button reflects the actual camera state and that the next call also has working audio and video.
+  4. End the call while camera acquisition is pending. Verify that the camera indicator clears and that the next call can capture immediately.
+  5. On Android, hold Camera2 open from a competing capture session, then request video in the voice call. Confirm the app reports the failed start, the remote party keeps receiving audio, and releasing the competing session allows an in-call retry to produce moving frames.
+  6. Place the voice call from an iOS 17 device to Android. Enable the cameras together, then repeat in a fresh call with iOS about 700 ms behind Android. Confirm that both phones sent video offers, iOS applied the answer, and inbound audio bytes and decoded video frames advance on both phones. Check again after turning the iPhone camera off and back on. Local preview alone cannot establish that the other phone received video.
+  7. Start a fresh voice call. Turn on the iPhone camera, wait for Android to receive frames, and turn the iPhone camera off. Now turn on the Android camera. The iPhone must display the Android video while its own camera stays off. Turn its camera back on and check two-way video and audio.
+- Emulator coverage (2026-11-30): in an established API 35 Camera2-to-Chrome voice call, Chrome enabled video first. Tapping the Android call screen button and granting the first system camera permission issued one enable request. Both peers continued receiving audio and decoding video.
+- Failure and retry (same emulator): CameraService refused the first capture while both peers continued receiving audio. After access was restored, tapping the same button again enabled two-way video on the existing call.
+- Integration retest (2026-12-03): on Android API 35 and Chrome both camera orders kept two-way audio and advancing decoded video after a room negotiation reached the peer but its HTTP response failed 16 seconds later. The Android-first run and the Chrome-first run both ended the negotiation in stable state. The latter also included a real Camera2 denial and an in-call retry. These calls used local Matrix event delivery.
+- A two-Chromium test delivered simultaneous offers. The peer performing SDP rollback kept its established call after successfully negotiating the alternative offer and receiving a late error for its superseded offer.
+- Old WebKit regression (2026-12-04): during a simultaneous camera upgrade, a local relay delivered retransmissions before primary video packets. WebKit 17.4 rejected the answer in both baseline calls. With the fix, both calls reached stable signalling and both peers decoded video. In a separate post-negotiation loss test, Chromium retransmitted eight packets and WebKit received all eight.
+- The same relay reproduced the failure on an incoming video offer after WebKit had already enabled its camera. The fixed SDK accepted that offer in both call directions, including after WebKit had released its local camera. The receiving SDK exposed a live video track to the app. A separate run delivered the first answer and subsequent offer in one Matrix batch.
+- Physical devices (2026-12-04): iPhone XR on iOS 17.3.1 and Samsung SM-A528B passed both camera orders and two simultaneous upgrades (target tap offsets 0 and 700 ms). The iPhone received its peer's first video while its own camera was off, and both peers decoded new frames after turning it back on. Denying the actual Android camera permission preserved the call and two-way audio; granting it on the next tap restored video in that call.
+- Ending the call from XR while Android's permission dialog was open dismissed the dialog and left Forta with no active camera client, including after a later grant. In the next call, a per-app Android camera policy denied access despite the runtime grant. Audio continued, and after the original policy was restored the same call carried video both ways. This exercised CameraService refusal; concurrent capture by a second physical app remains unverified.
+- On iPhone XR, also let Samsung answer the voice call while the iPhone app is in the background. After returning, enable only the iPhone camera first. On RC2, capture requested audio and video 24 ms after the tap, despite the sender having a live microphone. The SDK stopped that track and switched the sender to a fresh microphone. About 300 ms after the switch the audio interruption handler ended the call. For a passing run, verify the original mic track and sender throughout the upgrade, advancing peer video frames and audio counters, and a second camera enable after releasing it.
+- On RC3, video-only capture preserved the original live mic and sender, but the XR still ended the call 0.45 s after attaching the video track. A separate diagnostic build delayed the two new muted previews. The system interruption still arrived before either preview was attached, with both WebKit captures active. Preserving that call once allowed Samsung to decode 940 frames. A subsequent independent CallKit provider muted both WebKit captures without a second host interruption notification. Recheck external-call priority after a camera upgrade that survives a host interruption.
+- On stock RC4, the XR survived the same background-answer / iPhone-first camera upgrade, kept the same microphone, and sent frames to Samsung. Releasing the XR camera for 1.8 s and reopening it, denying then granting the Samsung camera permission, toggling the XR mic and a 4.1 s background round trip all preserved the same call. A fresh call negotiated two crossed offers about 0.69 s apart and both phones received moving video. With the mic intentionally disabled before the first camera enable on a fresh foreground call, Samsung received video while muted and audio energy and samples increased after unmute.
+- A signed diagnostic copy of RC4 added only an independent CallKit provider. After a successful camera handoff, the external call rang and the SDK was already ended in the next sample 222 ms later. The Samsung received a remote hangup. The normal signed app was restored afterward.
+- On Samsung, with remote video off and the local preview visible, let the controls fade out. Tap the blank call background to reveal them. Repeat with a double tap at the former hangup position, including with system animations disabled. RC4 could leave the panel inaccessible and accept an invisible hangup. RC5 restored single taps; a physical 118 ms double tap with animations disabled still ended the call. After the fix, verify both gestures leave the same call connected and that a separate intentional hangup still works.
+- After turning off the Samsung camera, query Android CameraService for this app during the call. RC4 kept Camera2 open for over two minutes after mute until hangup. Re-enable, confirm actual frames arrive on XR, turn it off again and verify zero camera clients while audio continues. Encoded frame counters alone cannot prove camera release.
+- Final Samsung verification with system animations disabled: tapping the background or double tapping the hidden hangup position (106 ms between touch-downs) revealed the controls and kept the same peer connected. CameraService reported one Forta Camera2 client before OFF, zero while both peers continued exchanging voice, then one after ON. The XR received 72 new video frames before enabling its own camera. Both phones then received moving video. API 24 instrumentation additionally covered the original 110 ms touch-up to touch-down interval with animations both disabled and enabled.
+
+### Выключенные входящие остаются выключенными после потери хранилища WebView
+- Коммит: см. `git log -1 -S "resolveIncomingCallsEnabled" -- src/shared/lib/push/incoming-calls-setting.ts`
+- Почему нужен человек: потеря только хранилища WebView при живых SharedPreferences/UserDefaults воспроизводится
+  на аппарате; тесты проверяют логику (`incoming-calls-setting.test.ts`). Раньше JS после такой потери считал
+  входящие включёнными, и звонок через /sync звонил, хотя пользователь их выключил (ревью звонков 2026-10-04, C05).
+  iOS-часть (`IOSPushIntentPlugin.getIncomingCallsEnabled`) не собиралась в этой сессии — проверить сборкой под XR.
+- На чём: Samsung SM-A528B (отладочная сборка из ветки чистки) ↔ веб TEST1; iPhone XR для iOS.
+- Шаги:
+  1. Настройки → «Входящие звонки» выключить. Остановить приложение.
+  2. Убрать значение у JS: по CDP `localStorage.removeItem("forta-chat:incoming_calls_enabled")` и перезапустить
+     приложение. Стирать весь Local Storage (`run-as … rm -rf 'app_webview/Default/Local Storage'`) — это и есть
+     очистка хранилища ОС, но вместе с ней пропадает сессия: после неё войти заново.
+  3. Открыть приложение, веб звонит.
+     - **Ожидается:** телефон не звонит; в настройках переключатель «выключен».
+     - **Раньше:** телефон звонил, переключатель показывал «включен».
+- Статус: ☐ не проверено
+- Статус: ☑ проверено 2026-10-08 на Samsung SM-A528B, отладочная сборка ветки: входящие выключены (JS и натив), стёрт весь Local Storage WebView — это разлогинило приложение, владелец вошёл заново. После входа JS-значение `"false"` взято из натива (раньше считалось бы «включено»). Звонок с веба: `FortaPush: Call push dropped: incoming calls are off` и `[call-service] incoming call ignored, incoming calls are off`, рингера и экрана нет, гейт зелёный (`.bench/runs/rel/c05-*`). Настройка возвращена во «включено». iOS-часть не собиралась.
+
+### iOS: отклонённый на CallKit до прихода инвайта звонок не звонит снова
+- Коммит: см. `git log -1 -- src/shared/lib/native-calls/native-call-bridge.decline.test.ts`
+- Почему нужен человек: тест проверяет мост на имитации событий CallKit; что решение доживает до инвайта при
+  холодном старте от VoIP-пуша, видно только на iPhone. Раньше `callDeclined` до появления MatrixCall вызывал
+  `rejectCall` без звонка, iOS своего маркера не хранит — поздний инвайт звонил ещё раз (ревью звонков 2026-10-04, C08).
+- На чём: iPhone XR (вход TEST3, приложение выгружено) ← звонок с веба или Samsung; нужен работающий шлюз VoIP-пушей.
+- Шаги:
+  1. Выгрузить Forta, позвонить на XR, на экране блокировки сразу нажать «Отклонить» в CallKit.
+     - **Ожидается:** в консоли `Decline kept for the invite still to come`, затем `Pre-rejected incoming call`;
+       звонящий получает отказ, повторного звонка нет.
+     - **Раньше:** после запуска приложения тот же звонок звонил ещё раз.
+- Статус: ☐ не проверено
+
+### iOS: повторный VoIP-пуш после ответа не звонит заново и не обрывает разговор
+- Коммит: см. `git log -1 -- ios/App/App/VoIPPushCoordinator.swift`
+- Почему нужен человек: Swift-ветку проверяет только сборка; дубль VoIP-пуша приходит от APNs или шлюза. Раньше после
+  передачи звука WebKit запись CallKit закрывалась, повторный пуш с тем же `call_id` показывал новый рингер, а
+  «Отклонить» на нём завершал живой звонок (ревью звонков 2026-10-04, C07).
+- На чём: iPhone XR ← звонок с веба, повторный пуш тем же `call_id` (тестовый отправитель VoIP-пушей стенда).
+- Шаги:
+  1. Ответить на звонок через CallKit, затем отправить повторный VoIP-пуш с тем же `call_id`.
+     - **Ожидается:** в системном логе `[VoIPPush] already answered: ended call …`, нового рингера нет, разговор
+       продолжается.
+     - **Раньше:** появлялся второй рингер, «Отклонить» на нём завершал разговор.
+- Статус: ☐ не проверено
+
+### Звонок сразу после отбоя прошлого звонит
+- Коммит: см. `git log -1 -- android/app/src/main/java/com/forta/chat/plugins/webrtc/ReleaseScopePolicy.kt`
+- Почему нужен человек: правило и проводку закрывают `ReleaseScopePolicyTest`, `ReleaseScopeContractTest` и тест
+  finalize-call, но что звонок действительно звонит, видно только на аппарате. Раньше закрытие соединений прошлого
+  звонка (шаг 4 JS-финализации или фоновый поток `CallForegroundService`) шло через 60–300 мс после отбоя и закрывало
+  соединение, которое SDK уже создал для инвайта следующего звонка: `setRemoteDescription: no PeerConnection`,
+  инвайт молча отбрасывался, звонящий висел на «соединении» до своего таймаута (Samsung, 2026-10-08, сдвиг 4 с в
+  `.bench/runs/rel/c09.sh`).
+- На чём: Samsung SM-A528B ↔ веб TEST1 и TEST3, отладочная сборка ветки.
+- Шаги:
+  1. `OFFSETS="3800 4000 4000 4200 4400" .bench/runs/rel/c09.sh`: TEST1 звонит и сбрасывает на 5-й секунде, TEST3
+     звонит так, что его инвайт приходит в первые сотни миллисекунд после отбоя.
+     - **Ожидается:** экран входящего показывает TEST3 и звонит в каждом повторе, где инвайт пришёл после отбоя; в
+       логкате `Closed N PeerConnection(s) of the ended call; kept [pc_…], created after it`; нет
+       `setRemoteDescription: no PeerConnection`. Гейт после каждого повтора зелёный, микрофон после отбоя свободен.
+     - **Раньше:** экран TEST3 не появлялся или сразу закрывался, `[call-service] incoming call already ended by the
+       SDK (expired invite)`.
+- Статус: ☐ не проверено
+- Статус: ☑ проверено 2026-10-08 на Samsung SM-A528B, отладочная сборка с исправлением (`f5c60d41`): `OFFSETS="3800 4000 4000 4200 4400" .bench/runs/rel/c09.sh` — во всех 5 повторах экран показал TEST3 и звонил (28 → 21 с), TEST3 «соединение» до своего отбоя; в повторах 1, 2 и 5 инвайт попал в окно: `Closed 0 PeerConnection(s) of the ended call; kept [pc_2_…], created after it` (в повторе 5 — от обоих путей: шаг JS-финализации и поток сервиса). `no PeerConnection` / `expired invite` — 0. Гейт после каждого повтора зелёный (`.bench/runs/rel/c09-n1-*`).
+- Статус: ☑ без регресса 2026-10-09 на Samsung SM-A528B, отладочная сборка ветки (`ed42bf68`): `OFFSETS="3800 4200 5000" .bench/runs/rel/c09.sh` — во всех 3 повторах экран показал TEST3 и звонил, «занято» и `no PeerConnection` — 0, гейт после каждого повтора зелёный (`.bench/runs/rel/full-1009b.log`).
+
+### Поздний отбой прошлого звонка не закрывает экран входящего следующего
+- Коммит: см. `git log -1 -- android/app/src/test/java/com/forta/chat/plugins/calls/IncomingScreenOwnershipContractTest.kt`
+- Почему нужен человек: гонка между отложенным закрытием экрана для звонка A и intent'ом, который уже перерисовал
+  тот же экран под звонок B, видна только на аппарате; контрактный тест фиксирует, что проверка владельца стоит
+  внутри отложенного действия (ревью звонков 2026-10-04, C09).
+- На чём: Samsung SM-A528B ↔ два веб-клиента (TEST1 и TEST3), сборка из ветки чистки.
+- Шаги:
+  1. TEST1 звонит на Samsung, через 3 с кладёт трубку; в ту же секунду звонит TEST3.
+     - **Ожидается:** экран входящего показывает TEST3 и звонит; если в логе есть
+       `Remote hangup for <A> skipped: screen now shows <B>` — защита сработала.
+     - **Раньше:** экран и рингер звонка TEST3 закрывались отбоем TEST1.
+  2. Повторить 5 раз; гейт стенда после каждого зелёный.
+- Статус: ☐ не проверено (гонка редкая, наблюдать)
+- Статус: ☑ без регресса 2026-10-08 на Samsung SM-A528B, отладочная сборка ветки (`324053c2`): TEST1 звонит и сбрасывает на 5-й секунде, прогретый TEST3 звонит со сдвигом 3,5 / 4 / 4,5 / 5 / 5,5 с от набора TEST1 (`.bench/runs/rel/c09.sh`). Сдвиги 4,5–5,5 с: экран показал TEST3 и звонил, отбой TEST1 его не закрыл; 3,5 с: инвайт TEST3 пришёл, пока звонил TEST1, — занято, как задумано. Сама гонка (`Remote hangup … skipped`) не поймалась — наблюдать дальше. Сдвиг 4 с вскрыл другую ошибку: инвайт TEST3 пришёл через 300 мс после отбоя TEST1, `CallForegroundService.onDestroy` звонка TEST1 закрыл все PeerConnection уже после того, как SDK создал соединение для TEST3, — `setRemoteDescription: no PeerConnection`, звонок TEST3 не зазвонил, у TEST3 «соединение» до отбоя (см. «Ожидают решения» в `docs/plans/2026-10-08-calls-next-session.md`). Гейт после каждого повтора зелёный.
+
+### Поздняя остановка звука прошлого звонка не сбрасывает звук следующего
+- Коммит: см. `git log -1 -- android/app/src/main/java/com/forta/chat/plugins/calls/AudioRouterOwnership.kt`
+- Почему нужен человек: гонку закрывают тесты правила (`AudioRouterOwnershipTest`), проводки (`AudioRouterOwnerContractTest`)
+  и моста (`native-call-bridge.audio-owner.test.ts`), но что звук звонка B действительно остаётся, видно только на
+  аппарате. Раньше `stopAudioRouting` звонка A из очереди выполнялся после ответа на звонок B и возвращал MODE_NORMAL
+  посреди разговора B (ревью звонков 2026-10-04, C02).
+- На чём: Samsung SM-A528B ↔ веб TEST1, отладочная сборка из ветки чистки (нужен CDP).
+- Шаги:
+  1. По CDP задержать только доставку остановки в натив: `Capacitor.nativePromise` для `NativeCall.stopAudioRouting`
+     сразу отвечает JS и шлёт вызов в натив через 30 с (`.bench/runs/rel/c02.sh`). Если JS ждёт задержанный
+     вызов, финализация держит и `reportCallEnded`: слот Telecom звонка A остаётся ACTIVE, и звонок B по /sync
+     пропускается как «занято» (`ensureIncomingCallVisible: ringer already up, skip`) — гонка не воспроизводится.
+  2. Веб звонит, телефон отвечает, через 10 с веб кладёт трубку; сразу веб звонит снова, телефон отвечает.
+     - **Ожидается:** в логкате `stop(<A>) — router owned by <B>, ignored`; у звонка B `dumpsys audio` =
+       MODE_IN_COMMUNICATION до его отбоя, звук идёт, после отбоя B — MODE_NORMAL.
+     - **Раньше:** через 8 с после ответа на B режим падал в MODE_NORMAL, звук пропадал.
+  3. Регресс без задержки: серия из 5 звонков подряд, после каждого гейт стенда зелёный.
+- Статус: ☐ не проверено
+- Статус: ☑ проверено 2026-10-08 на Samsung SM-A528B, отладочная сборка ветки (`324053c2`): по CDP `Capacitor.nativePromise` задерживал `NativeCall.stopAudioRouting` на 30 с; звонок A 43 с, сразу звонок B. Остановка A ушла из JS в 12:03:28Z и дошла до натива в 15:03:58 (МСК) — через 9 с после соединения B: `stop(<A>) — router owned by <B>, ignored`. Режим во время B каждые 3 с — `MODE_IN_COMMUNICATION`, после отбоя B — `MODE_NORMAL`, гейт зелёный (`.bench/runs/rel/c02-*`).
+- Статус: ☑ проверено 2026-10-09 на Samsung SM-A528B, отладочная сборка ветки (`ed42bf68`), задержка только нативной доставки (шаг 1): звонок A 43 с, сразу звонок B, B соединился около 19:01:58, остановка A дошла до натива в 19:02:11: `stop(<A>) — router owned by <B>, ignored`. Режим во время B каждые 3 с — `MODE_IN_COMMUNICATION`, после отбоя B — `MODE_NORMAL`, гейт зелёный (`.bench/runs/rel/c02-run.log`, `c02-logcat.txt`).
+
+### Микрофон отпускается, если звонок кончился, пока шёл запрос микрофона
+- Коммит: см. `git log -1 -S "releaseUnadoptedMedia" -- src/features/video-calls/model/call-events.ts`
+- Почему нужен человек: тесты проверяют логику на моках, а то, что SDK кладёт поток в `MediaHandler.userMediaStreams`
+  и не отдаёт его звонку, видно только в живом WebView. Раньше звонок, отменённый во время `getUserMedia`, оставлял
+  микрофон занятым, и следующий звонок получал тот же поток (ревью звонков 2026-10-04, C03).
+- На чём: Samsung SM-A528B ↔ веб TEST1, отладочная сборка из ветки чистки (нужен CDP).
+- Шаги (отзывать разрешение не нужно: на Android системный запрос идёт в `ensureCallPermissions` до звонка, а гонку
+  создаёт задержка `getUserMedia` SDK через CDP, `.bench/runs/rel/c03.sh in|out`, 15 с):
+  1. `c03.sh in`: веб звонит, телефон отвечает, веб сбрасывает, пока ответ ждёт микрофон.
+  2. `c03.sh out`: телефон звонит из чата, через 4 с кладёт трубку на нативном экране, пока набор ждёт микрофон.
+     - **Ожидается:** в логе `the call ended while answering` или `Failed to place call` и
+       `MediaHandler stopUserMediaStream()`; дорожки позднего потока `ended`; сразу после звонка гейт стенда зелёный —
+       `MODE_NORMAL`, нет клиента AudioRecord у `com.forta.chat`.
+     - **Раньше:** поздний поток оставался в `MediaHandler` живым (следующий звонок получал его же), а нативный старт
+       звука для закончившегося звонка поднимал `MODE_IN_COMMUNICATION` уже после разборки.
+- Статус: ☐ не проверено
+- Статус: ☒ частично 2026-10-08 на сборке `f5c60d41` (до исправления режима): входящий — поток остановлен
+  (`audio:ended`, `stopUserMediaStream`), но `ensureCommunicationMode(startLocalAudio)` поднял `MODE_IN_COMMUNICATION`
+  через 9 с после разборки, режим держался ~27 с; исходящий — после отбоя `placeVoiceCall` упал (`Invalid ICE server
+  configuration`), ветка ошибки отпускала только свои фиды: поток остался `audio:live`, режим ~40 с. Оба случая закрыты
+  `releaseLateMedia` (поток + невзятые потоки `MediaHandler` + остановка маршрутизации с `callId`) — перепроверить
+  (`.bench/runs/rel/c03-*`).
+- Статус: ☑ проверено 2026-10-08 на Samsung SM-A528B, сборка с исправлением (`00a3cede`), `getUserMedia` SDK задержан на 15 с: входящий — веб сбросил, пока ответ ждал микрофон, `the call ended while answering` → `stopUserMediaStream`, дорожка `ended`, режим, поднятый поздним `ensureCommunicationMode(startLocalAudio)`, сброшен через 0,7 с (`stop() — inactive but device left in MODE_IN_COMMUNICATION, brute-resetting`); исходящий — отбой на нативном экране через 6 с, `Failed to place call` → тот же сброс потока и режима через 0,8 с. Гейт зелёный сразу и через 10 с в обоих (`.bench/runs/rel/c03-*`).
+- Статус: ☑ без регресса 2026-10-09 на Samsung SM-A528B, отладочная сборка ветки (`ed42bf68`), `getUserMedia` SDK задержан на 15 с: входящий — `the call ended while answering`, поток `audio:ended`; исходящий — `Failed to place call`, поток `audio:ended`; гейт зелёный сразу и через 10 с (`.bench/runs/rel/full-1009b.log`).
+
+**Не в релизе 1.13.9 (`dbf8c20`).** Записи отсюда и до «iOS: VoIP-пуш для звонка, который уже показан, не
+убивает приложение» — октябрьские фиксы ветки `fix/bughunt-2026-10` (коммиты после `371b2dd6`). В тестовом APK
+1.13.9 и на forta.chat их нет: проверять только на сборке из этой ветки, на релизный прогон они не входят.
+
+### Отклонение входящего пишет в историю одну запись
+- Коммит: см. `git log -1 -S "Before reject(): the SDK ends the call" -- src/features/video-calls/model/call-service.ts`
+- Почему нужен человек: сценарий в настоящем браузере с настоящей кнопкой. `call.reject()` синхронно завершает звонок
+  в SDK, а подключённый обработчик State добавлял запись «пропущенный» (и сигнал завершения) до того, как
+  `rejectCall` добавлял «отклонённый».
+- На чём: дев-сборка, TEST3 (Chrome headless, `.bench/web/runs/decline-run.sh`, кнопка «Decline») ← звонок с Samsung
+  (TEST2, кнопка «Голосовой звонок» по CDP).
+- Статус: ☑ проверено 2026-10-05 A/B: старый код — `declined, missed, missed`; с правкой — `declined`.
+
+### iOS: файлы, скачанные через Tor, сохраняются с правильным расширением
+- Коммит: см. `git log -1 -- ios/App/App/IOSTorFilePlugin.swift`
+- Почему нужен человек: Tor и файловая система iPhone. Плагин «переименовывал» файл, которого ещё не было (тело
+  пишется после), переименование всегда падало, и любая загрузка через Tor сохранялась как `download_….bin`.
+- Шаги: XR, Tor включён → открыть фото и PDF из чата → путь в логе (`filePath`) кончается на `.jpg` / `.pdf`,
+  «Сохранить» и «Поделиться» открывают файл.
+- Статус: ☐ не проверено (сборка под XR проходит)
+- Статус: ⊘ шаги пока невыполнимы (ревью 2026-10-08): на iOS Tor не поставляется — `hasTor = (isAndroid || isElectron) && !isIOS`, раздела «Сеть» нет. Проверить, когда Tor появится на iOS; до тех пор исправление `58c8f342` подтверждено только сборкой и тестом Swift-помощника.
+
+### iOS: после выхода и входа в том же запуске пуши регистрируются
+- Коммит: см. `git log -1 -- ios/App/App/AppDelegate.swift`
+- Почему нужен человек: APNs/FCM — только на iPhone. Событие `registration` шло только из делегата Firebase, а тот
+  срабатывает при выдаче токена — на старте, до подписки JS, и не повторяется для того же токена. Вход после выхода
+  без перезапуска не получал токен и не регистрировал пушер. Теперь каждый `register()` отдаёт текущий FCM-токен.
+- Шаги: XR → выйти → войти (без перезапуска) → в логе `registration` и `POST /pushers/set` 200; `getPushers` с
+  другого клиента показывает пушер `fortaios` с токеном XR.
+- Статус: ☐ не проверено (сборка проходит; XR был заблокирован, CDP не отвечал)
+
+### Звонки и уведомления на Android 7.0–8.1
+- Коммит: см. `git log -1 -- android/app/src/test/java/com/forta/chat/Android7ApiGuardContractTest.kt`
+- Почему нужен человек: нужен аппарат или эмулятор с Android 7.x (образа API 24/25 на стенде нет). minSdk 24, но lint
+  находил 43 вызова API 26/28 без проверки: служба звонка падала в `onCreate` (`NotificationChannel`) — процесс
+  умирал на каждом звонке; рингер бросал исключение до `play()` (`Ringtone.setLooping`, API 28) и молчал на 7.0–8.1;
+  `startForegroundService`, `AudioFocusRequest`, вибрация, Tor (`Process.isAlive`), очистка уведомлений
+  (`Notification.channelId`) — то же. Теперь `./gradlew :app:lintSideloadDebug` — 0 ошибок NewApi.
+- Шаги: на Android 7.x — входящий звонок звонит и вибрирует, «Принять» соединяет, в разговоре есть звук, отбой без
+  падения; открыть чат с уведомлением — уведомление снимается; включить Tor.
+- Статус: ☐ частично. 2026-10-05 эмулятор Android 7.0 (API 24, `google_apis` arm64, `adb root`, компоненты
+  запускались напрямую тем же интентом, что шлёт приложение). Старая сборка: запуск службы звонка —
+  `FATAL EXCEPTION: main … NoClassDefFoundError: android/app/NotificationChannel`; рингер — `vibration failed …
+  NoClassDefFoundError: android/os/VibrationEffect`. С правкой: служба в foreground с уведомлением, `Audio focus
+  requested (GAIN, legacy)`, вибрация с паттерном `[0, 1000, 1000]`, рингтон звучит. Уточнение: рингтон на API 24
+  играл и раньше — `Ringtone.setLooping` там уже есть как скрытый метод, тезис «рингер молчал» был неверен.
+  Остаток: весь сценарий звонка — системный WebView эмулятора (Chrome 53) не грузит приложение (белый экран,
+  `SyntaxError`, нет `window.Capacitor`); нужен Android 7 с обновлённым WebView (Play Store).
+
+### «Принять» в момент отбоя звонящего не оставляет фантомный звонок
+- Коммит: см. `git log -1 -S "releaseOrphanedNativeAnswer" -- src/shared/lib/native-calls/native-call-bridge.ts`
+- Почему нужен человек: гонка нажатия с отбоем и Telecom — только на устройстве. Нажатие «Принять» через ~1 с после
+  отбоя звонящего: Telecom-соединение становилось ACTIVE, а /sync приносил приглашение вместе с отбоем — SDK звонка
+  не создавал. Ожидание в мосте заканчивалось предупреждением, соединение висело ещё ~50 с, и каждый новый звонок
+  отклонялся (`while … is established — not ringing`).
+- На чём: Samsung SM-A528B ↔ дев-сборка TEST3; `.bench/web/runs/accept-after-hangup.sh` (холодный старт, отбой по
+  сигнальному файлу, «Принять» через 0,8 с).
+- Статус: ☑ проверено 2026-10-05 A/B: старый код — `endTime: 0` у соединения после таймаута, следующий звонок —
+  `is established — not ringing`; с правкой — `releasing a native answer no call arrived for` → `onDisconnect`,
+  следующий звонок звонит. Остаток: 30 с ожидания до освобождения остаются.
+
+### Поворот телефона во время входящего не перезапускает звонок рингера
+- Коммит: см. `git log -1 -- android/app/src/test/java/com/forta/chat/plugins/calls/RingerRecreateContractTest.kt`
+- Почему нужен человек: поворот экрана и тёмная тема — системные настройки, по adb их не трогаю. У экрана входящего не
+  было `configChanges`: поворот пересоздавал его, старый экран останавливал рингер (заглушение кнопкой громкости
+  забывалось), новый звонил заново с новым 30-секундным сроком.
+- Шаги: входящий → кнопка громкости (тишина) → повернуть телефон (автоповорот включён) → тишина сохраняется, экран
+  входящего на месте; без заглушения — звонок не начинается заново.
+- Статус: ☐ не проверено (контрактный тест)
+
+### Обновление статуса звонка из фона не роняет приложение
+- Коммит: см. `git log -1 -- android/app/src/test/java/com/forta/chat/plugins/calls/CallServiceBackgroundStartContractTest.kt`
+- Почему нужен человек: ограничения фоновых запусков Android 12+ — только на устройстве. `updateStatus` и `stop`
+  службы звонка вызывали `startService` без защиты: из фона без работающей службы Android бросал
+  `BackgroundServiceStartNotAllowedException` в потоке плагинов, и процесс падал. Экземпляр, созданный ради
+  запоздалого обновления, оставался запущенным и считался живым звонком.
+- На чём: Samsung SM-A528B, Android 14; CDP `NativeWebRTC.updateCallStatus` через 75 с после блокировки экрана.
+- Статус: ☑ проверено 2026-10-05 A/B: старая сборка — `FATAL EXCEPTION: CapacitorPlugins … BackgroundServiceStart
+  NotAllowedException` (00:46:42); с правкой — `updateStatus(stale) with no call service running — skipped`, процесс
+  жив, служб нет. Остаток: реальный путь через `stop()` (пропущенный звонок в кармане, отбой звонящего).
+
+### Экран звонка, открытый заново, помнит выключенный микрофон и длительность
+- Коммит: см. `git log -1 -- android/app/src/test/java/com/forta/chat/plugins/calls/CallActivityReopenContractTest.kt`
+- Почему нужен человек: Activity и уведомление — только на устройстве. `isMuted` и счётчик жили в экземпляре экрана:
+  после «Назад» и нажатия на уведомление о звонке кнопка показывала «микрофон включён» при выключенном треке, а
+  таймер начинал с 00:00. Заодно: таймер запускается один раз (каждое ICE CONNECTED/COMPLETED добавляло ещё одну
+  цепочку — после обрыва сети таймер шёл в 2–3 раза быстрее), а уходящий экран больше не снимает колбэки нового.
+- На чём: Samsung SM-A528B ↔ дев-сборка TEST3; `.bench/web/runs/reopen.sh`.
+- Статус: ☐ частично. 2026-10-05 A/B: выключить микрофон на экране звонка → «Назад» → уведомление. Старый код —
+  «Выкл. микрофон» (т.е. показан включённым) и `00:05`; с правкой — «Вкл. микрофон» и `00:40`. Остаток: таймер после
+  настоящего обрыва сети (перезапуск ICE состояние не меняет) и быстрый перезвон сразу после отбоя.
+
+### Принятый с пуша звонок с истёкшим приглашением не блокирует следующие звонки
+- Коммит: см. `git log -1 -S "dropEndedInvite" -- src/features/video-calls/model/call-service.ts`
+- Почему нужен человек: гонка таймера истечения приглашения SDK (60 с) с медленным холодным стартом. Ветка «уже
+  принят на рингере» не проверяла, что SDK завершил звонок: ставился CallInfo «входящий», `answerCall` выходил, и
+  ничто его не снимало — все следующие звонки шли как «уже в звонке» до перезапуска.
+- На чём: Android, медленный телефон или задержанный FCM.
+- Шаги: телефон в авиарежиме → позвонить ему, через 50 с выключить авиарежим → принять на рингере, как только
+  появится → если звонок уже истёк: экран звонка закрывается, следующий звонок проходит.
+- Статус: ☐ не проверено (покрыто юнит-тестом)
+
+### Звонок сразу после прошлого не наследует его «микрофон выключен» и свёрнутое окно
+- Коммит: см. `git log -1 -S "if (!callStore.hasLiveCall) callStore.clearCall();" -- src/features/video-calls/model/call-service.ts`
+- Почему нужен человек: видимое состояние кнопок и окна. Новый звонок в течение 1,5–3 с после прошлого отменял
+  отложенную очистку — единственный сброс mute, свёрнутости, таймера, закреплённой плитки. Звонок начинался с кнопкой
+  «микрофон выключен» при включённом микрофоне и со свёрнутым окном.
+- На чём: дев-сборка, TEST3 (`.bench/web/slot-reset.mjs`) ↔ Samsung (TEST2).
+- Статус: ☑ проверено 2026-10-05 A/B: выключить микрофон, свернуть, отбой, через 0,4 с новый звонок. Старый код —
+  `storeMuted:true, sdkMuted:false, minimized:true`; с правкой — всё `false`.
+
+### Выключенный микрофон не включается при смене микрофона или камеры
+- Коммит: см. `git log -1 -S "newTrack.enabled = !call.isMicrophoneMuted()" -- src/features/video-calls/model/call-service.ts`
+- Почему нужен человек: реальные устройства ввода и то, что слышит собеседник. Новый трек `getUserMedia` включён, а
+  SDK выключает микрофон через `track.enabled = false`: смена микрофона в меню звонка (или подстановка сохранённого
+  при соединении) возвращала звук собеседнику, хотя кнопка показывала «выключен». С камерой — то же.
+- На чём: дев-сборка, TEST3 (Chrome headless, `.bench/web/mute-switch.mjs`) ↔ Samsung (TEST2).
+- Статус: ☑ проверено 2026-10-05 A/B: выключить микрофон → «Fake Audio Input 1»; старый код — отправитель
+  `enabled:true`, с правкой — `enabled:false`, SDK и кнопка «выключен». Остаток: настоящая гарнитура в Electron.
+
+### Открытие приложения во время входящего звонка не глушит рингер
+- Коммит: см. `git log -1 -- android/app/src/main/java/com/forta/chat/plugins/calls/ColdStartSweep.kt`
+- Почему нужен человек: жизненный цикл процесса и Activity — только на устройстве. `CallPlugin.load()` идёт при
+  каждом новом мосте, и «холодная» зачистка безусловно останавливала рингер: если процесс пережил свою Activity
+  (`exitApp`, смахивание), открытие приложения во время входящего звонка выключало звук звонка.
+- На чём: Samsung SM-A528B ↔ дев-сборка TEST3 (`call-out-dev.mjs`); `App.exitApp()` по CDP, процесс жив (тот же pid),
+  звонок, затем `am start …/.MainActivity`.
+- Статус: ☑ проверено 2026-10-04 A/B: старый код — `endCall reason=COLD_START … actions=[STOP_RINGER]`,
+  `IncomingRinger: stop` через 4 с после открытия; с правкой — зачистки нет, рингер звонит до своих 30 с.
+
+### Громкость разговора, выставленная кнопками, не откатывается после звонка
+- Коммит: см. `git log -1 -- android/app/src/main/java/com/forta/chat/plugins/calls/FocusDuckVolume.kt`
+- Почему нужен человек: громкость потока и аудиофокус — только на устройстве. Служба звонка запоминала громкость при
+  первом запросе фокуса и записывала её обратно при отбое и при каждом возврате фокуса: громкость, выставленная
+  кнопками во время звонка, пропадала. Приглушение при чужом звуке поднимало тихий звонок до 30 %. Теперь
+  возвращается только то, что приглушила сама служба, и только если пользователь не менял громкость.
+- На чём: Samsung SM-A528B ↔ дев-сборка TEST3 (`call-out-dev.mjs`), громкость через `cmd media_session volume
+  --stream 0 --set`.
+- Статус: ☑ проверено 2026-10-04 A/B: до звонка 3 → в разговоре 6 → после отбоя: старый код 3, с правкой 6.
+  Приглушение (DUCK) по adb не вызвать — покрыто юнит-тестами.
+
+### Баннер «Непрочитанные» виден, когда последнее прочитанное — удалённая запись звонка
+- Коммит: см. `git log -1 -- src/entities/chat/lib/dedupe-call-events.ts`
+- Почему нужен человек: нужны два аккаунта и реальная отметка о прочтении. Отметка часто указывает на запись звонка;
+  если её удалить у себя (или удалена первая из двух записей одного звонка), строки в ленте нет и баннер не
+  появлялся. Теперь отметка переносится на ближайшую показанную строку перед ней.
+- Шаги: A звонит B, оба кладут трубку → B открывает чат (отметка на записи звонка) → B удаляет запись звонка у
+  себя → выходит из чата → A пишет два сообщения → B открывает чат: баннер «2 непрочитанных» над ними.
+- Статус: ☐ не проверено (логика покрыта юнит-тестами)
+
+### iOS: VoIP-пушер регистрируется один раз и только для текущего аккаунта
+- Коммит: см. `git log -1 -- src/shared/lib/push/push-service.ts`
+- Почему нужен человек: PushKit-токен и смена аккаунта — только на iPhone. Каждый вход в аккаунт добавлял ещё пару
+  слушателей `voipTokenReceived`, и каждый держал клиент своего входа: при смене токена VoIP-пушер ставился и на
+  прошлые аккаунты (после выхода — тоже). Один неудачный `setPusher` оставлял убитое приложение без звонков
+  CallKit до перезапуска. Теперь слушатели заменяются при `init()` и снимаются при выходе, клиент берётся текущий,
+  регистрация повторяется 3 раза; выход во время паузы между повторами отменяет повтор.
+- На чём: iPhone XR, два аккаунта.
+- Шаги: войти A → выйти → войти B → `getPushers` у A: нет `fortaios.voip` с токеном XR; у B — один. Затем режим
+  полёта на время входа → после выхода из режима VoIP-пушер у B есть (повтор).
+- Статус: ☐ не проверено (нужен ключ второго аккаунта; покрыто юнит-тестами)
+
+### Демонстрация экрана, остановленная кнопкой браузера, снимается и в звонке
+- Коммит: см. `git log -1 -- src/features/video-calls/model/screen-share-end.ts`
+- Почему нужен человек: панель Chrome «Прекратить показ» — UI браузера, headless её не нажать. SDK не слушает
+  `ended` у дорожки захвата: после остановки браузером кнопка оставалась «идёт демонстрация», собеседник видел
+  застывший кадр. Теперь `ended` снимает демонстрацию тем же путём, что и кнопка в звонке.
+- На чём: дев-сборка, TEST3 (Chrome headless, `.bench/web/c8-screenshare.mjs`) ↔ Samsung (TEST2).
+- Статус: ☐ частично. 2026-10-04 A/B с имитацией (`track.stop()` + событие `ended`): старый код —
+  `storeSharing:true, sdkSharing:true` после остановки; с правкой — оба `false`, звонок `connected`. Остаток:
+  нажать настоящую «Прекратить показ» в Chrome или Electron.
+
+### Уничтожение моста во время звонка освобождает Telecom-соединение
+- Коммит: см. `git log -1 -- android/app/src/main/java/com/forta/chat/plugins/calls/CallPlugin.kt`
+- Почему нужен человек: Telecom и жизненный цикл Activity — только на устройстве. При `recreate()` после смерти
+  рендерера WebView (или другом уничтожении моста) peer connection закрывались, а Telecom-соединение оставалось
+  ACTIVE — пока жил процесс, новые звонки шли как «занято». Теперь `CallPlugin.handleOnDestroy` освобождает живой
+  звонок путём смахивания задачи (`releaseOnTaskRemoved`: нативный `m.call.hangup` + отключение).
+- Статус: ☐ частично. 2026-10-04 на Samsung: `App.exitApp()` во время звонка — «Bridge destroyed with a live call
+  — released it», `CallHangupSignal … HTTP 200`, у звонящего `ended` через 1 с. Но при `exitApp` трубку кладёт и
+  JS (`unload`); смерть рендерера, ради которой правка, по adb не воспроизвести (`chrome://crash` WebView не
+  открывает, убить изолированный процесс без root нельзя).
+
+### Встречный вызов не оставляет звонок без обработчиков и Telecom-соединение висеть
+- Коммит: см. `git log -1 -- src/entities/call/model/call-store.ts`
+- Почему нужен человек: гонка двух вызовов и Telecom — только на устройствах. До правки (Samsung, 2026-10-04 20:26):
+  Samsung набрал TEST3 в ту же секунду, что TEST3 набрал его; входящий занял слот, отложенная очистка слота сняла
+  все обработчики с исходящего (`clearCall` → `removeAllListeners`), экрана звонка не было (`activeCall: null`), а
+  Telecom-соединение `TC@11` висело в DIALING 30 минут — новые звонки шли как «занято». Теперь очистка не трогает
+  звонок, занявший слот позже; входящий во время набора отклоняется как «занято»; CallInfo прошлого звонка не
+  достаётся следующему входящему.
+- На чём: Samsung SM-A528B ↔ дев-сборка TEST3 (`call-out-dev.mjs`), нажатие «Голосовой звонок» по CDP сразу после
+  старта набора у TEST3.
+- Статус: ☐ частично. 19:54: исходящий Samsung завершил Telecom, входящий от TEST3 позвонил со своим экраном, после
+  всех отбоев в Telecom нет живых соединений (TC@19–22 с `endTime`). Довести встречный вызов до разговора по adb
+  не удалось (нажатия попадали не туда) — нужен ручной прогон: двое звонят друг другу одновременно → один из
+  звонков соединяется, у второго нет «висящего» экрана, следующий звонок проходит.
+
+### iOS: VoIP-пуш для звонка, который уже показан, не убивает приложение
+- Коммит: см. `git log -1 -- ios/App/App/VoIPPushCoordinator.swift`
+- Почему нужен человек: PushKit и CallKit — только на iPhone. Если JS уже показал звонок из /sync (или пуш пришёл
+  повторно), форк CallKit-плагина отвечал сразу, не сообщая CallKit; iOS считает такой VoIP-пуш несообщённым и
+  убивает приложение (а после нескольких раз перестаёт доставлять VoIP). Теперь координатор видит синхронный ответ
+  и сообщает-завершает заглушку (`[VoIPPush] already shown: ended call`).
+- Шаги: Forta открыта на XR, входящий звонок из /sync показан (CallKit звонит) → VoIP-пуш с тем же `call_id`
+  (`apns-voip.mjs`) → в `idevicesyslog` `already shown: ended call`, нет «never posted» / «Killing app», исходный
+  звонок продолжает звонить.
+- Статус: ☐ сборка компилируется; проверка на XR ждёт отправителя VoIP-пушей (`apns.env` и скрипт стёрты ночной
+  очисткой — нужен ключ APNs владельца).

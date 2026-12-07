@@ -24,7 +24,14 @@ export const SEND_EVENT_NETWORK_TIMEOUT_MS = 15_000;
 
 /** Event sends and redactions: both are small PUTs whose hang blocks the
  *  room's outbound queue in SyncEngine. */
-const SEND_EVENT_PATH = /\/_matrix\/client\/[^/]+\/rooms\/[^/]+\/(?:send|redact)\//;
+const SEND_EVENT_PATH = /\/_matrix\/client\/[^/]+\/rooms\/([^/]+)\/(send|redact)\/([^/]+)\/([^/]+)\/?$/;
+const ROOM_CALL_EVENTS = new Set([
+  "m.call.invite", "m.call.answer", "m.call.candidates", "m.call.select_answer",
+  "m.call.negotiate", "m.call.reject", "m.call.hangup", "m.call.replaces",
+  "m.call.sdp_stream_metadata_changed", "org.matrix.call.sdp_stream_metadata_changed",
+  "m.call.asserted_identity", "org.matrix.call.asserted_identity",
+]);
+type PendingEventType = (roomId: string, txnId: string) => string | undefined;
 
 /** Error name for a retry that found the SDK still sending the same txnId.
  *  SyncEngine matches on the name (not instanceof) and re-polls without
@@ -53,9 +60,27 @@ function requestMethod(resource: RequestInfo | URL, init?: RequestInit): string 
   return method.toUpperCase();
 }
 
-/** Whether a fetch call is the PUT that sends or redacts a room event. */
-export function isEventSendRequest(resource: RequestInfo | URL, init?: RequestInit): boolean {
-  return requestMethod(resource, init) === "PUT" && SEND_EVENT_PATH.test(requestUrl(resource));
+/** Apply the chat deadline only to room writes outside the call signalling protocol. */
+export function isEventSendRequest(
+  resource: RequestInfo | URL, init?: RequestInit, pendingEventType?: PendingEventType,
+): boolean {
+  if (requestMethod(resource, init) !== "PUT") return false;
+  const path = requestUrl(resource).split(/[?#]/, 1)[0];
+  const route = SEND_EVENT_PATH.exec(path);
+  if (!route) return false;
+  const [, room, action, wireType, txn] = route;
+  if (action === "redact") return true;
+  try {
+    const type = decodeURIComponent(wireType);
+    // The local echo retains its clear type even when the SDK sends m.room.encrypted.
+    const clearType = type === "m.room.encrypted"
+      ? pendingEventType?.(decodeURIComponent(room), decodeURIComponent(txn))
+      : type;
+    return !clearType || !ROOM_CALL_EVENTS.has(clearType);
+  } catch {
+    // A malformed path cannot identify a known call event.
+    return true;
+  }
 }
 
 /**
@@ -68,9 +93,10 @@ export function isEventSendRequest(resource: RequestInfo | URL, init?: RequestIn
 export function createSendTimeoutFetch(
   baseFetch: FetchFn = (...args) => globalThis.fetch(...args),
   timeoutMs: number = SEND_EVENT_NETWORK_TIMEOUT_MS,
+  pendingEventType?: PendingEventType,
 ): FetchFn {
   return (resource, init) => {
-    if (!isEventSendRequest(resource, init)) return baseFetch(resource, init);
+    if (!isEventSendRequest(resource, init, pendingEventType)) return baseFetch(resource, init);
 
     const controller = new AbortController();
     const outer = init?.signal;
