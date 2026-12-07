@@ -241,13 +241,17 @@ export function initChatDb(
     // Recover media uploads stuck in "pending" from a previous session (fire-and-forget IIFEs lost on reload/crash)
     messages.recoverStuckMedia().then((count) => {
       if (count > 0) console.info(`[local-db] Recovered ${count} stuck media upload(s) → marked as failed`);
-    }).catch(() => {});
+    }).catch((e) => {
+      console.warn("[local-db] Stuck media recovery failed:", e);
+    });
 
     messages.cleanupCancelledUploads()
       .then((count) => {
         if (count > 0) console.info(`[local-db] Cleaned up ${count} cancelled upload(s)`);
       })
-      .catch(() => {});
+      .catch((e) => {
+        console.warn("[local-db] Cancelled upload cleanup failed:", e);
+      });
 
     // Re-enqueue the NEWEST message stranded as "[encrypted]" in each room from
     // a previous session (ciphertext still on the row, e.g. failed during the

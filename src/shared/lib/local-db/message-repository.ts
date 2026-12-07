@@ -737,6 +737,19 @@ export class MessageRepository {
     });
   }
 
+  /** Every `[roomId, status]` key of the `[roomId+status]` index whose status
+   *  matches. `messages` has no standalone `status` index — `where("status")`
+   *  throws SchemaError — so cross-room status lookups walk the distinct keys
+   *  of the compound index (one key-cursor step per room × status) and then
+   *  query each room through the index. */
+  private async roomStatusKeys(status: LocalMessageStatus): Promise<[string, LocalMessageStatus][]> {
+    const keys: unknown[] = await this.db.messages.orderBy("[roomId+status]").uniqueKeys();
+    return keys.filter(
+      (k): k is [string, LocalMessageStatus] =>
+        Array.isArray(k) && typeof k[0] === "string" && k[1] === status,
+    );
+  }
+
   /** Recover media messages stuck in "pending" from a previous session.
    *  Fire-and-forget upload IIFEs are lost on reload/crash — this marks
    *  orphaned uploads as "failed" so the user sees a retry button instead
@@ -744,27 +757,33 @@ export class MessageRepository {
    *  @param maxAgeMs — only recover messages older than this (default 2 min) */
   async recoverStuckMedia(maxAgeMs = 2 * 60 * 1000): Promise<number> {
     const cutoff = Date.now() - maxAgeMs;
-    // Note: "status" has no standalone index (only [roomId+status] compound).
-    // Dexie falls back to a table scan, but this runs once at startup and
-    // the JS filter narrows results quickly — acceptable tradeoff.
-    return this.db.messages
-      .where("status")
-      .equals("pending")
-      .filter((m) => m.uploadProgress !== undefined && m.timestamp < cutoff)
-      .modify({
-        status: "failed" as LocalMessageStatus,
-        uploadProgress: undefined,
-      });
+    let count = 0;
+    for (const key of await this.roomStatusKeys("pending")) {
+      count += await this.db.messages
+        .where("[roomId+status]")
+        .equals(key)
+        .filter((m) => m.uploadProgress !== undefined && m.timestamp < cutoff)
+        .modify({
+          status: "failed" as LocalMessageStatus,
+          uploadProgress: undefined,
+        });
+    }
+    return count;
   }
 
   /** Remove cancelled upload messages older than the cutoff (cleanup from previous sessions) */
   async cleanupCancelledUploads(maxAgeMs = 5 * 60 * 1000): Promise<number> {
     const cutoff = Date.now() - maxAgeMs;
-    const cancelled = await this.db.messages
-      .where("status")
-      .equals("cancelled")
-      .filter((m) => m.timestamp < cutoff)
-      .toArray();
+    const cancelled: LocalMessage[] = [];
+    for (const key of await this.roomStatusKeys("cancelled")) {
+      cancelled.push(
+        ...(await this.db.messages
+          .where("[roomId+status]")
+          .equals(key)
+          .filter((m) => m.timestamp < cutoff)
+          .toArray()),
+      );
+    }
 
     if (cancelled.length === 0) return 0;
 
