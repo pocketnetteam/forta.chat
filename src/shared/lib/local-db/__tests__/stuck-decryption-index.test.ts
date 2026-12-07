@@ -110,6 +110,11 @@ async function queuedEventIds(db: ChatDatabase): Promise<string[]> {
 
 function makeWorker(db: ChatDatabase) {
   vi.spyOn(console, "info").mockImplementation(() => {});
+  // These tests check which messages get queued, not their decryption. A
+  // tick started by the re-queue would still be running when afterEach
+  // deletes the database (unhandled DatabaseClosedError).
+  vi.spyOn(DecryptionWorker.prototype as unknown as { scheduleNext(): void }, "scheduleNext")
+    .mockImplementation(() => {});
   return new DecryptionWorker(db, vi.fn().mockResolvedValue(null));
 }
 
