@@ -17,7 +17,7 @@ Commands inside plans (e.g. `npm run lint`, old paths like `com/bastyon/chat`, `
 
 | Plan | State | What is open |
 |---|---|---|
-| [2026-12-03-performance-reliability](2026-12-03-performance-reliability.md) | stages 1, 10 done | scroller, media cache, boot scans, post-sync order, swallowed errors, 8.5 MB chunk |
+| [2026-12-03-performance-reliability](2026-12-03-performance-reliability.md) | stages 1, 10, 12 done | scroller, media cache, boot scans, post-sync order, swallowed errors |
 | [AVATAR-UPLOAD-PEERTUBE](AVATAR-UPLOAD-PEERTUBE.md) | plan only; bug still live | avatar upload still posts to `pocketnet.app:8092`, which timed out again on 2026-12-03 — changing an avatar never completes |
 | [2026-11-17-keyboard-ownership-refactor](2026-11-17-keyboard-ownership-refactor.md) | code landed (phases 1–3) | device QA: bulk forward IME, caption focus, GIF/search overlays — see `manual-verification.md` |
 | [2026-11-08-local-node-proxy-networking](2026-11-08-local-node-proxy-networking.md) | code landed (+ boot offer + CORS relay + SDK rpc bridge) | device/browser QA (Local covers Api.rpc; ping stays remote) — see `manual-verification.md` |

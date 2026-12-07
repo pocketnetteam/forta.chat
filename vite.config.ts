@@ -5,6 +5,7 @@ import AutoImport from "unplugin-auto-import/vite";
 import Components from "unplugin-vue-components/vite";
 import { defineConfig } from "vite";
 import { manualChunks } from "./scripts/lib/vite-manual-chunks.mjs";
+import { stubRustCrypto } from "./scripts/lib/vite-stub-rust-crypto.mjs";
 
 const VIDEO_JS_ELEMENTS = new Set(["media-i18n", "video-player", "forta-video-skin", "hls-video"]);
 
@@ -64,6 +65,9 @@ export default defineConfig({
         return { code: `//${code.slice(2)}`, map: null };
       },
     },
+    // The SDK's Rust crypto (~8.5 MB WASM) is never initialised — keep it out
+    // of the build. See scripts/lib/vite-stub-rust-crypto.mjs.
+    stubRustCrypto(),
     // Strip `crossorigin` from HTML — breaks Electron's file:// protocol
     {
       name: "strip-crossorigin",

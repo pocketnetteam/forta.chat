@@ -6,6 +6,8 @@
  * SDK reaches them only through `import("./rust-crypto")` in initRustCrypto(),
  * which we never call (E2E is Bastyon's own). Forcing them into "matrix" turned
  * that lazy import into a startup modulepreload of ~9.7 MB.
+ * The build now replaces that import with a stub (vite-stub-rust-crypto.mjs);
+ * this rule stays for the dev server, which still serves the real chunk.
  *
  * @param {string} id
  * @returns {string | undefined}
