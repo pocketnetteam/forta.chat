@@ -25,6 +25,7 @@ import { useResolvedRoomName } from "@/entities/chat/lib/use-resolved-room-name"
 import { shouldSendOnEnter } from "../model/enter-key-behavior";
 import { isSendButtonVisible, isSendButtonDisabled } from "../model/send-button-state";
 import { insertEmojiAtCursor } from "../model/emoji-insertion";
+import { resolveForwardTextBody } from "../model/forward-text-body";
 import { deriveInputLayout } from "../model/input-layout";
 import { isPeerKeysOk } from "../model/peer-keys-ok";
 import { isNative } from "@/shared/lib/platform";
@@ -391,7 +392,7 @@ const handleSend = async () => {
             toast(t("forward.mediaFailed"), "error", 5000);
           }
         } else {
-          const forwardContent = rawText || fwd.content || forwardPreviewText.value;
+          const forwardContent = resolveForwardTextBody(rawText, fwd.content, forwardPreviewText.value);
           inserted = await sendForward(forwardContent, forwardMeta);
         }
         if (inserted !== false) chatStore.cancelForward();
