@@ -69,6 +69,7 @@ import { parseCallLinkBody, callLinkPreview } from "@/shared/lib/call-link";
 import type { ChatDbKit, ParsedMessage, LocalRoom } from "@/shared/lib/local-db";
 import type { RoomChange } from "@/shared/lib/local-db";
 import { ChatDatabase, useLiveQuery, localToMessage, localToMessages, deriveOutboundStatus, readUserAliases, needsSystemPreviewRepair } from "@/shared/lib/local-db";
+import { logCatch } from "@/shared/lib/log-catch";
 import type { ChatRoom, FileInfo, ForwardingMessage, LinkPreview, Message, PeerKeysStatus, PollInfo, ReplyTo, TransferInfo } from "./types";
 import { MessageStatus, MessageType, POST_SHARE_ROOM_ID } from "./types";
 import { resolveCachedRoomsAddress } from "./cached-rooms-address";
@@ -1465,7 +1466,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
             return chatDbKitRef.value?.eventWriter.clearUnread(roomId);
           }
         })
-        .catch(() => {});
+        .catch(logCatch("[chat-store] Clear unread on room open"));
       return;
     }
 
@@ -1476,7 +1477,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       .reduce((max, m) => (m.timestamp > max ? m.timestamp : max), 0) ?? 0;
 
     if (lastInboundTs > 0) {
-      commitReadWatermark(roomId, lastInboundTs).catch(() => {});
+      commitReadWatermark(roomId, lastInboundTs).catch(logCatch("[chat-store] Read watermark commit"));
     }
   };
 
@@ -1991,7 +1992,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       getAllRooms: () => chatDbKitRef.value!.rooms.getAllRooms(),
       // Soft-delete (tombstone) instead of hard-delete: a mistaken orphan is
       // recoverable (revived on next sync, GC'd after 30 days) — no data loss.
-      deleteRooms: (ids) => chatDbKitRef.value!.rooms.bulkTombstoneRooms(ids, "removed").catch(() => {}),
+      deleteRooms: (ids) => chatDbKitRef.value!.rooms.bulkTombstoneRooms(ids, "removed").catch(logCatch("[chat-store] Room cleanup tombstone")),
       isRoomInSdk: (id) => !!matrixService.getRoom(id),
       getRoomHistoryVisibility: (id) => {
         try {
@@ -2508,7 +2509,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
       // Phase 1: cache (fast, from Dexie/localStorage)
       if (!messages.value[roomId]?.length) {
-        await loadCachedMessages(roomId).catch(() => {});
+        await loadCachedMessages(roomId).catch(logCatch("[chat-store] Cached messages load"));
       }
 
       if (generation !== currentViewportGeneration) return;
@@ -2729,7 +2730,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         const batch = remaining.slice(offset, offset + 3);
         if (batch.length === 0) return;
         Promise.all(batch.map(room => {
-          return messages.value[room.id]?.length ? Promise.resolve() : loadCachedMessages(room.id).catch(() => {});
+          return messages.value[room.id]?.length ? Promise.resolve() : loadCachedMessages(room.id).catch(logCatch("[chat-store] Cached messages preload"));
         })).then(() => {
           if (offset + 3 < remaining.length) {
             scheduleIdle(() => loadNextBatch(offset + 3), 100);
@@ -4051,7 +4052,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
               const ts = (event as any)?.getTs?.() ?? (event as any)?.event?.origin_server_ts ?? 0;
               if (ts > 0) pendingReadWatermarks.set(roomId, ts);
             }
-          }).catch(() => {});
+          }).catch(logCatch("[chat-store] Pending read receipt on resume"));
         }
         pendingReadReceipts.clear();
       }
@@ -4084,7 +4085,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
           syncAllUnreadFromMatrix();
         }
       });
-    }).catch(() => {});
+    }).catch(logCatch("[chat-store] App state listener"));
   }
 
   /** Find a Matrix event in the room timeline closest to (<=) the given timestamp.
@@ -4235,7 +4236,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
             pendingReadWatermarks.delete(roomId);
             watermarkQueuedAt.delete(roomId);
           }
-        }).catch(() => {});
+        }).catch(logCatch("[chat-store] Read receipt send"));
       }
     }
 
@@ -4364,7 +4365,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     if (flushPromise && roomId) {
       flushPromise.then(() => {
         if (activeRoomId.value === roomId) _liveQueryGen.value++;
-      }).catch(() => {});
+      }).catch(logCatch("[chat-store] Write buffer flush on room switch"));
     }
     if (roomId !== previousRoomId) {
       if (roomId) beginRoomOpenQuiet();
@@ -4545,7 +4546,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       const prevTs = watermarkCoalesceTs;
       watermarkCoalesceRoomId = null;
       watermarkCoalesceTs = 0;
-      commitReadWatermark(prevRoom, prevTs).catch(() => {});
+      commitReadWatermark(prevRoom, prevTs).catch(logCatch("[chat-store] Coalesced read watermark commit"));
     }
 
     watermarkCoalesceRoomId = roomId;
@@ -6313,7 +6314,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
       // Seed outbound watermark in Dexie — this is the key fix for initial load
       if (chatDbKitRef.value && roomId && readUpToTimestamp > 0) {
-        chatDbKitRef.value.rooms.updateOutboundWatermark(roomId, readUpToTimestamp).catch(() => {});
+        chatDbKitRef.value.rooms.updateOutboundWatermark(roomId, readUpToTimestamp).catch(logCatch("[chat-store] Outbound watermark seed"));
       }
       if (msgs.length === 0) return;
 
@@ -7253,7 +7254,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       }
 
       // Enrich any still-unresolved reply previews from Dexie (non-blocking)
-      enrichUnresolvedReplies(roomId).catch(() => {});
+      enrichUnresolvedReplies(roomId).catch(logCatch("[chat-store] Reply preview enrichment"));
 
       return true;
     } catch (e) {
@@ -7619,7 +7620,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         raw.event_id as string,
         roomId,
         JSON.stringify(raw),
-      ).catch(() => {});
+      ).catch(logCatch("[chat-store] Live decryption enqueue"));
     }
   };
 
@@ -8169,9 +8170,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
             // Async: resolve precise timestamp, then commit watermark to Dexie
             resolveReceiptTimestamp(roomId, eventId, receiptTs).then(timestamp => {
               if (timestamp > 0 && chatDbKitRef.value) {
-                chatDbKitRef.value.rooms.markAsRead(roomId, timestamp).catch(() => {});
+                chatDbKitRef.value.rooms.markAsRead(roomId, timestamp).catch(logCatch("[chat-store] Own read receipt write"));
               }
-            }).catch(() => {});
+            }).catch(logCatch("[chat-store] Own read receipt timestamp"));
             continue;
           }
 
@@ -8184,9 +8185,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
                   readerAddress: matrixIdToAddress(userId),
                   roomId,
                   timestamp,
-                }).catch(() => {});
+                }).catch(logCatch("[chat-store] Peer read receipt write"));
               }
-            }).catch(() => {});
+            }).catch(logCatch("[chat-store] Peer read receipt timestamp"));
           }
         }
       }

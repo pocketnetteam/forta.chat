@@ -62,6 +62,7 @@ export type { BufferedWrite, WriteBufferOptions } from "./write-buffer";
 // Singleton management — one ChatDatabase instance per logged-in user
 // ---------------------------------------------------------------------------
 
+import { logCatch } from "@/shared/lib/log-catch";
 import { ChatDatabase } from "./schema";
 import { MessageRepository } from "./message-repository";
 import { RoomRepository } from "./room-repository";
@@ -180,7 +181,7 @@ export function initChatDb(
       // may have drifted/died, e.g. after the 502 key-outage) so the sidebar
       // preview refreshes on key arrival — the rest of the history decrypts
       // lazily as bubbles scroll into view. Also retry any live queue jobs.
-      decryptionWorker.recoverLatestStuckMessages(roomId).catch(() => {});
+      decryptionWorker.recoverLatestStuckMessages(roomId).catch(logCatch("[local-db] Stuck message recovery on key arrival"));
       decryptionWorker.retryForRoom(roomId);
     }, 500));
   };
@@ -212,14 +213,14 @@ export function initChatDb(
   // Start the outbound queue and pending decryption jobs immediately — both
   // are needed for live messaging. Heavy recovery table scans are deferred
   // below (WEE-97) so they don't compete with the first fullRoomRefresh.
-  strandedOpIdsPromise.then(() => syncEngine.processQueue()).catch(() => {});
+  strandedOpIdsPromise.then(() => syncEngine.processQueue()).catch(logCatch("[local-db] Outbound queue start"));
   // WEE-93: first re-queue jobs stranded in "processing" by a session that
   // died mid-tick (cheap indexed modify — NOT a table scan, safe before the
   // deferred recovery block), then start the decryption worker.
   decryptionWorker.recoverOrphanedProcessing()
-    .catch(() => {})
+    .catch(logCatch("[local-db] Orphaned decryption job recovery"))
     .then(() => decryptionWorker.tick())
-    .catch(() => {});
+    .catch(logCatch("[local-db] Decryption worker start"));
 
   // WEE-97: recovery/GC sweeps are full-table scans that used to run on every
   // login BEFORE the chat list was interactive, competing with fullRoomRefresh
@@ -236,7 +237,7 @@ export function initChatDb(
     strandedOpIdsPromise
       .then((ids) => syncEngine.recoverStrandedOps(ids))
       .then(() => syncEngine.processQueue())
-      .catch(() => {});
+      .catch(logCatch("[local-db] Stranded op recovery"));
 
     // Recover media uploads stuck in "pending" from a previous session (fire-and-forget IIFEs lost on reload/crash)
     messages.recoverStuckMedia().then((count) => {
@@ -260,7 +261,7 @@ export function initChatDb(
     // boot — older messages decrypt on demand when scrolled into view.
     decryptionWorker.recoverLatestStuckMessages().then((count) => {
       if (count > 0) console.info(`[local-db] Re-queued ${count} latest stuck encrypted message(s) for decryption`);
-    }).catch(() => {});
+    }).catch(logCatch("[local-db] Latest stuck message recovery"));
 
     // Post-migration: re-fetch and enqueue cross-device messages marked by v5 migration.
     // These have content="[encrypted]", decryptionStatus="pending", but no encryptedBody.
