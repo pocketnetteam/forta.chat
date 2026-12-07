@@ -8,6 +8,7 @@ import {
 import { useCallStore } from "@/entities/call";
 import { interruptedPlayoutGeneration, observePassiveCameraRoute, ownsIOSOutgoingRouting } from "./ios-outgoing-audio-routing";
 import { confirmFreshCamera, expectsCamera, expectsMicrophone } from "./ios-camera-handoff";
+import { syncAndroidMicrophone } from "./android-microphone";
 import { confirmInitialMicrophone } from "./ios-microphone-handoff";
 
 /**
@@ -106,7 +107,11 @@ export async function setupAudioWatchdog(): Promise<void> {
       // a watchdog tick during that window would forceStopAudio under a
       // call that is mid-setup — exactly the regression the watchdog is
       // meant to prevent.
-      if (callStore.activeCall || callStore.matrixCall) return;
+      if (callStore.matrixCall) {
+        await syncAndroidMicrophone(callStore.matrixCall);
+        return;
+      }
+      if (callStore.activeCall) return;
 
       // A connection nobody resolved is the single largest cause of the
       // "stuck after a call" reports, and it does NOT show up as

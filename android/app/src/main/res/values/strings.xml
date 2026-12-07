@@ -75,4 +75,6 @@
     <string name="updater_cancel">Cancel</string>
     <string name="updater_downloaded_percent">Downloaded %d%%</string>
     <string name="updater_download_error">Download error: %s</string>
+    <string name="call_microphone">Microphone</string>
+    <string name="call_microphone_control_failed">Could not confirm microphone state</string>
 </resources>

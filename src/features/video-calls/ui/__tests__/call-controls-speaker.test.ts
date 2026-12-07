@@ -71,13 +71,14 @@ vi.mock("@/shared/lib/native-calls/native-call-bridge", () => ({
   },
 }));
 
-vi.mock("../model/call-service", () => ({
+const selectMicrophone = vi.fn<(id: string) => Promise<boolean>>();
+vi.mock("../../model/call-service", () => ({
   useCallService: () => ({
     toggleMute: vi.fn(),
     toggleCamera: vi.fn(),
     toggleScreenShare: vi.fn(),
     hangup: vi.fn(),
-    setAudioDevice: vi.fn(),
+    setAudioDevice: selectMicrophone,
     setVideoDevice: vi.fn(),
   }),
 }));
@@ -89,7 +90,7 @@ const mediaDevicesState = {
   videoDevices: ref<unknown[]>([]),
   audioOutputDevices: ref<{ deviceId: string; label: string; kind: string }[]>([]),
 };
-vi.mock("../model/use-media-devices", () => ({
+vi.mock("../../model/use-media-devices", () => ({
   useMediaDevices: () => ({
     audioDevices: mediaDevicesState.audioDevices,
     videoDevices: mediaDevicesState.videoDevices,
@@ -120,6 +121,7 @@ describe("CallControls — native speaker toggle (WEE-60)", () => {
   beforeEach(async () => {
     setActivePinia(createPinia());
     platformMock.isNative = true;
+    mediaDevicesState.audioDevices.value = [];
     mediaDevicesState.audioOutputDevices.value = [];
     setAudioDevice.mockClear();
     toastSpy.mockClear();
@@ -127,6 +129,54 @@ describe("CallControls — native speaker toggle (WEE-60)", () => {
     audioDevicesCb = null;
     vi.stubGlobal("useI18n", () => ({ t: (k: string) => k }));
     CallControls = (await import("../CallControls.vue")).default;
+  });
+
+  it.each([true, false])("offers WebView inputs only when the call can select one (native engine=%s)", async native => {
+    const store = useCallStore();
+    store.setActiveCall(makeCall("voice"));
+    store.setMatrixCall({ peerConn: native ? { getUserMediaForCall: vi.fn() } : {} });
+    mediaDevicesState.audioDevices.value = [{ deviceId: "mic", label: "QA microphone", kind: "audioinput" }];
+    const wrapper = mount(CallControls);
+    const menuButton = wrapper.findAll("button").find(button => /devices/i.test(button.attributes("title") ?? ""));
+    if (!menuButton) throw new Error("Missing device menu");
+    await menuButton.trigger("click");
+    await flushPromises();
+    expect(wrapper.text().includes("QA microphone")).toBe(!native);
+    expect(wrapper.find('[data-testid="speaker-toggle"]').exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it.each([false, true])("changes the checked and saved microphone only after adoption (adopted=%s)", async adopted => {
+    const store = useCallStore();
+    store.setActiveCall(makeCall("voice"));
+    store.setMatrixCall({ peerConn: {} });
+    localStorage.setItem("bastyon_call_audio_device", "working");
+    mediaDevicesState.audioDevices.value = [
+      { deviceId: "working", label: "Working mic" }, { deviceId: "requested", label: "Requested mic" },
+    ];
+    const pending = Promise.withResolvers<boolean>();
+    selectMicrophone.mockReturnValueOnce(pending.promise);
+    const wrapper = mount(CallControls);
+    const menuButton = wrapper.findAll("button").find(button => /devices/i.test(button.attributes("title") ?? ""));
+    if (!menuButton) throw new Error("Missing device menu");
+    await menuButton.trigger("click");
+    await flushPromises();
+    const [working, requested] = wrapper.findAll("button.device-item");
+    const active = () => wrapper.get(".device-item--active").text();
+    try {
+      await requested.trigger("click");
+      expect(selectMicrophone).toHaveBeenCalledWith("requested");
+      expect(active()).toBe(working.text());
+      expect(localStorage.getItem("bastyon_call_audio_device")).toBe("working");
+      pending.resolve(adopted);
+      await flushPromises();
+      expect(active()).toBe(adopted ? requested.text() : working.text());
+      expect(localStorage.getItem("bastyon_call_audio_device")).toBe(adopted ? "requested" : "working");
+    } finally {
+      pending.resolve(adopted);
+      wrapper.unmount();
+      localStorage.removeItem("bastyon_call_audio_device");
+    }
   });
 
   it("renders a standalone speaker toggle on native even with no enumerated audiooutput (A4)", () => {
