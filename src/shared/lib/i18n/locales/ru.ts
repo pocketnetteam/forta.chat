@@ -670,6 +670,7 @@ export const ru: Record<TranslationKey, string> = {
   "call.warning.noOutboundAudio": "Нет исходящего звука — проверьте микрофон.",
   "call.warning.noRelay": "Соединение не установлено, relay-сервер недоступен — эта сеть может блокировать прямые звонки.",
   "call.warning.torBypassed": "Звонки идут мимо Tor: собеседник может видеть ваш IP-адрес.",
+  "call.error.microphoneControl": "Не удалось изменить состояние микрофона. Проверьте его на экране звонка Android.",
   "call.error.connectionLost": "Соединение со звонком потеряно.",
   "call.error.cameraUnavailable": "Не удалось включить камеру — звонок продолжается без видео.",
   "call.error.legacyWebView": "Браузерный движок устройства слишком старый для стабильных звонков. Обновите «Android System WebView» в Play Store.",

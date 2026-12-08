@@ -19,6 +19,12 @@ const props = withDefaults(defineProps<{ compact?: boolean }>(), { compact: fals
 
 const { audioDevices, videoDevices, audioOutputDevices, enumerateDevices } = useMediaDevices();
 
+// Android's native call engine routes its microphone through the OS.
+const selectableMicrophones = computed(() => {
+  const peer = callStore.matrixCall?.peerConn;
+  return peer && "getUserMediaForCall" in peer ? [] : audioDevices.value;
+});
+
 const showDeviceMenu = ref(false);
 const selectedAudioId = ref(localStorage.getItem(STORAGE_KEY_AUDIO) ?? "");
 const selectedVideoId = ref(localStorage.getItem(STORAGE_KEY_VIDEO) ?? "");
@@ -59,9 +65,10 @@ const selectAudio = async (deviceId: string) => {
   if (switching.value) return;
   switching.value = true;
   try {
-    selectedAudioId.value = deviceId;
-    saveDeviceChoice(STORAGE_KEY_AUDIO, deviceId);
-    await callService.setAudioDevice(deviceId);
+    if (await callService.setAudioDevice(deviceId)) {
+      selectedAudioId.value = deviceId;
+      saveDeviceChoice(STORAGE_KEY_AUDIO, deviceId);
+    }
   } finally {
     switching.value = false;
   }
@@ -201,12 +208,12 @@ watch(
         :class="compact ? 'w-64 max-h-[50vh]' : 'w-72 max-h-[60vh]'"
       >
         <!-- Microphone -->
-        <div v-if="audioDevices.length > 0" class="mb-2">
+        <div v-if="selectableMicrophones.length > 0" class="mb-2">
           <div class="mb-1 px-2 text-[11px] font-semibold uppercase tracking-wider text-white/40">
             {{ t("call.microphone") }}
           </div>
           <button
-            v-for="d in audioDevices"
+            v-for="d in selectableMicrophones"
             :key="d.deviceId"
             :disabled="switching"
             class="device-item flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] text-white/80 disabled:opacity-40"
@@ -273,7 +280,7 @@ watch(
 
         <!-- No devices -->
         <div
-          v-if="audioDevices.length === 0 && videoDevices.length === 0 && audioOutputDevices.length === 0"
+          v-if="selectableMicrophones.length === 0 && videoDevices.length === 0 && audioOutputDevices.length === 0"
           class="py-6 text-center text-sm text-white/30"
         >
           No devices found

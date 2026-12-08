@@ -166,6 +166,8 @@ class NativeRTCPeerConnection extends EventTarget {
 
   private listeners: PluginListenerHandle[] = [];
   private _closed = false;
+  private _microphoneCallId?: string;
+  private _microphoneBinding?: Promise<void>;
   private _cameraRelease?: Promise<void>;
   private _iceGatheringTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -401,6 +403,43 @@ class NativeRTCPeerConnection extends EventTarget {
     if (this._initError) {
       throw this._initError;
     }
+  }
+
+  async bindMicrophoneCall(callId: string): Promise<void> {
+    if (!callId || this._closed || (this._microphoneCallId && this._microphoneCallId !== callId)) {
+      throw new Error("Microphone peer does not own this call");
+    }
+    this._microphoneCallId = callId;
+    this._microphoneBinding ??= this._waitReady().then(async () => {
+      if (this._closed) throw new Error("Microphone peer has closed");
+      await NativeWebRTC.bindMicrophoneCall({ peerId: this._peerId, callId });
+    }).catch(error => {
+      this._microphoneBinding = undefined;
+      throw error;
+    });
+    await this._microphoneBinding;
+  }
+
+  getMicrophoneMutedForCall(callId: string): Promise<boolean> {
+    return this._callMicrophone(callId);
+  }
+
+  setMicrophoneMutedForCall(callId: string, muted: boolean): Promise<boolean> {
+    return this._callMicrophone(callId, muted);
+  }
+
+  private async _callMicrophone(callId: string, muted?: boolean): Promise<boolean> {
+    if (this._microphoneCallId !== callId) throw new Error("Unbound microphone peer");
+    await this.bindMicrophoneCall(callId);
+    if (this._closed) throw new Error("Microphone peer has closed");
+    const owner = { callId, peerId: this._peerId };
+    const result = muted === undefined
+      ? await NativeWebRTC.getCallMicrophoneMuted(owner)
+      : await NativeWebRTC.setCallMicrophoneMuted({ ...owner, muted });
+    if (this._closed || typeof result?.muted !== "boolean") {
+      throw new Error("Missing live microphone acknowledgement");
+    }
+    return result.muted;
   }
 
   /** Release physical capture for this connection after the SDK removes its video stand-in. */

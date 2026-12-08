@@ -5,7 +5,8 @@ const { currentStore } = vi.hoisted(() => ({ currentStore: {
 } }));
 vi.mock('@/entities/call', () => ({ useCallStore: () => currentStore }));
 vi.mock('@/entities/matrix', () => ({ getMatrixClientService: () => ({}) }));
-vi.mock('@/shared/lib/platform', () => ({ isIOS: true }));
+vi.mock('@/shared/lib/platform', () => ({ isIOS: true, isNative: true, isAndroid: false }));
+vi.mock('@/shared/lib/native-webrtc', () => ({ NativeWebRTC: {} }));
 vi.mock('./call-feeds', () => ({ updateFeeds: vi.fn() }));
 import { beginCameraCommand, confirmFreshCamera, expectsMicrophone } from './ios-camera-handoff';
 

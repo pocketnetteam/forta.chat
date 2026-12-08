@@ -6,6 +6,9 @@
 import type { MatrixCall } from "matrix-js-sdk-bastyon/lib/webrtc/call";
 import { CallStatus, useCallStore } from "@/entities/call";
 import { isAndroid, isNative } from "@/shared/lib/platform";
+import { requestWebMicrophone } from "./android-web-microphone";
+import { applyBrowserMicrophoneMute } from "./call-media";
+import { syncAndroidMicrophone } from "./android-microphone";
 import { tRaw } from "@/shared/lib/i18n";
 import { NativeWebRTC, installNativeWebRTCProxy, isNativeWebRTCEngineEnabled } from "@/shared/lib/native-webrtc";
 import { onConnectivityChange } from "@/shared/lib/connectivity";
@@ -74,6 +77,11 @@ let _networkChangeUnsubscribe: (() => void) | null = null;
 if (isAndroid && isNativeWebRTCEngineEnabled()) {
   installNativeWebRTCProxy();
 
+  NativeWebRTC.addListener("onNativeMicrophoneMute", ({ callId }) => {
+    const call = useCallStore().matrixCall as MatrixCall | null;
+    if (call && call.callId === callId) void syncAndroidMicrophone(call);
+  });
+
   // D-11: Listen for native audio errors. Stays inside the engine gate:
   // every emitter of this event (WebRTCPlugin.startLocalMedia and
   // NativeWebRTCManager's AudioSource/AudioTrack failures) sits on the native
@@ -86,6 +94,8 @@ if (isAndroid && isNativeWebRTCEngineEnabled()) {
       callStore.scheduleClearCall(1500);
     }
   });
+} else if (isAndroid) {
+  NativeWebRTC.addListener("onWebMicrophoneRequest", data => requestWebMicrophone(data, applyBrowserMicrophoneMute));
 }
 
 // Outside the engine gate on purpose: this acts on `matrixCall.peerConn`, the

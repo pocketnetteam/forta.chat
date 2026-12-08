@@ -69,7 +69,7 @@ export interface ElectronAPI {
   maximize: () => void;
   close: () => void;
   /** Focus / show the main window (e.g. notification click). */
-  show: () => void;
+  show: (reason?: "incoming-call") => void;
   onMaximized: (cb: () => void) => void;
   onUnmaximized: (cb: () => void) => void;
   torSetMode: (mode: ElectronTorMode) => Promise<ElectronTorStatusResult>;

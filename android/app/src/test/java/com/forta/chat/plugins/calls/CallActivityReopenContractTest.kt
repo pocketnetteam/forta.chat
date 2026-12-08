@@ -19,11 +19,6 @@ class CallActivityReopenContractTest {
     ).map { File(it) }.first { it.exists() }.readText()
 
     @Test
-    fun reopenedScreenReadsMuteFromTheNativeTrack() {
-        assertTrue(source.contains("isMuted = WebRTCPlugin.manager?.isAudioEnabled() == false"))
-    }
-
-    @Test
     fun reopenedScreenCountsFromWhenTheMediaConnected() {
         val start = source.indexOf("fun handleCallConnected()")
         val body = source.substring(start, source.indexOf("handler.post(timerRunnable)", start))

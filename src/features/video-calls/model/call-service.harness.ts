@@ -29,6 +29,7 @@ vi.mock('@capacitor/core', () => ({
 }));
 
 // Track addListener calls on NativeWebRTC
+export const mockNativeEngineEnabled = vi.fn(() => true);
 export const mockAddListener = vi.fn().mockResolvedValue({ remove: vi.fn() });
 export const mockNativeWebRTCMethods: Record<string, Mock> = {
   addListener: mockAddListener,
@@ -41,7 +42,7 @@ export const mockNativeWebRTCMethods: Record<string, Mock> = {
 
 vi.mock('@/shared/lib/native-webrtc', () => ({
   installNativeWebRTCProxy: vi.fn(),
-  isNativeWebRTCEngineEnabled: () => true,
+  isNativeWebRTCEngineEnabled: () => mockNativeEngineEnabled(),
   NativeWebRTC: new Proxy({}, {
     get: (_target, prop) => {
       if (typeof prop === 'string' && prop in mockNativeWebRTCMethods) {

@@ -6,7 +6,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
   minimize: () => ipcRenderer.send("win:minimize"),
   maximize: () => ipcRenderer.send("win:maximize"),
   close: () => ipcRenderer.send("win:close"),
-  show: () => ipcRenderer.send("win:show"),
+  show: (reason) => reason === "incoming-call"
+    ? ipcRenderer.send("win:show", "incoming-call")
+    : ipcRenderer.send("win:show"),
   onMaximized: (cb) => ipcRenderer.on("win:maximized", cb),
   onUnmaximized: (cb) => ipcRenderer.on("win:unmaximized", cb),
   torSetMode: (mode) => ipcRenderer.invoke("tor:set-mode", mode),

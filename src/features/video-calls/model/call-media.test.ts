@@ -23,6 +23,7 @@ describe('device switch keeps the mute state', () => {
       addTrack: vi.fn(),
     };
     mockCallStore.matrixCall = {
+      isRemoteOnHold: () => false,
       isMicrophoneMuted: vi.fn(() => kind === 'audio' && muted),
       isLocalVideoMuted: vi.fn(() => kind === 'video' && muted),
       peerConn: { getSenders: () => [{ track: oldTrack, replaceTrack }] },

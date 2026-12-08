@@ -38,7 +38,7 @@
 | Пуши и уведомления | 5 |
 | Bastyon, PKOIN, аккаунт | 10 |
 | Сеть: прокси, Tor, Electron | 3 |
-| Звонки — ведёт другой разработчик, в общий QA-проход не входят | 35 |
+| Звонки — ведёт другой разработчик, в общий QA-проход не входят | 37 |
 
 ---
 
@@ -1284,6 +1284,22 @@
 2026-12-07 (ветка звонков `refactor/calls-cleanup-2026-10` и `fix/bughunt-2026-10`); среди них
 есть и не-звонковые фиксы той же ветки (iOS Tor-загрузки, пуши iOS, баннер «Непрочитанные») —
 их проверяет тот же разработчик вместе со своей веткой.
+
+### Microphone recovery with a physical headset during a video upgrade
+
+- Change: the microphone recovery fix in this commit.
+- Devices: two QA accounts, a computer or phone with a removable headset, and a second device for listening.
+- During a voice call, disconnect the active headset while enabling video. Reconnect and select it in Forta. Confirm the peer hears speech again, the mute button shows the correct state, and video continues.
+- Repeat after explicitly muting the microphone. The peer must hear silence throughout the switch and hear speech only after unmuting. Repeat with the headset saved as the preferred input and a new call.
+- Status: ☐ Physical headset removal and speech intelligibility at the receiving device need manual verification.
+
+### Android microphone mute across call screens and audio interruptions
+
+- Change: the Android microphone acknowledgement fix in this commit.
+- Devices: two QA accounts, an Android phone using the native WebRTC engine, and a receiving device.
+- Mute from the Android call screen, return to Forta and verify the microphone button still shows muted. Unmute in Forta, reopen the Android call screen, and check its button and the audio at the receiver. Repeat in the opposite order.
+- While explicitly muted, interrupt and restore Android audio focus. The receiver should stay silent until the user unmutes. End the call and reconnect to verify the new call owns its microphone.
+- Status: ☐ Device-specific audio-focus interruption and recovery need manual verification.
 
 ### VoIP-pusher iOS регистрируется под app_id своей среды APNs
 - Коммит: (коммит с `ApsEnvironment` в `VoIPPushCoordinator.swift`)

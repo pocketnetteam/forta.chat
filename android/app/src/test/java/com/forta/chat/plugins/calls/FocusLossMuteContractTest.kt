@@ -51,18 +51,10 @@ class FocusLossMuteContractTest {
     }
 
     @Test
-    fun releaseFocusLossMute_unmutesOnlyARecordedFocusLossMute() {
-        val body = block(service, "private\\s+fun\\s+releaseFocusLossMute\\s*\\(")
-        val gate = body.indexOf("focusLossMute.release()")
-        val unmute = body.indexOf("setAudioEnabled(true)")
-        assertTrue("the unmute must sit behind the record:\n$body", gate >= 0 && unmute > gate)
-    }
-
-    @Test
     fun outgoingConnection_releasesTheMuteTelecomsOwnFocusCaused() {
         val body = block(connections, "override\\s+fun\\s+onCreateOutgoingConnection\\s*\\(")
         val slot = body.indexOf("currentConnection = connection")
-        val release = body.indexOf("CallForegroundService.onTelecomTookCall()")
+        val release = body.indexOf("CallForegroundService.onTelecomTookCall(callId)")
         assertTrue(
             "Telecom's focus loss is delivered before this callback, so the connection must " +
                 "release the mute it caused, after taking the slot:\n$body",
