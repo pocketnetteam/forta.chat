@@ -668,6 +668,7 @@ export const en = {
   "call.warning.noOutboundAudio": "No outgoing audio — check your microphone.",
   "call.warning.noRelay": "Couldn't connect and no relay server was reachable — this network may block direct calls.",
   "call.warning.torBypassed": "Calls don't go through Tor: the other party can see your IP address.",
+  "call.error.microphoneControl": "Could not change the microphone state. Check it on the Android call screen.",
   "call.error.connectionLost": "Call connection lost.",
   "call.error.cameraUnavailable": "Couldn't turn the camera on — the call goes on without video.",
   "call.error.legacyWebView": "Your device's browser engine is too old for stable calls. Update Android System WebView from the Play Store.",

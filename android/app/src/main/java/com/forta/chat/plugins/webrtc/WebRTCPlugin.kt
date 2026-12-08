@@ -59,6 +59,21 @@ class WebRTCPlugin : Plugin() {
         // it is set up exactly once on the first call-time entry point.
         manager = NativeWebRTCManager(context).also { ownManager = it }
 
+        ownManager?.onWebMicrophoneRequest = { request ->
+            notifyListeners("onWebMicrophoneRequest", JSObject().apply {
+                put("callId", request.callId)
+                put("requestId", request.requestId)
+                put("muted", request.muted)
+            })
+        }
+        ownManager?.onNativeMicrophoneMute = { state ->
+            notifyListeners("onNativeMicrophoneMute", JSObject().apply {
+                put("callId", state.callId)
+                put("peerId", state.peerId)
+                put("muted", state.muted)
+            })
+        }
+
         // Wire CallActivity native hangup → JS event
         com.forta.chat.plugins.calls.CallActivity.onNativeHangup = {
             notifyListeners("onNativeHangup", JSObject())
@@ -435,10 +450,81 @@ class WebRTCPlugin : Plugin() {
     }
 
     @PluginMethod
-    fun setAudioEnabled(call: PluginCall) {
-        val enabled = call.getBoolean("enabled", true) ?: true
-        manager?.setAudioEnabled(enabled)
+    fun bindMicrophoneCall(call: PluginCall) = withMicrophone(call) { mic, callId, peerId ->
+        mic.bind(callId, peerId)
         call.resolve()
+    }
+
+    @PluginMethod
+    fun getCallMicrophoneMuted(call: PluginCall) = withMicrophone(call) { mic, callId, peerId ->
+        val state = mic.read(callId, peerId)
+        call.resolve(JSObject().put("muted", state.muted))
+    }
+
+    @PluginMethod
+    fun setCallMicrophoneMuted(call: PluginCall) = withMicrophone(call) { mic, callId, peerId ->
+        val muted = requireNotNull(call.data.opt("muted") as? Boolean) { "Missing microphone state" }
+        val state = mic.set(callId, peerId, muted)
+        com.forta.chat.plugins.calls.CallActivity.refreshMicrophone(callId)
+        call.resolve(JSObject().put("muted", state.muted))
+    }
+
+    @PluginMethod
+    fun bindWebMicrophoneCall(call: PluginCall) {
+        val own = ownManager
+        val callId = call.getString("callId")
+        val muted = call.data.opt("muted") as? Boolean
+        if (own == null || own !== manager || callId.isNullOrBlank() || muted == null) {
+            call.reject("Missing browser microphone owner or state")
+            return
+        }
+        own.webMicrophone.bind(callId, muted)
+        com.forta.chat.plugins.calls.CallActivity.refreshMicrophone(callId)
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun startWebMicrophoneRequest(call: PluginCall) {
+        val own = ownManager
+        val callId = call.getString("callId")
+        val requestId = call.getInt("requestId")
+        val started = own != null && own === manager && !callId.isNullOrBlank() && requestId != null &&
+            own.webMicrophone.start(callId, requestId)
+        call.resolve(JSObject().put("started", started))
+    }
+
+    @PluginMethod
+    fun confirmWebMicrophoneState(call: PluginCall) {
+        val own = ownManager
+        val callId = call.getString("callId")
+        val requestId = call.getInt("requestId")
+        val muted = call.data.opt("muted") as? Boolean
+        if (own == null || own !== manager || callId.isNullOrBlank() || requestId == null ||
+            requestId < 0 || !call.data.has("muted") || (muted == null && !call.data.isNull("muted"))) {
+            call.reject("Invalid browser microphone acknowledgement")
+            return
+        }
+        val afterRequestId = call.getInt("afterRequestId") ?: 0
+        if (own.webMicrophone.confirm(callId, requestId, muted, afterRequestId)) {
+            val failed = call.getBoolean("failed") == true || (requestId > 0 && muted == null)
+            com.forta.chat.plugins.calls.CallActivity.refreshMicrophone(callId, failed)
+        }
+        call.resolve()
+    }
+
+    private fun withMicrophone(call: PluginCall, operation: (CallMicrophone, String, String) -> Unit) {
+        val own = ownManager
+        val callId = call.getString("callId")
+        val peerId = call.getString("peerId")
+        if (own == null || own !== manager || callId.isNullOrBlank() || peerId.isNullOrBlank()) {
+            call.reject("Missing live microphone owner")
+            return
+        }
+        try {
+            operation(own.microphone, callId, peerId)
+        } catch (e: Exception) {
+            call.reject("Microphone operation could not be confirmed", e)
+        }
     }
 
     @PluginMethod
@@ -518,6 +604,10 @@ class WebRTCPlugin : Plugin() {
         val callId = call.getString("callId") ?: ""
         val direction = call.getString("direction") ?: "outgoing"
 
+        ownManager?.takeIf { it === manager }?.let {
+            it.microphone.open(callId)
+            it.webMicrophone.open(callId)
+        }
         // Start foreground service to keep call alive in background. Keyed by
         // callId so this call's own stop, however late, cannot end the next one.
         com.forta.chat.plugins.calls.CallForegroundService.start(
@@ -533,7 +623,13 @@ class WebRTCPlugin : Plugin() {
     @PluginMethod
     fun dismissCallUI(call: PluginCall) {
         val callId = call.getString("callId")
-        callId?.let { com.forta.chat.plugins.calls.CallActivity.endCameraRequests(it) }
+        callId?.let {
+            ownManager?.takeIf { owner -> owner === manager }?.apply {
+                microphone.end(it)
+                webMicrophone.end(it)
+            }
+            com.forta.chat.plugins.calls.CallActivity.endCameraRequests(it)
+        }
         // The call screen is process-wide like the service: a finalize that
         // reaches native after the next call's launchCallUI must not close that
         // call's screen (`redial5`, 2026-09-18: the conversation went on with

@@ -40,7 +40,18 @@ export interface NativeWebRTCPlugin {
   }): Promise<void>;
 
   startLocalMedia(options: { peerId?: string; hasVideo: boolean }): Promise<void>;
-  setAudioEnabled(options: { enabled: boolean }): Promise<void>;
+  bindWebMicrophoneCall(options: { callId: string; muted: boolean }): Promise<void>;
+  startWebMicrophoneRequest(options: { callId: string; requestId: number }): Promise<{ started: boolean }>;
+  confirmWebMicrophoneState(options: {
+    callId: string;
+    requestId: number;
+    muted: boolean | null;
+    afterRequestId?: number;
+    failed?: boolean;
+  }): Promise<void>;
+  bindMicrophoneCall(options: { peerId: string; callId: string }): Promise<void>;
+  getCallMicrophoneMuted(options: { peerId: string; callId: string }): Promise<{ muted: boolean }>;
+  setCallMicrophoneMuted(options: { peerId: string; callId: string; muted: boolean }): Promise<{ muted: boolean }>;
   releaseLocalCamera(options: { peerId: string }): Promise<void>;
   setVideoEnabled(options: { enabled: boolean }): Promise<void>;
   switchCamera(): Promise<void>;
@@ -145,6 +156,16 @@ export interface NativeWebRTCPlugin {
   addListener(
     event: "onNativeHangup",
     handler: (data: Record<string, never>) => void
+  ): Promise<PluginListenerHandle>;
+
+  addListener(
+    event: "onWebMicrophoneRequest",
+    handler: (data: { callId: string; requestId: number; muted: boolean }) => void
+  ): Promise<PluginListenerHandle>;
+
+  addListener(
+    event: "onNativeMicrophoneMute",
+    handler: (data: { callId: string; peerId: string; muted: boolean }) => void
   ): Promise<PluginListenerHandle>;
 
   addListener(

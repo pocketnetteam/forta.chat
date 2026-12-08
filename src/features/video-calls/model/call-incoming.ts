@@ -406,6 +406,8 @@ async function setUpIncomingCall(matrixCall: MatrixCall) {
       refreshPeerNameAsync(matrixCall.callId, peerAddress);
     }
     playRingtone();
+    // A minimized Electron window can still report visible and focused to the renderer.
+    globalThis.window?.electronAPI?.show?.("incoming-call");
   }
 
   // Auto-reject after 30s if still incoming (#10)

@@ -19,6 +19,8 @@ import { finalizeCall } from "./finalize-call";
 import { clearIncomingCallSeen } from "./incoming-call-dedup";
 import { cleanupRemoteFeedListener, mapSDKState, updateFeeds } from "./call-feeds";
 import { DIAGNOSTICS_WARNING_KEYS } from "./call-tor-facts";
+import { bindWebMicrophone } from "./android-web-microphone";
+import { syncAndroidMicrophone } from "./android-microphone";
 import { applySavedDevicesExact, getClient } from "./call-media";
 import { clearConnectingWatchdog, clearIncomingTimeout } from "./call-timers";
 
@@ -235,6 +237,8 @@ export function wireCallEvents(call: MatrixCall, direction: "outgoing" | "incomi
       stopAllSounds();
       clearIncomingTimeout();
       callStore.startTimer();
+      void syncAndroidMicrophone(call);
+      bindWebMicrophone(call);
       if (callStore.activeCall) {
         callStore.setActiveCall({
           ...callStore.activeCall,
@@ -303,6 +307,7 @@ export function wireCallEvents(call: MatrixCall, direction: "outgoing" | "incomi
     } : undefined;
   const onFeeds = (() => {
     updateFeeds(call);
+    bindWebMicrophone(call);
   }) as CallEventHandlerMap[CallEvent.FeedsChanged];
 
   const onHangup = (() => {
@@ -422,7 +427,14 @@ export function wireCallEvents(call: MatrixCall, direction: "outgoing" | "incomi
   // event often fires but the polling fires too for the same pc within
   // ~300ms. Mark the pc on first attach so path 2 is skipped. The
   // webrtcDiagnostics module itself also guards against double-wrap.
+  const bindMicrophone = (pc: RTCPeerConnection & { bindMicrophoneCall?: (callId: string) => Promise<void> }) => {
+    if (boundHandlers?.call !== call) return;
+    void pc.bindMicrophoneCall?.(call.callId).catch(error =>
+      console.warn("[call-service] could not bind the Android microphone:", error));
+  };
+  if (call.peerConn) bindMicrophone(call.peerConn);
   const onPeerConnectionCreated = (pc: RTCPeerConnection) => {
+    bindMicrophone(pc);
     if ((pc as unknown as Record<string, unknown>).__callServiceDiagAttached) return;
     (pc as unknown as Record<string, unknown>).__callServiceDiagAttached = true;
     // Before the diagnostics wrapper: the SDK adds the candidates it buffered
@@ -478,7 +490,7 @@ export function wireCallEvents(call: MatrixCall, direction: "outgoing" | "incomi
   // Fallback: if SDK doesn't emit PeerConnectionCreated, attach once peerConn is set
   const pcCheck = setInterval(() => {
     const pc: RTCPeerConnection | undefined = (call as any).peerConn;
-    if (pc && !(pc as any).__callServiceDiagAttached) {
+    if (pc) {
       clearInterval(pcCheck);
       onPeerConnectionCreated(pc);
     }

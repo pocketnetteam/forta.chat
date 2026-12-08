@@ -9,6 +9,8 @@ import { onScreenShareEnded } from "./screen-share-end";
 import { isIOS } from "@/shared/lib/platform";
 import { beginCameraCommand } from "./ios-camera-handoff";
 import { updateFeeds } from "./call-feeds";
+import { bindWebMicrophone, changeWebMicrophone } from "./android-web-microphone";
+import { syncAndroidMicrophone } from "./android-microphone";
 
 /**
  * Lightweight: just store device IDs in mediaHandler so the SDK uses them
@@ -44,16 +46,16 @@ export async function applySavedDevicesExact(call: MatrixCall) {
     if (!localStream) return;
 
     // Check audio
-    if (savedAudio) {
+    if (savedAudio && ownsLiveCall(call)) {
       const currentAudioTrack = localStream.getAudioTracks()[0];
       const currentAudioId = currentAudioTrack?.getSettings()?.deviceId ?? "";
-      if (currentAudioId !== savedAudio) {
+      if (currentAudioId !== savedAudio || currentAudioTrack?.readyState === "ended") {
         await setAudioDevice(savedAudio);
       }
     }
 
     // Check video
-    if (savedVideo && ownsLiveCamera(call)) {
+    if (savedVideo && ownsLiveCall(call)) {
       const currentVideoTrack = localStream.getVideoTracks()[0];
       if (currentVideoTrack) {
         const currentVideoId = currentVideoTrack.getSettings()?.deviceId ?? "";
@@ -80,28 +82,70 @@ export function getClient(): any {
 // still be pending when the next call takes the slot.
 const cameraChanges = new WeakMap<MatrixCall, Promise<boolean | undefined>>();
 
-function ownsLiveCamera(call: MatrixCall): boolean {
+function ownsLiveCall(call: MatrixCall): boolean {
   return useCallStore().matrixCall === call && call.state !== "ended";
 }
 
 let stopScreenShareWatch: (() => void) | null = null;
 
+function microphoneSender(call: MatrixCall) {
+  const screenAudio = call.localScreensharingStream?.getAudioTracks();
+  return call.peerConn?.getSenders().find(s => s.track?.kind === "audio" && !screenAudio?.includes(s.track));
+}
+
+function notifyMicrophoneState(call: MatrixCall) {
+  void call.sendMetadataUpdate().catch(e => console.warn("[call-service] microphone metadata update failed:", e));
+}
+
 export async function toggleMute() {
   const callStore = useCallStore();
   const call = callStore.matrixCall as MatrixCall | null;
-  if (!call) return;
+  if (!call || !ownsLiveCall(call)) return;
 
+  if (call.peerConn && "getUserMediaForCall" in call.peerConn) {
+    await syncAndroidMicrophone(call, !callStore.audioMuted);
+    return;
+  }
+
+  const feed = call.localUsermediaFeed;
+  const hasMic = feed?.stream.getAudioTracks().some(track => track.readyState !== "ended");
+  const requestedMute = !(feed && !hasMic ? callStore.audioMuted : call.isMicrophoneMuted());
+  await changeWebMicrophone(call, requestedMute, applyBrowserMicrophoneMute);
+}
+
+export async function applyBrowserMicrophoneMute(call: MatrixCall, requestedMute: boolean, stillCurrent = () => true): Promise<boolean | undefined> {
+  const callStore = useCallStore();
+  if (!stillCurrent() || !ownsLiveCall(call) || (call.peerConn && "getUserMediaForCall" in call.peerConn)) return;
   try {
-    const muted = call.isMicrophoneMuted();
-    await call.setMicrophoneMuted(!muted);
-    callStore.audioMuted = !muted;
+    const feed = call.localUsermediaFeed;
+    const missingMicrophone = feed && !feed.stream.getAudioTracks().some(track => track.readyState !== "ended");
+    if (missingMicrophone && requestedMute) {
+      // The SDK treats an empty feed as muted and can refuse to set mute when
+      // enumeration is empty. Remember the button press on the actual feed.
+      const track = microphoneSender(call)?.track;
+      if (track) track.enabled = false;
+      feed.setAudioVideoMuted(true, null);
+      callStore.audioMuted = true;
+      notifyMicrophoneState(call);
+      return true;
+    }
+    let actualMuted = await call.setMicrophoneMuted(requestedMute);
+    if (!stillCurrent() || !ownsLiveCall(call)) return;
+    // With no track the SDK first acquires one. The explicit feed mute can
+    // still be set after that upgrade; now apply the unmute to that track.
+    if (missingMicrophone && !requestedMute && actualMuted && feed.stream.getAudioTracks().some(track => track.readyState !== "ended")) {
+      actualMuted = await call.setMicrophoneMuted(false);
+    }
+    if (!stillCurrent() || !ownsLiveCall(call)) return;
+    callStore.audioMuted = actualMuted;
+    return actualMuted;
   } catch (e) {
     console.error("[call-service] toggleMute error:", e);
   }
 }
 
 async function applyCameraMute(call: MatrixCall, muted: boolean, restoreDevice: boolean) {
-  if (!ownsLiveCamera(call)) return;
+  if (!ownsLiveCall(call)) return;
   let actualMuted: boolean;
   try {
     const outgoing = isIOS && useCallStore().activeCall?.direction === "outgoing" && call.state === "connected";
@@ -113,10 +157,10 @@ async function applyCameraMute(call: MatrixCall, muted: boolean, restoreDevice: 
     }
   } catch (e) {
     console.error("[call-service] setLocalVideoMuted error:", e);
-    if (!ownsLiveCamera(call)) return;
+    if (!ownsLiveCall(call)) return;
     actualMuted = call.isLocalVideoMuted();
   }
-  if (!ownsLiveCamera(call)) return;
+  if (!ownsLiveCall(call)) return;
 
   const callStore = useCallStore();
   callStore.videoMuted = actualMuted;
@@ -132,7 +176,7 @@ async function applyCameraMute(call: MatrixCall, muted: boolean, restoreDevice: 
       await setVideoDevice(saved);
     }
   }
-  return ownsLiveCamera(call) ? actualMuted : undefined;
+  return ownsLiveCall(call) ? actualMuted : undefined;
 }
 
 async function changeCameraMute(call: MatrixCall, muted: boolean, fromToggle: boolean) {
@@ -187,74 +231,74 @@ export async function toggleScreenShare() {
   }
 }
 
-/**
- * Switch audio input device mid-call.
- *
- * Bypasses SDK's mediaHandler.setAudioInput which uses {ideal} constraint
- * (browser can silently return the old device). Instead we:
- * 1. getUserMedia with {exact: deviceId}
- * 2. sender.replaceTrack on the peer connection
- * 3. swap the track in the local MediaStream
- * 4. sync mediaHandler's stored input ID
- */
+// A saved-device restore and a manual selection can target the same sender.
+const microphoneChanges = new WeakMap<MatrixCall, Promise<boolean>>();
+
 export async function setAudioDevice(deviceId: string) {
-  const callStore = useCallStore();
+  const call = useCallStore().matrixCall as MatrixCall | null;
+  if (!call) return false;
+  const previous = microphoneChanges.get(call);
+  const apply = () => replaceMicrophone(call, deviceId);
+  const change = previous ? previous.then(apply) : apply();
+  microphoneChanges.set(call, change);
   try {
-    const call = callStore.matrixCall as MatrixCall | null;
-    if (!call) return;
+    return await change;
+  } finally {
+    if (microphoneChanges.get(call) === change) microphoneChanges.delete(call);
+  }
+}
 
-    // 1. Acquire new track with {exact} constraint
-    const newStream = await navigator.mediaDevices.getUserMedia({
-      audio: { deviceId: { exact: deviceId } },
-    });
-    const newTrack = newStream.getAudioTracks()[0];
-    if (!newTrack) {
-      newStream.getTracks().forEach(t => t.stop());
-      console.error("[call-service] setAudioDevice: no audio track obtained");
-      return;
+async function replaceMicrophone(call: MatrixCall, deviceId: string) {
+  const pc = call.peerConn;
+  if (!pc || !ownsLiveCall(call) || "getUserMediaForCall" in pc) return false;
+  let adopted = false;
+  let unadopted: MediaStreamTrack | undefined;
+  try {
+    const capture = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: deviceId } } });
+    const [track] = capture.getAudioTracks();
+    if (!track) {
+      capture.getTracks().forEach(t => t.stop());
+      console.warn("[call-service] setAudioDevice: no audio track obtained");
+      return false;
     }
-    // A fresh track starts enabled, and the SDK mutes by disabling the
-    // track: without this a muted user goes live on the new mic.
-    newTrack.enabled = !call.isMicrophoneMuted();
+    unadopted = track;
+    const stream = call.localUsermediaStream;
+    if (!ownsLiveCall(call) || !stream) return false;
+    const sender = microphoneSender(call);
+    if (!sender) return false;
 
-    // 2. Replace track on the WebRTC sender
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const pc: RTCPeerConnection | undefined = (call as any).peerConn;
-    if (pc) {
-      const audioSender = pc.getSenders().find((s) => s.track?.kind === "audio");
-      if (audioSender) {
-        await audioSender.replaceTrack(newTrack);
-      } else {
-        console.warn("[call-service] No audio sender found on peer connection");
-      }
+    // Keep the new sender silent until it belongs to the feed. With no audio
+    // tracks the SDK reports muted even when the user has left the mic on.
+    const [beforeReplacement] = stream.getAudioTracks();
+    track.enabled = false;
+    await sender.replaceTrack(track);
+    if (!ownsLiveCall(call) || call.localUsermediaStream !== stream) return false;
+    const [oldTrack] = stream.getAudioTracks();
+    if (oldTrack && oldTrack !== beforeReplacement) {
+      // A concurrent SDK camera upgrade installed its own microphone in this
+      // very stream. Do not stop it or leave the sender carrying our capture.
+      if (sender.track === track) await sender.replaceTrack(oldTrack);
+      return false;
     }
-    // A mute pressed while replaceTrack ran disabled the old track only
-    // (review 2026-10-08, TS4); take the state again before the swap.
-    newTrack.enabled = !call.isMicrophoneMuted();
-
-    // 3. Swap track in local MediaStream so UI reflects new device
-    const localStream = call.localUsermediaStream;
-    if (localStream) {
-      const oldTrack = localStream.getAudioTracks()[0];
-      if (oldTrack) {
-        localStream.removeTrack(oldTrack);
-        oldTrack.stop();
-      }
-      localStream.addTrack(newTrack);
+    stream.addTrack(track);
+    if (oldTrack) {
+      stream.removeTrack(oldTrack);
+      oldTrack.stop();
     }
-
-    // 4. Sync mediaHandler's stored ID (so future calls use this device)
-    const client = getClient();
-    const mediaHandler = client?.getMediaHandler?.();
-    if (mediaHandler?.restoreMediaSettings) {
-      const savedVideo = localStorage.getItem("bastyon_call_video_device") ?? "";
-      mediaHandler.restoreMediaSettings(deviceId, savedVideo);
-    }
-
+    unadopted = undefined;
+    track.enabled = !call.isMicrophoneMuted() && !call.isRemoteOnHold();
+    adopted = true;
     updateFeeds(call);
+    bindWebMicrophone(call);
+    if (!oldTrack && !call.isMicrophoneMuted()) notifyMicrophoneState(call);
+    const mediaHandler = getClient()?.getMediaHandler?.();
+    mediaHandler?.restoreMediaSettings?.(deviceId, localStorage.getItem("bastyon_call_video_device") ?? "");
   } catch (e) {
     console.error("[call-service] setAudioDevice error:", e);
+  } finally {
+    unadopted?.stop();
   }
+  return adopted;
 }
 
 /**
@@ -265,7 +309,7 @@ export async function setAudioDevice(deviceId: string) {
 export async function setVideoDevice(deviceId: string) {
   const call = useCallStore().matrixCall as MatrixCall | null;
   const pc = call?.peerConn;
-  if (!call || !pc || !ownsLiveCamera(call)) return;
+  if (!call || !pc || !ownsLiveCall(call)) return;
   // The native peer accepts only hasVideo and returns a placeholder track.
   // A WebView device ID cannot select its camera; starting capture here
   // would reopen the camera even when muted. CallActivity owns camera flips.
@@ -281,13 +325,13 @@ export async function setVideoDevice(deviceId: string) {
     }
     unadopted = track;
     const localStream = call.localUsermediaStream;
-    if (!ownsLiveCamera(call) || !localStream) return;
+    if (!ownsLiveCall(call) || !localStream) return;
 
     track.enabled = !call.isLocalVideoMuted();
     const sender = pc.getSenders().find(candidate => candidate.track?.kind === "video");
     if (sender) await sender.replaceTrack(track);
     else console.warn("[call-service] No video sender found on peer connection");
-    if (!ownsLiveCamera(call)) return;
+    if (!ownsLiveCall(call)) return;
 
     // A mute pressed during replaceTrack disabled the old track.
     track.enabled = !call.isLocalVideoMuted();

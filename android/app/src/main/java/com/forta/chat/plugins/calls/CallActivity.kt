@@ -108,6 +108,15 @@ class CallActivity : Activity(), SensorEventListener {
         // Static callback for native video toggle (needs JS renegotiation)
         var onNativeVideoToggle: ((String, Int, Boolean) -> Unit)? = null
 
+        fun refreshMicrophone(callId: String, failed: Boolean = false) {
+            backstopHandler.post {
+                currentInstance?.takeIf { it.shownCallId == callId }?.apply {
+                    readMicrophone()
+                    if (failed) showMicrophoneError()
+                }
+            }
+        }
+
         private val cameraRequests = CallCameraRequests()
 
         fun confirmLocalVideoState(callId: String, requestId: Int, muted: Boolean) {
@@ -187,7 +196,7 @@ class CallActivity : Activity(), SensorEventListener {
     private var remoteAvatarText: TextView? = null
 
     // State
-    private var isMuted = false
+    private var isMuted: Boolean? = null
     private var isVideoEnabled = true
     private var callType = "video"
     private var callerName = "Unknown"
@@ -363,8 +372,7 @@ class CallActivity : Activity(), SensorEventListener {
         onCallConnected = { runOnUiThread { handleCallConnected() } }
         // A screen reopened mid-call: the mute the previous screen (or JS)
         // applied lives on the native track, not in this new instance.
-        isMuted = WebRTCPlugin.manager?.isAudioEnabled() == false
-        updateButtonStates()
+        readMicrophone()
         if (mediaConnected) handleCallConnected()
 
         Log.d(TAG, "CallActivity created: $callerName, type=$callType")
@@ -448,6 +456,7 @@ class CallActivity : Activity(), SensorEventListener {
             revealTap = null
             setIntent(intent)
             shownCallId = id
+            readMicrophone()
             callType = intent.getStringExtra(EXTRA_CALL_TYPE) ?: "voice"
             showLocalVideo(cameraRequests.open(id, callType == "video"))
         }
@@ -685,9 +694,39 @@ class CallActivity : Activity(), SensorEventListener {
     // -----------------------------------------------------------------------
 
     private fun toggleMute() {
-        isMuted = !isMuted
-        WebRTCPlugin.manager?.setAudioEnabled(!isMuted)
+        val owner = WebRTCPlugin.manager ?: return
+        if (owner.webMicrophone.owns(shownCallId)) {
+            val request = owner.webMicrophone.request(shownCallId) ?: return
+            readMicrophone()
+            owner.onWebMicrophoneRequest?.invoke(request)
+            // A suspended WebView may never answer. Its last confirmed mute is already unknown.
+            backstopHandler.postDelayed({
+                if (owner.webMicrophone.timeout(request.callId, request.requestId)) {
+                    refreshMicrophone(request.callId, failed = true)
+                }
+            }, com.forta.chat.plugins.webrtc.WebCallMicrophone.TIMEOUT_MS)
+            return
+        }
+        val state = runCatching { owner.microphone.toggle(shownCallId) }
+            .onFailure {
+                Log.w(TAG, "Microphone change not confirmed", it)
+                readMicrophone()
+                showMicrophoneError()
+            }.getOrNull() ?: return
+        isMuted = state.muted
         updateButtonStates()
+        owner.onNativeMicrophoneMute?.invoke(state)
+    }
+
+    private fun readMicrophone() {
+        val owner = WebRTCPlugin.manager
+        isMuted = if (owner?.webMicrophone?.owns(shownCallId) == true) owner.webMicrophone.read(shownCallId)
+            else runCatching { owner?.microphone?.read(shownCallId)?.muted }.getOrNull()
+        updateButtonStates()
+    }
+
+    private fun showMicrophoneError() {
+        android.widget.Toast.makeText(this, R.string.call_microphone_control_failed, android.widget.Toast.LENGTH_SHORT).show()
     }
 
     private fun toggleVideo() {
@@ -825,11 +864,17 @@ class CallActivity : Activity(), SensorEventListener {
     }
 
     private fun updateButtonStates() {
-        btnMute.setImageResource(if (isMuted) R.drawable.ic_mic_off else R.drawable.ic_mic)
-        btnMute.setBackgroundResource(if (isMuted) R.drawable.btn_call_control_active else R.drawable.btn_call_control)
-        val muteTint = if (isMuted) android.graphics.Color.parseColor("#1A1A2E") else android.graphics.Color.WHITE
+        btnMute.setImageResource(if (isMuted == true) R.drawable.ic_mic_off else R.drawable.ic_mic)
+        btnMute.setBackgroundResource(if (isMuted == true) R.drawable.btn_call_control_active else R.drawable.btn_call_control)
+        val muteTint = if (isMuted == true) android.graphics.Color.parseColor("#1A1A2E") else android.graphics.Color.WHITE
         btnMute.setColorFilter(muteTint)
-        findViewById<TextView>(R.id.label_mute)?.text = if (isMuted) getString(R.string.call_unmute) else getString(R.string.call_mute)
+        val microphoneLabel = getString(when (isMuted) {
+            true -> R.string.call_unmute
+            false -> R.string.call_mute
+            null -> R.string.call_microphone
+        })
+        btnMute.contentDescription = microphoneLabel
+        findViewById<TextView>(R.id.label_mute)?.text = microphoneLabel
 
         btnVideo.setImageResource(if (isVideoEnabled) R.drawable.ic_videocam else R.drawable.ic_videocam_off)
         btnVideo.setBackgroundResource(if (!isVideoEnabled) R.drawable.btn_call_control_active else R.drawable.btn_call_control)

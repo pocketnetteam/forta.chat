@@ -167,6 +167,22 @@ describe("setupAudioWatchdog — app resume audio recovery", () => {
     expect(mockForceStopAudio).not.toHaveBeenCalled();
   });
 
+  it("refreshes the live call's hardware mute when returning to the WebView", async () => {
+    const getMicrophoneMutedForCall = vi.fn().mockResolvedValue(true);
+    mockCallStore.matrixCall = {
+      callId: "native-call", state: "connected",
+      peerConn: { getUserMediaForCall: vi.fn(), getMicrophoneMutedForCall },
+    };
+    mockCallStore.audioMuted = false;
+    await (await reload()).setupAudioWatchdog();
+    await appStateChangeHandler!({ isActive: false });
+    expect(getMicrophoneMutedForCall).not.toHaveBeenCalled();
+    await appStateChangeHandler!({ isActive: true });
+    expect(getMicrophoneMutedForCall).toHaveBeenCalledExactlyOnceWith("native-call");
+    expect(mockCallStore.audioMuted).toBe(true);
+    expect(mockForceStopAudio).not.toHaveBeenCalled();
+  });
+
   it("does NOT trigger forceStopAudio when matrixCall is set but activeCall is null (mid-setup)", async () => {
     // Window during incoming call setup: handleIncomingCall on native sets
     // matrixCall first, then setActiveCall is gated behind user accept.

@@ -33,6 +33,8 @@ const {
 } = require("./smoke-env.cjs");
 
 const devServerUrl = app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL;
+const appUrl = devServerUrl || "app://chat/index.html";
+const appDocumentUrl = new URL(appUrl).href.split("#", 1)[0];
 const isDev = !!devServerUrl;
 const isSmoke = isElectronSmokeMode();
 const wantDevTools =
@@ -101,11 +103,12 @@ function bootElectronApp() {
     },
   ]);
 
-  function focusMainWindow() {
+  function focusMainWindow(activateForCall = false) {
     const win = mainWindow ?? BrowserWindow.getAllWindows()[0];
     if (!win) return;
     if (win.isMinimized()) win.restore();
     win.show();
+    if (activateForCall) app.focus({ steal: true });
     win.focus();
   }
 
@@ -155,8 +158,15 @@ function bootElectronApp() {
     ipcMain.on("win:close", () => {
       mainWindow?.close();
     });
-    ipcMain.on("win:show", () => {
-      focusMainWindow();
+    ipcMain.on("win:show", (event, reason) => {
+      const activateForCall = process.platform === "darwin" && reason === "incoming-call";
+      if (activateForCall) {
+        const contents = mainWindow?.webContents;
+        const frame = event.senderFrame;
+        if (!contents || event.sender !== contents || !frame || frame !== contents.mainFrame ||
+            frame.detached || frame.url.split("#", 1)[0] !== appDocumentUrl) return;
+      }
+      focusMainWindow(activateForCall);
     });
 
     ipcMain.handle("file:save", async (_event, fileName, buffer) => {
@@ -317,7 +327,6 @@ function bootElectronApp() {
       return { action: "deny" };
     });
 
-    const appUrl = devServerUrl || "app://chat/index.html";
     registerCallMediaPermissions(win, appUrl, { desktopCapturer, dialog, locale: app.getLocale() });
     win.loadURL(appUrl);
 

@@ -122,6 +122,10 @@ class NativeWebRTCManager(private val context: Context) {
      * would hand the next call a disposed track — or dispose one twice.
      */
     private val mediaLock = Any()
+    internal val microphone = CallMicrophone { com.forta.chat.plugins.calls.CallActivity.refreshMicrophone(it) }
+    internal val webMicrophone = WebCallMicrophone(android.os.SystemClock::elapsedRealtime)
+    internal var onWebMicrophoneRequest: ((WebMicrophoneRequest) -> Unit)? = null
+    internal var onNativeMicrophoneMute: ((MicrophoneState) -> Unit)? = null
     private val upgradedCamera = PeerCameraCapture()
     private var cameraReadiness: CameraReadiness? = null
     private var cameraLease: CameraDeviceSlot.Lease? = null
@@ -367,6 +371,7 @@ class NativeWebRTCManager(private val context: Context) {
             // raise hops to the worker thread and, with nothing sending yet, only
             // sets a flag.
             synchronized(mediaLock) {
+                microphone.addPeer(peerId)
                 enableAudioRecording(pc, peerId)
                 localAudioTrack?.let { attachLocalTrackLocked(it, "audio", peerId, "createPeerConnection") }
                 localVideoTrack?.let { attachLocalTrackLocked(it, "video", peerId, "createPeerConnection") }
@@ -702,7 +707,15 @@ class NativeWebRTCManager(private val context: Context) {
                 message = "AudioTrack creation failed",
             )
         }
-        localAudioTrack?.setEnabled(true)
+        try {
+            localAudioTrack?.let { microphone.install(it::enabled, it::setEnabled) }
+        } catch (e: RuntimeException) {
+            localAudioTrack?.dispose()
+            localAudioTrack = null
+            localAudioSource?.dispose()
+            localAudioSource = null
+            throw AudioInitException("audio_source_failed", "Unable to initialize the microphone mute state")
+        }
         if (localMediaCreatedAt == null) localMediaCreatedAt = System.currentTimeMillis()
         Log.d("WebRTCAudio", "startLocalAudio: AudioTrack created and enabled")
 
@@ -818,7 +831,14 @@ class NativeWebRTCManager(private val context: Context) {
         }
         for (id in targets) {
             val pc = peerConnections[id] ?: continue
-            pc.addTrack(track, listOf("stream0"))
+            if (kind == "audio") microphone.prepareAttach(id)
+            try {
+                pc.addTrack(track, listOf("stream0"))
+            } catch (e: RuntimeException) {
+                if (kind == "audio") microphone.cancelAttach(id)
+                throw e
+            }
+            if (kind == "audio") microphone.attach(id)
             Log.d(TAG, "[$id] $from: attached $kind track")
         }
     }
@@ -872,16 +892,10 @@ class NativeWebRTCManager(private val context: Context) {
         }
     }
 
-    fun setAudioEnabled(enabled: Boolean) {
-        // Reached from the audio-focus listener on the main thread while a call
-        // is being torn down on another; a disposed track must not take the UI
-        // thread with it.
-        runCatching { localAudioTrack?.setEnabled(enabled) }
-            .onFailure { Log.w(TAG, "setAudioEnabled on a disposed track", it) }
+    fun setMicrophoneFocus(callId: String, muted: Boolean) {
+        runCatching { microphone.focus(callId, muted) }
+            .onFailure { Log.w(TAG, "Microphone focus change failed", it) }
     }
-
-    /** Whether the local mic track is live; null without a track. */
-    fun isAudioEnabled(): Boolean? = runCatching { localAudioTrack?.enabled() }.getOrNull()
 
     fun switchCamera() {
         runCatching {
@@ -1034,9 +1048,11 @@ class NativeWebRTCManager(private val context: Context) {
         peerCreatedAt.remove(peerId)
         remoteVideo.forgetPeer(peerId)
         if (pc != null) {
+            microphone.retirePeer(peerId)
             if (peerConnections.isEmpty()) stopAudioRecording(pc, peerId)
             try {
                 pc.close()
+                microphone.removePeer(peerId)
             } catch (e: Exception) {
                 Log.e(TAG, "[$peerId] Error closing peer connection", e)
             }
@@ -1105,6 +1121,7 @@ class NativeWebRTCManager(private val context: Context) {
         }
         if (videoOnly) return
 
+        microphone.removeTrack()
         localAudioTrack?.dispose()
         localAudioTrack = null
         localAudioSource?.dispose()
@@ -1128,7 +1145,11 @@ class NativeWebRTCManager(private val context: Context) {
             .partition { (peerId, _) -> ReleaseScopePolicy.closes(peerCreatedAt[peerId], createdBefore) }
         closing.firstOrNull()?.let { (peerId, pc) -> stopAudioRecording(pc, peerId) }
         for ((peerId, pc) in closing) {
-            try { pc.close() } catch (_: Exception) {}
+            microphone.retirePeer(peerId)
+            try {
+                pc.close()
+                microphone.removePeer(peerId)
+            } catch (e: Exception) { Log.w(TAG, "Microphone peer close failed", e) }
             peerConnections.remove(peerId, pc)
             peerCreatedAt.remove(peerId)
             remoteVideo.forgetPeer(peerId)

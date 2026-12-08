@@ -204,8 +204,9 @@ class CallForegroundService : Service() {
          * goes out silent until hangup. A no-op when nothing was muted. See
          * [FocusLossMute].
          */
-        fun onTelecomTookCall() {
-            instance?.releaseFocusLossMute("Telecom took the outgoing call")
+        fun onTelecomTookCall(owner: String) {
+            instance?.takeIf { it.callId == owner && !isStartStale(owner) }
+                ?.releaseFocusLossMute("Telecom took the outgoing call")
         }
     }
 
@@ -269,7 +270,12 @@ class CallForegroundService : Service() {
                 val incomingName = intent.getStringExtra(EXTRA_CALLER_NAME)
                 callerName = if (incomingName.isNullOrBlank()) "Unknown" else incomingName
                 callType = intent.getStringExtra(EXTRA_CALL_TYPE) ?: "voice"
-                callId = intent.getStringExtra(CallActivity.EXTRA_CALL_ID).orEmpty()
+                val nextCallId = intent.getStringExtra(CallActivity.EXTRA_CALL_ID).orEmpty()
+                if (nextCallId != callId) {
+                    if (hasStarted) abandonAudioFocus()
+                    audioFocusChangeListener = focusListenerFor(nextCallId)
+                }
+                callId = nextCallId
                 hasStarted = true
                 generation = intent.getLongExtra(EXTRA_GENERATION, -1L)
                 // Re-assert liveness: a stop that ran on this same instance
@@ -704,7 +710,9 @@ class CallForegroundService : Service() {
     // -----------------------------------------------------------------------
 
     // D-09: Full audio focus change listener with duck/mute/restore
-    private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+    private var audioFocusChangeListener = focusListenerFor("")
+    private fun focusListenerFor(owner: String) = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        if (!hasStarted || instance !== this || callId != owner || isStartStale(owner)) return@OnAudioFocusChangeListener
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                 // D-09: Lower volume to ~30%
@@ -722,7 +730,7 @@ class CallForegroundService : Service() {
                 // own call, which is the call itself, not an interruption.
                 if (focusLossMute.onTransientLoss(telecomOwnsCall = CallConnectionService.currentConnection != null)) {
                     Log.d("WebRTCAudio", "Focus: TRANSIENT_LOSS — muting mic")
-                    WebRTCPlugin.manager?.setAudioEnabled(false)
+                    WebRTCPlugin.manager?.setMicrophoneFocus(owner, true)
                 } else {
                     Log.d("WebRTCAudio", "Focus: TRANSIENT_LOSS while our Telecom call is up — mic stays on")
                 }
@@ -761,7 +769,7 @@ class CallForegroundService : Service() {
     private fun releaseFocusLossMute(reason: String) {
         if (!focusLossMute.release()) return
         Log.d("WebRTCAudio", "Unmuting the mic a focus loss muted: $reason")
-        WebRTCPlugin.manager?.setAudioEnabled(true)
+        WebRTCPlugin.manager?.setMicrophoneFocus(callId, false)
     }
 
     private fun requestAudioFocus() {

@@ -119,6 +119,45 @@ describe("NativeRTCPeerConnection proxy", () => {
     });
   });
 
+  describe("call-owned native microphone", () => {
+    type Peer = RTCPeerConnection & {
+      bindMicrophoneCall(callId: string): Promise<void>;
+      setMicrophoneMutedForCall(callId: string, muted: boolean): Promise<boolean>;
+      getMicrophoneMutedForCall(callId: string): Promise<boolean>;
+    };
+
+    it("binds once and confirms a native write and read for that peer", async () => {
+      const pc = new window.RTCPeerConnection() as Peer;
+      const { peerId } = getBridgeMethod("createPeerConnection").mock.calls[0][0] as { peerId: string };
+      try {
+        await Promise.all([pc.bindMicrophoneCall("A"), pc.bindMicrophoneCall("A")]);
+        expect(getBridgeMethod("bindMicrophoneCall")).toHaveBeenCalledExactlyOnceWith({ peerId, callId: "A" });
+        getBridgeMethod("setCallMicrophoneMuted").mockResolvedValueOnce({ muted: true });
+        await expect(pc.setMicrophoneMutedForCall("A", true)).resolves.toBe(true);
+        expect(getBridgeMethod("setCallMicrophoneMuted")).toHaveBeenCalledExactlyOnceWith({ peerId, callId: "A", muted: true });
+        getBridgeMethod("getCallMicrophoneMuted").mockResolvedValueOnce({ muted: false });
+        await expect(pc.getMicrophoneMutedForCall("A")).resolves.toBe(false);
+        await expect(pc.setMicrophoneMutedForCall("B", false)).rejects.toThrow();
+        expect(getBridgeMethod("setCallMicrophoneMuted")).toHaveBeenCalledTimes(1);
+      } finally { pc.close(); }
+    });
+
+    it("rejects a missing acknowledgement and an acknowledgement delivered after close", async () => {
+      const pc = new window.RTCPeerConnection() as Peer;
+      await pc.bindMicrophoneCall("A");
+      await expect(pc.getMicrophoneMutedForCall("A")).rejects.toThrow();
+      const reply = Promise.withResolvers<{ muted: boolean }>();
+      getBridgeMethod("setCallMicrophoneMuted").mockReturnValueOnce(reply.promise);
+      const muted = pc.setMicrophoneMutedForCall("A", true);
+      await tick();
+      pc.close();
+      reply.resolve({ muted: true });
+      await expect(muted).rejects.toThrow();
+      await expect(pc.setMicrophoneMutedForCall("A", false)).rejects.toThrow();
+      expect(getBridgeMethod("setAudioEnabled")).not.toHaveBeenCalled();
+    });
+  });
+
   describe("call-owned camera acquisition", () => {
     type CameraPeer = RTCPeerConnection & {
       releaseCameraForCall(): void;
