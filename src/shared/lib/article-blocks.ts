@@ -2,7 +2,10 @@
  * Editor.js block parsing for Bastyon article posts.
  *
  * Bastyon stores article bodies as Editor.js JSON in `post.message` when
- * `post.settings.v === "a"`. This module parses that JSON safely:
+ * `post.settings.v === "a"`. Text fields inside blocks are URI-encoded at
+ * publish time (`articleEncode` / `encodeURIComponent` via edjs.apply) and
+ * decoded on display (`articleDecode`). This module mirrors that decode
+ * step, then renders:
  *
  *  - `renderArticleText` → plain text for previews / list bubbles.
  *  - `renderArticleHtml` → sanitized HTML for full article view.
@@ -25,7 +28,129 @@ interface ParsedArticle {
 
 interface ArticleBlock {
   type?: string;
+  id?: string;
   data?: Record<string, unknown>;
+}
+
+/** Same as Bastyon `articleDecodeTry` — URI-decode without throwing on bare `%`. */
+function tryDecodeUri(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * Decode URI-encoded string fields in Editor.js blocks the way Bastyon's
+ * `edjs.apply(content, articleDecode)` does before render. Without this,
+ * article bodies show as `%D0%9F%D1%83%D1%82%D0%B5...` / `Un%20viaje...`.
+ */
+function decodeArticleBlocks(parsed: ParsedArticle): ParsedArticle {
+  return {
+    ...parsed,
+    blocks: parsed.blocks.map((block) => {
+      const type = block.type;
+      const data = block.data;
+      if (!type || !data) return block;
+      const decoded = decodeBlockData(type, data);
+      return decoded === data ? block : { ...block, data: decoded };
+    }),
+  };
+}
+
+function decodeBlockData(type: string, data: Record<string, unknown>): Record<string, unknown> {
+  switch (type) {
+    case "header":
+      return {
+        ...data,
+        text: typeof data.text === "string" ? tryDecodeUri(data.text) : data.text,
+      };
+    case "paragraph":
+      return {
+        ...data,
+        text: typeof data.text === "string" ? tryDecodeUri(data.text) : data.text,
+      };
+    case "quote":
+      return {
+        ...data,
+        text: typeof data.text === "string" ? tryDecodeUri(data.text) : data.text,
+        caption: typeof data.caption === "string" ? tryDecodeUri(data.caption) : data.caption,
+      };
+    case "code":
+      return {
+        ...data,
+        code: typeof data.code === "string" ? tryDecodeUri(data.code) : data.code,
+      };
+    case "image": {
+      const next: Record<string, unknown> = { ...data };
+      if (typeof next.caption === "string") next.caption = tryDecodeUri(next.caption);
+      const file = next.file;
+      if (file && typeof file === "object") {
+        const f = { ...(file as Record<string, unknown>) };
+        if (typeof f.url === "string") f.url = tryDecodeUri(f.url);
+        next.file = f;
+      }
+      return next;
+    }
+    case "list":
+      return decodeListData(data);
+    case "linkTool": {
+      const next: Record<string, unknown> = { ...data };
+      if (typeof next.link === "string") next.link = tryDecodeUri(next.link);
+      const meta = next.meta;
+      if (meta && typeof meta === "object") {
+        const m = { ...(meta as Record<string, unknown>) };
+        if (typeof m.title === "string") m.title = tryDecodeUri(m.title);
+        if (typeof m.description === "string") m.description = tryDecodeUri(m.description);
+        const image = m.image;
+        if (image && typeof image === "object") {
+          const img = { ...(image as Record<string, unknown>) };
+          if (typeof img.url === "string") img.url = tryDecodeUri(img.url);
+          m.image = img;
+        }
+        next.meta = m;
+      }
+      return next;
+    }
+    case "warning":
+      return {
+        ...data,
+        title: typeof data.title === "string" ? tryDecodeUri(data.title) : data.title,
+        message: typeof data.message === "string" ? tryDecodeUri(data.message) : data.message,
+      };
+    case "embed": {
+      const next: Record<string, unknown> = { ...data };
+      if (typeof next.embed === "string") next.embed = tryDecodeUri(next.embed);
+      if (typeof next.source === "string") next.source = tryDecodeUri(next.source);
+      if (typeof next.caption === "string") next.caption = tryDecodeUri(next.caption);
+      return next;
+    }
+    default:
+      return data;
+  }
+}
+
+/** List items may be bare strings or nested `{ content, items }` (Editor.js). */
+function decodeListData(data: Record<string, unknown>): Record<string, unknown> {
+  const decodeItem = (item: unknown): unknown => {
+    if (typeof item === "string") return tryDecodeUri(item);
+    if (!item || typeof item !== "object") return item;
+    const obj = item as Record<string, unknown>;
+    const next: Record<string, unknown> = { ...obj };
+    if (typeof next.content === "string") next.content = tryDecodeUri(next.content);
+    if (Array.isArray(next.items)) next.items = next.items.map(decodeItem);
+    return next;
+  };
+
+  // Bastyon encdec.list walks the whole data object (style + items).
+  if (!Array.isArray(data.items) && typeof data.content !== "string") {
+    // Flat string list stored as the data itself is uncommon; keep as-is.
+  }
+  const next: Record<string, unknown> = { ...data };
+  if (Array.isArray(next.items)) next.items = next.items.map(decodeItem);
+  if (typeof next.content === "string") next.content = tryDecodeUri(next.content);
+  return next;
 }
 
 /**
@@ -93,7 +218,9 @@ function tryParseBlocks(input: string): ParsedArticle | null {
 
   try {
     const parsed = JSON.parse(trimmed);
-    if (parsed && Array.isArray(parsed.blocks)) return parsed as ParsedArticle;
+    if (parsed && Array.isArray(parsed.blocks)) {
+      return decodeArticleBlocks(parsed as ParsedArticle);
+    }
   } catch {
     // fall through to repair attempt
   }
@@ -101,7 +228,9 @@ function tryParseBlocks(input: string): ParsedArticle | null {
   try {
     const repaired = repairJsonStrings(trimmed);
     const parsed = JSON.parse(repaired);
-    if (parsed && Array.isArray(parsed.blocks)) return parsed as ParsedArticle;
+    if (parsed && Array.isArray(parsed.blocks)) {
+      return decodeArticleBlocks(parsed as ParsedArticle);
+    }
   } catch {
     // repair failed — give up
   }
@@ -148,7 +277,7 @@ export function renderArticleText(input: string, opts: RenderTextOptions = {}): 
   if (!input) return "";
 
   const parsed = tryParseBlocks(input);
-  if (!parsed) return applyMaxLength(input, opts.maxLength);
+  if (!parsed) return applyMaxLength(tryDecodeUri(input), opts.maxLength);
 
   const lines: string[] = [];
   for (const block of parsed.blocks) {
@@ -348,7 +477,7 @@ export function renderArticleHtml(input: string): string {
   if (!input) return "";
 
   const parsed = tryParseBlocks(input);
-  if (!parsed) return `<p class="article-p">${linkifyToHtml(input)}</p>`;
+  if (!parsed) return `<p class="article-p">${linkifyToHtml(tryDecodeUri(input))}</p>`;
 
   const parts: string[] = [];
   for (const block of parsed.blocks) {
