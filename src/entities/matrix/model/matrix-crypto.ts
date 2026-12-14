@@ -79,13 +79,12 @@ interface CommonKeyStateEvent {
 
 /** Hard ceiling for the Pocketnet getuserprofile RPC that resolves
  *  participants' encryption keys (`getUsersInfoCb` → loadUsersInfo →
- *  psdk.userInfo.load). A blocked/slow node — typical under RU ISP filtering
- *  — used to leave `getusersinfo` pending forever, which wedged decryptKey,
- *  so the media `download()` promise never settled and the image spinner spun
- *  indefinitely (WEE-90 H1). On timeout we proceed with whatever keys are
- *  already cached; a genuine key gap then fails decrypt deterministically and
- *  the download path surfaces error+retry instead of an eternal spinner. */
-const GETUSERSINFO_TIMEOUT_MS = 15_000;
+ *  psdk.userInfo.load). Must exceed Local Node Proxy's per-RPC budget (30 s)
+ *  plus one gateway failover hop: a shorter ceiling timed out while the
+ *  underlying request stayed in SDK `temp`, so every Retry joined the same
+ *  hang. On timeout we proceed with whatever keys are already cached
+ *  (WEE-90 H1 — media download must not spin forever). */
+const GETUSERSINFO_TIMEOUT_MS = 45_000;
 
 // crypto.subtle access lives in shared/lib/crypto-worker/file-cipher.ts
 // (shared with the crypto Web Worker, WEE-92).

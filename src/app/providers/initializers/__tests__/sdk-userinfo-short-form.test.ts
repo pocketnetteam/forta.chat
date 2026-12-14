@@ -52,8 +52,10 @@ beforeAll(() => {
 
 const ADDR = "PPbNqCweFnTePQyXWR21B9jXWCiDJa2yYu";
 
+const COMPLETE_K = Array.from({ length: 12 }, (_, i) => `pub${i}`).join(",");
+
 const createSdk = () => {
-  const rpc = vi.fn().mockResolvedValue([{ address: ADDR, name: "Tech_support", k: "pub1,pub2", a: "about", s: "", l: "ru" }]);
+  const rpc = vi.fn().mockResolvedValue([{ address: ADDR, name: "Tech_support", k: COMPLETE_K, a: "about", s: "", l: "ru" }]);
   const instance = new PSDKCtor({
     app: {},
     api: { rpc },
@@ -98,22 +100,67 @@ describe("SDK participant profiles for encryption", () => {
 
   it("preserves participant keys when the profile name contains a literal percent sign", async () => {
     const { instance, rpc } = createSdk();
-    rpc.mockResolvedValueOnce([{ address: ADDR, id: 2, name: "100%", k: "pub1,pub2" }]);
+    rpc.mockResolvedValueOnce([{ address: ADDR, id: 2, name: "100%", k: COMPLETE_K }]);
     await expect(instance.userInfo.load([ADDR], true, true, true)).resolves.toMatchObject({
-      [ADDR]: { name: "100%", k: "pub1,pub2" },
+      [ADDR]: { name: "100%", k: COMPLETE_K },
     });
   });
 
-  it("does not mistake an older full-profile lookup's empty offline fallback for a verified absence", async () => {
+  it("forced light refresh succeeds while a hung full-profile update is still in flight", async () => {
+    // update:true on light must not join temp[userInfoFull] from a concurrent
+    // full-profile fetch — otherwise Retry fails with the hung request.
     const { instance, rpc } = createSdk();
     const pending = Promise.withResolvers<never>();
     const started = Promise.withResolvers<void>();
     rpc.mockImplementationOnce(() => { started.resolve(); return pending.promise; });
     const legacy = instance.userInfo.load([ADDR], false, true);
     await started.promise;
-    const strict = instance.userInfo.load([ADDR], true, true, true);
+
+    rpc.mockResolvedValueOnce([{ address: ADDR, name: "ok", k: COMPLETE_K }]);
+    await expect(instance.userInfo.load([ADDR], true, true, true)).resolves.toHaveProperty(ADDR);
+
     pending.reject(new Error("RPC unavailable"));
     await expect(legacy).resolves.toEqual({});
-    await expect(strict).rejects.toThrow();
+  });
+
+  it("forced refresh does not join a hung in-flight getuserprofile", async () => {
+    // Regression: withTimeout on getusersinfo does not cancel the SDK load;
+    // without this, update:true still latched onto temp[] and Retry never
+    // escaped a blackholed node.
+    const { instance, rpc } = createSdk();
+    const hung = Promise.withResolvers<never>();
+    const hungStarted = Promise.withResolvers<void>();
+    rpc.mockImplementationOnce(() => {
+      hungStarted.resolve();
+      return hung.promise;
+    });
+    const first = instance.userInfo.load([ADDR], true, false, true);
+    await hungStarted.promise;
+
+    rpc.mockResolvedValueOnce([{ address: ADDR, name: "ok", k: COMPLETE_K }]);
+    await expect(instance.userInfo.load([ADDR], true, true, true)).resolves.toHaveProperty(ADDR);
+
+    hung.reject(new Error("still hung"));
+    await expect(first).rejects.toThrow();
+  });
+
+  it("forced light refresh does not join a hung full-profile in-flight via alternativeGetStorage", async () => {
+    // Crypto uses light=true with alternativeGetStorage=userInfoFull. A hung
+    // full-profile load must not trap Retry on the light path.
+    const { instance, rpc } = createSdk();
+    const hung = Promise.withResolvers<never>();
+    const hungStarted = Promise.withResolvers<void>();
+    rpc.mockImplementationOnce(() => {
+      hungStarted.resolve();
+      return hung.promise;
+    });
+    const full = instance.userInfo.load([ADDR], false, false, true);
+    await hungStarted.promise;
+
+    rpc.mockResolvedValueOnce([{ address: ADDR, name: "ok", k: COMPLETE_K }]);
+    await expect(instance.userInfo.load([ADDR], true, true, true)).resolves.toHaveProperty(ADDR);
+
+    hung.reject(new Error("full still hung"));
+    await expect(full).rejects.toThrow();
   });
 });

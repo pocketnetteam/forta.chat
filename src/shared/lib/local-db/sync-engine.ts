@@ -33,12 +33,34 @@ const MATRIX_NOT_READY_RETRY_MS = 1_000;
 /** Re-poll interval when the SDK still holds an earlier attempt of the same
  *  send (see isSendInFlight). */
 const SEND_IN_FLIGHT_RETRY_MS = 2_000;
+/** Cap soft SendInFlight waits (~60 s at SEND_IN_FLIGHT_RETRY_MS). After an
+ *  aborted PUT the SDK can leave the local echo in SENDING/QUEUED; without a
+ *  budget the room's FIFO would soft-poll forever with no failed badge. */
+const SEND_IN_FLIGHT_SOFT_BUDGET = 30;
+
+/** Re-poll while participant keys are still loading / the last getusersinfo
+ *  timed out. Same idea as MATRIX_NOT_READY: do not burn maxRetries on a
+ *  transient key gap (proxy blip, Local Node seed, cold open). */
+const KEYS_NOT_READY_RETRY_MS = 3_000;
+/** Cap soft key waits (~60 s at KEYS_NOT_READY_RETRY_MS) so a permanently
+ *  unreachable proxy still ends in the failed badge and unblocks the room
+ *  FIFO instead of spinning forever. */
+const KEYS_NOT_READY_SOFT_BUDGET = 20;
 
 /** Matches the error MatrixClientService throws when a retry finds the SDK
  *  still sending that txnId (SEND_IN_FLIGHT_ERROR in entities/matrix
  *  send-transport.ts; matched by name so this layer needs no import from it). */
 function isSendInFlight(e: unknown): boolean {
   return e instanceof Error && e.name === "SendInFlightError";
+}
+
+/** ensureMembers / canBeEncrypt refused the send because keys are not ready. */
+function isKeysNotReady(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e);
+  return (
+    msg.includes(ENCRYPTION_REQUIRED_NO_KEYS)
+    || msg.includes("participant keys not loaded")
+  );
 }
 
 /** Outbound message-creating ops whose transport status is mirrored onto the
@@ -248,6 +270,12 @@ export class SyncEngine {
    *  its finally block. cancelMediaUpload() signals through this map to
    *  abort a running upload mid-flight. */
   private activeUploads = new Map<string, AbortController>();
+  /** Soft key-wait counts per pending op id. Cleared on hard failure or
+   *  successful send — not persisted; a process restart resets the budget. */
+  private keysNotReadySoftCounts = new Map<number, number>();
+  /** Soft SendInFlight re-poll counts per pending op id (same lifetime as
+   *  keysNotReadySoftCounts). */
+  private sendInFlightSoftCounts = new Map<number, number>();
   /** Becomes true the first time setOnline() is called with `true`.
    *  Guards against the "app started offline from a previous session and
    *  wakes up online without ever seeing setOnline(false)" case, where
@@ -692,6 +720,10 @@ export class SyncEngine {
       // to a DB we no longer own. The send itself already landed server-side;
       // the next engine instance will reconcile via Matrix sync.
       if (this.disposed) return;
+      if (op.id != null) {
+        this.keysNotReadySoftCounts.delete(op.id);
+        this.sendInFlightSoftCounts.delete(op.id);
+      }
       await this.db.pendingOps.delete(op.id!);
       this.onChange?.(op.roomId);
     } catch (e) {
@@ -701,17 +733,55 @@ export class SyncEngine {
       // limit wait, or a send still inside its network deadline). Not a
       // failure: re-poll without counting a retry, like the not-ready gate,
       // so a message the SDK is about to deliver is not marked failed.
-      if (isSendInFlight(e)) {
+      // Capped: a stuck SENDING/QUEUED echo after abort must still reach the
+      // failed badge and unblock the room FIFO.
+      if (isSendInFlight(e) && op.id != null) {
+        const softCount = (this.sendInFlightSoftCounts.get(op.id) ?? 0) + 1;
+        if (softCount <= SEND_IN_FLIGHT_SOFT_BUDGET) {
+          this.sendInFlightSoftCounts.set(op.id, softCount);
+          try {
+            await this.db.pendingOps.update(op.id, {
+              status: "pending",
+              nextAttemptAt: Date.now() + SEND_IN_FLIGHT_RETRY_MS,
+            });
+          } catch (dbErr) {
+            if (this.disposed || isDbClosedError(dbErr)) return;
+            throw dbErr;
+          }
+          return;
+        }
+        this.sendInFlightSoftCounts.delete(op.id);
+        // Fall through to normal retry/fail bookkeeping.
+      }
+
+      // Peer keys still loading / last getusersinfo failed: release without
+      // burning a retry and kick a refresh. Once keysLoadState is "loaded"
+      // with a real key gap, fall through to the normal retry budget so a
+      // peer who never published keys still ends in the failed badge.
+      // Soft waits are capped (KEYS_NOT_READY_SOFT_BUDGET) so a dead proxy
+      // cannot pin the room's FIFO forever.
+      if (isKeysNotReady(e) && op.id != null) {
         try {
-          await this.db.pendingOps.update(op.id!, {
-            status: "pending",
-            nextAttemptAt: Date.now() + SEND_IN_FLIGHT_RETRY_MS,
-          });
+          const roomCrypto = await this.getRoomCrypto(op.roomId);
+          const keysState = roomCrypto?.getKeysLoadState?.() ?? "idle";
+          const softCount = (this.keysNotReadySoftCounts.get(op.id) ?? 0) + 1;
+          if (
+            softCount <= KEYS_NOT_READY_SOFT_BUDGET
+            && (keysState === "loading" || keysState === "failed" || keysState === "idle")
+          ) {
+            this.keysNotReadySoftCounts.set(op.id, softCount);
+            void roomCrypto?.prepare?.(keysState === "failed").catch(() => { /* best-effort */ });
+            await this.db.pendingOps.update(op.id, {
+              status: "pending",
+              nextAttemptAt: Date.now() + KEYS_NOT_READY_RETRY_MS,
+            });
+            return;
+          }
+          this.keysNotReadySoftCounts.delete(op.id);
         } catch (dbErr) {
           if (this.disposed || isDbClosedError(dbErr)) return;
-          throw dbErr;
+          // Fall through to normal failure bookkeeping if the soft path broke.
         }
-        return;
       }
 
       try {
@@ -724,6 +794,10 @@ export class SyncEngine {
         // otherwise the user sees a red retry indicator on a message the
         // peer actually received (WEE-40).
         if (op.clientId && (await this.isMessageAlreadyConfirmed(op.clientId))) {
+          if (op.id != null) {
+            this.keysNotReadySoftCounts.delete(op.id);
+            this.sendInFlightSoftCounts.delete(op.id);
+          }
           await this.db.pendingOps.delete(op.id!);
           this.onChange?.(op.roomId);
           return;
@@ -741,6 +815,10 @@ export class SyncEngine {
         };
         if (retries >= op.maxRetries) {
           console.error("[SyncEngine] op failed, giving up:", logCtx, e);
+          if (op.id != null) {
+            this.keysNotReadySoftCounts.delete(op.id);
+            this.sendInFlightSoftCounts.delete(op.id);
+          }
           await this.db.pendingOps.update(op.id!, {
             status: "failed",
             retries,

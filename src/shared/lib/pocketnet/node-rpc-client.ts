@@ -114,7 +114,18 @@ export async function callPocketnetRpc<T = unknown>(
 ): Promise<RpcEnvelope<T> & Partial<T>> {
   const useLocal = !req.gatewaysOnly && rpcRouter?.shouldUseLocal() === true;
   if (useLocal) {
-    return callViaLocalNode<T>(req);
+    try {
+      return await callViaLocalNode<T>(req);
+    } catch (localErr) {
+      // Local mode used to fail closed: a bad seed left getuserprofile (and
+      // every pcrypto key load) stranded with no gateway path. Fall back to
+      // remotes so encryption keys can still resolve.
+      try {
+        return await callViaGateways<T>(req);
+      } catch {
+        throw localErr;
+      }
+    }
   }
 
   try {
