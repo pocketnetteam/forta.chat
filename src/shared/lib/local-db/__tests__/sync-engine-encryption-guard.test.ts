@@ -3,26 +3,11 @@ import { readFileSync } from "fs";
 import { resolve } from "path";
 
 /**
- * Regression tests for the "plaintext leak in encrypted 1:1 room" bug.
- *
- * Flow of the bug (pre-fix):
- *   1. SyncEngine picks up a pending send_message op.
- *   2. Calls roomCrypto.canBeEncrypt() — returns false because peer has
- *      not published their encryption keys yet (transient race during
- *      Matrix /sync), OR the chat is encrypted but the peer never will.
- *   3. Falls through to `matrixService.sendEncryptedText(roomId, { msgtype:
- *      "m.text", body: payload.content })` — a misleading name; this ships
- *      plaintext to the room.
- *   4. Peer (and anyone else joining later) sees the cleartext body.
- *
- * The fix requires a "requires encryption" signal on the PcryptoRoomInstance
- * so the sync engine can refuse to send plaintext when the room is private
- * (not public). Public / large rooms still send plaintext — that's the
- * Bastyon convention for open channels.
- *
- * Tests use source-level verification (matching the existing pattern in
- * matrix-crypto-can-be-encrypt.test.ts) because stubbing the full
- * Matrix/pcrypto harness is not worth the maintenance cost.
+ * Source-contract guards for the use-messages legacy send paths and the
+ * shared ENCRYPTION_REQUIRED_NO_KEYS tag. SyncEngine plaintext-refusal
+ * behaviour is covered at runtime by messaging-pipeline.test.ts (scenarios
+ * 1–4, 12); keep this file for the legacy UI path that the pipeline harness
+ * does not drive.
  */
 const getMatrixCryptoSource = () =>
   readFileSync(
@@ -55,55 +40,7 @@ describe("PcryptoRoomInstance.requiresEncryption — public-room discriminator",
     expect(roomIdx).toBeGreaterThan(-1);
     const section = source.slice(roomIdx, roomIdx + 4000);
     expect(section).toContain("requiresEncryption(): boolean");
-    // Must be true for non-public chats, false for public.
-    // The simplest correct implementation is `return !publicChat` — the
-    // test pins the negation against getIsChatPublic so the semantics
-    // cannot silently invert.
     expect(section).toMatch(/requiresEncryption\(\):\s*boolean\s*{[\s\S]{0,600}getIsChatPublic/);
-  });
-});
-
-describe("SyncEngine guards plaintext fallback in private rooms", () => {
-  it("syncSendMessage throws instead of shipping plaintext when encryption is required", () => {
-    const source = getSyncEngineSource();
-    const fnIdx = source.indexOf("syncSendMessage(");
-    expect(fnIdx).toBeGreaterThan(-1);
-    // Take a generous slice to cover the encrypt/else branches.
-    const end = source.indexOf("\n  private async syncSendFile", fnIdx);
-    const section = source.slice(fnIdx, end > -1 ? end : fnIdx + 3000);
-
-    // Must probe requiresEncryption before taking the plaintext branch.
-    expect(section).toContain("requiresEncryption");
-    // Must refuse rather than send plaintext when encryption is required
-    // but canBeEncrypt() returned false. Shared tag keeps grep stable.
-    expect(section).toContain("ENCRYPTION_REQUIRED_NO_KEYS");
-  });
-
-  it("syncSendFile guards attachments the same way", () => {
-    const source = getSyncEngineSource();
-    const fnIdx = source.indexOf("syncSendFile(");
-    expect(fnIdx).toBeGreaterThan(-1);
-    const end = source.indexOf("\n  private async syncEditMessage", fnIdx);
-    const section = source.slice(fnIdx, end > -1 ? end : fnIdx + 3000);
-    expect(section).toContain("requiresEncryption");
-  });
-
-  it("syncEditMessage guards edits the same way", () => {
-    const source = getSyncEngineSource();
-    const fnIdx = source.indexOf("syncEditMessage(");
-    expect(fnIdx).toBeGreaterThan(-1);
-    const end = source.indexOf("\n  private async syncDeleteMessage", fnIdx);
-    const section = source.slice(fnIdx, end > -1 ? end : fnIdx + 3000);
-    expect(section).toContain("requiresEncryption");
-  });
-
-  it("syncSendTransfer guards transfers the same way", () => {
-    const source = getSyncEngineSource();
-    const fnIdx = source.indexOf("syncSendTransfer(");
-    expect(fnIdx).toBeGreaterThan(-1);
-    const end = source.indexOf("\n  private async markMessageFailed", fnIdx);
-    const section = source.slice(fnIdx, end > -1 ? end : fnIdx + 3000);
-    expect(section).toContain("requiresEncryption");
   });
 });
 
