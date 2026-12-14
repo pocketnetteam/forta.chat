@@ -64,12 +64,21 @@ const toggleCaptionPosition = () => {
               :src="activeFile.previewUrl"
               class="max-h-full max-w-full object-contain"
             />
+            <!--
+              Size with h/w-full, not only max-*: BLANK_VIDEO_POSTER is a 1×1 GIF,
+              and Android WebView uses the poster as the video's intrinsic size, so
+              max-h/max-w alone collapses the element to 1×1 (black "empty" preview).
+              muted autoplay paints the first frame; controls still let the user pause.
+            -->
             <video
               v-else
               :src="activeFile.previewUrl"
               :poster="BLANK_VIDEO_POSTER"
               controls
-              class="max-h-full max-w-full"
+              muted
+              autoplay
+              playsinline
+              class="h-full w-full object-contain"
             />
           </template>
         </div>

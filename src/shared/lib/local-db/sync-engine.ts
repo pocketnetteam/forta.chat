@@ -8,6 +8,7 @@ import { buildTransferMessageBody } from "@/shared/lib/bastyon-link";
 import { withTimeout } from "@/shared/lib/with-timeout";
 import { describeSendError } from "./describe-send-error";
 import { mediaUploadTimeoutMs, runWithDeadline } from "./media-upload-deadline";
+import { isAbortError, isNonRetryableUploadError, isUploadFatal } from "./upload-error";
 
 type GetRoomCryptoFn = (roomId: string) => Promise<PcryptoRoomInstance | undefined>;
 type OnChangeCallback = (roomId: string) => void;
@@ -150,26 +151,6 @@ function computeBackoff(retries: number): number {
  *  vast majority of single-packet drops within ~6 s before falling back
  *  to the queue-level retry logic. Delays kept in ms. */
 const UPLOAD_RETRY_DELAYS_MS = [500, 1500, 4000] as const;
-
-/** Errors that the upload retry loop must NOT swallow. Aborts are user
- *  intent (cancelMediaUpload), and deterministic server-side failures are
- *  retry-immune — retrying just delays the failure UX. */
-function isUploadFatal(err: unknown): boolean {
-  if (err instanceof DOMException && err.name === "AbortError") return true;
-  if (err instanceof Error) {
-    // Matrix media repo returns 413 (payload too large) and 4xx auth/quota
-    // failures that are not retryable. We don't have typed errors at this
-    // layer, so substring-match the bare message — same approach the
-    // download path takes. Matches only digit groups that look like an
-    // HTTP-status mention (preceded by "status" or by start-of-message /
-    // whitespace + non-digit) so a filename like `meeting_403.mp3` doesn't
-    // poison the heuristic.
-    if (/(?:status\s*|^|\s)(?:413|415|401|403)\b|too large|payload too large/i.test(err.message)) {
-      return true;
-    }
-  }
-  return false;
-}
 
 /** AbortSignal-aware sleep. Resolves after `ms` or rejects immediately on
  *  abort — the latter is important so `cancelMediaUpload` can interrupt the
@@ -803,6 +784,16 @@ export class SyncEngine {
           return;
         }
 
+        // User cancelled the upload: cancelMediaUpload owns message + op
+        // deletion. Do not schedule retries or flip the bubble to "failed".
+        if (isAbortError(e)) {
+          if (op.id != null) {
+            this.keysNotReadySoftCounts.delete(op.id);
+            this.sendInFlightSoftCounts.delete(op.id);
+          }
+          return;
+        }
+
         const retries = op.retries + 1;
         const errorText = describeSendError(e);
         const logCtx = {
@@ -813,7 +804,11 @@ export class SyncEngine {
           maxRetries: op.maxRetries,
           error: errorText,
         };
-        if (retries >= op.maxRetries) {
+        // 413 / auth / quota: retrying the same bytes against the same
+        // nginx limit only prolongs the upload spinner. Fail the op and
+        // the bubble on the first hit.
+        const giveUp = retries >= op.maxRetries || isNonRetryableUploadError(e);
+        if (giveUp) {
           console.error("[SyncEngine] op failed, giving up:", logCtx, e);
           if (op.id != null) {
             this.keysNotReadySoftCounts.delete(op.id);

@@ -7,6 +7,7 @@ import { useFileDownload } from "../model/use-file-download";
 import { getMatrixClientService } from "@/entities/matrix";
 import { useLazyLoad } from "@/shared/lib/use-lazy-load";
 import { isMessageFailedForRetry } from "../model/message-failed-state";
+import { isFileTooLargeError } from "@/shared/lib/local-db/upload-error";
 import { useBugReport } from "@/features/bug-report";
 import { tRaw } from "@/shared/lib/i18n";
 import { useToast } from "@/shared/lib/use-toast";
@@ -546,6 +547,17 @@ const isUploading = computed(() =>
 // guard suppresses the WEE-40 false-failed indicator on messages that the
 // peer actually received.
 const isFailed = computed(() => isMessageFailedForRetry(props.message));
+
+/** nginx/Matrix rejected the payload — retrying the same bytes is useless. */
+const isServerFileTooLarge = computed(() => isFileTooLargeError(props.message.sendError));
+
+/** User-facing upload failure text on the media overlay (413 etc.). */
+const failedUploadLabel = computed(() => {
+  if (isServerFileTooLarge.value) return t("errors.send.serverFileTooLarge");
+  const err = props.message.sendError;
+  if (err) return err;
+  return t("errors.send.uploadFailed");
+});
 
 // Tapping the red (!) reveals why the send failed (stored on the message by
 // the send pipeline). Logged too, so the error can be grabbed from devtools.
@@ -1153,9 +1165,25 @@ const replyPreviewSender = computed(() => {
           <div v-else-if="isSending" class="absolute inset-0 flex items-center justify-center bg-black/30">
             <div class="contain-strict h-8 w-8 animate-spin rounded-full border-3 border-white border-t-transparent" />
           </div>
-          <!-- Failed overlay with retry -->
-          <div v-if="isFailed && hasFileInfo" class="absolute inset-0 flex items-center justify-center bg-black/40">
-            <button class="flex flex-col items-center gap-1 text-white" @click.stop="emit('retryMedia', message)">
+          <!-- Failed overlay: 413 → delete only; otherwise retry -->
+          <div v-if="isFailed && hasFileInfo" class="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/40 px-3 text-center">
+            <p class="text-xs font-medium text-white">{{ failedUploadLabel }}</p>
+            <button
+              v-if="isServerFileTooLarge"
+              class="flex flex-col items-center gap-1 text-white"
+              data-testid="delete-failed-upload"
+              @click.stop="emit('cancelUpload', message)"
+            >
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polyline points="3 6 5 6 21 6" /><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /><path d="M10 11v6" /><path d="M14 11v6" /><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+              </svg>
+              <span class="text-xs font-medium">{{ t('message.deleteFailedSend') }}</span>
+            </button>
+            <button
+              v-else
+              class="flex flex-col items-center gap-1 text-white"
+              @click.stop="emit('retryMedia', message)"
+            >
               <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <polyline points="23 4 23 10 17 10" /><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
               </svg>
@@ -1220,8 +1248,24 @@ const replyPreviewSender = computed(() => {
         <div v-else-if="isSending" class="absolute inset-0 flex items-center justify-center rounded-full bg-black/30">
           <div class="contain-strict h-8 w-8 animate-spin rounded-full border-3 border-white border-t-transparent" />
         </div>
-        <div v-if="isFailed && hasFileInfo" class="absolute inset-0 flex items-center justify-center rounded-full bg-black/40">
-          <button class="flex flex-col items-center gap-1 text-white" @click.stop="emit('retryMedia', message)">
+        <div v-if="isFailed && hasFileInfo" class="absolute inset-0 flex flex-col items-center justify-center gap-1 rounded-full bg-black/40 px-2 text-center">
+          <p class="text-[10px] font-medium leading-tight text-white">{{ failedUploadLabel }}</p>
+          <button
+            v-if="isServerFileTooLarge"
+            class="flex flex-col items-center gap-1 text-white"
+            data-testid="delete-failed-upload"
+            @click.stop="emit('cancelUpload', message)"
+          >
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="3 6 5 6 21 6" /><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /><path d="M10 11v6" /><path d="M14 11v6" /><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+            </svg>
+            <span class="text-xs font-medium">{{ t('message.deleteFailedSend') }}</span>
+          </button>
+          <button
+            v-else
+            class="flex flex-col items-center gap-1 text-white"
+            @click.stop="emit('retryMedia', message)"
+          >
             <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <polyline points="23 4 23 10 17 10" /><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
             </svg>
@@ -1407,8 +1451,24 @@ const replyPreviewSender = computed(() => {
           <div v-else-if="isSending" class="absolute inset-0 flex items-center justify-center bg-black/30">
             <div class="contain-strict h-8 w-8 animate-spin rounded-full border-3 border-white border-t-transparent" />
           </div>
-          <div v-if="isFailed && hasFileInfo && !videoPlaybackError" class="absolute inset-0 flex items-center justify-center bg-black/40">
-            <button class="flex flex-col items-center gap-1 text-white" @click.stop="emit('retryMedia', message)">
+          <div v-if="isFailed && hasFileInfo && !videoPlaybackError" class="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/40 px-3 text-center">
+            <p class="text-xs font-medium text-white">{{ failedUploadLabel }}</p>
+            <button
+              v-if="isServerFileTooLarge"
+              class="flex flex-col items-center gap-1 text-white"
+              data-testid="delete-failed-upload"
+              @click.stop="emit('cancelUpload', message)"
+            >
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polyline points="3 6 5 6 21 6" /><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /><path d="M10 11v6" /><path d="M14 11v6" /><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+              </svg>
+              <span class="text-xs font-medium">{{ t('message.deleteFailedSend') }}</span>
+            </button>
+            <button
+              v-else
+              class="flex flex-col items-center gap-1 text-white"
+              @click.stop="emit('retryMedia', message)"
+            >
               <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <polyline points="23 4 23 10 17 10" /><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
               </svg>
@@ -1507,10 +1567,21 @@ const replyPreviewSender = computed(() => {
           </button>
           <span class="text-xs opacity-60">{{ message.uploadProgress }}%</span>
         </div>
-        <!-- Failed with retry for audio -->
-        <div v-if="isFailed && hasFileInfo" class="mt-1 flex items-center gap-2">
-          <button class="text-xs font-medium text-color-bg-ac" @click.stop="emit('retryMedia', message)">{{ t('message.retry') }}</button>
-          <button class="text-xs opacity-60" @click.stop="emit('cancelUpload', message)">{{ t('messageList.cancel') }}</button>
+        <!-- Failed audio: 413 → delete only; otherwise retry -->
+        <div v-if="isFailed && hasFileInfo" class="mt-1 flex flex-col gap-1">
+          <p class="text-xs font-medium text-color-bad">{{ failedUploadLabel }}</p>
+          <div class="flex items-center gap-2">
+            <button
+              v-if="isServerFileTooLarge"
+              class="text-xs font-medium text-color-bad"
+              data-testid="delete-failed-upload"
+              @click.stop="emit('cancelUpload', message)"
+            >{{ t('message.deleteFailedSend') }}</button>
+            <template v-else>
+              <button class="text-xs font-medium text-color-bg-ac" @click.stop="emit('retryMedia', message)">{{ t('message.retry') }}</button>
+              <button class="text-xs opacity-60" @click.stop="emit('cancelUpload', message)">{{ t('messageList.cancel') }}</button>
+            </template>
+          </div>
         </div>
         <div v-if="themeStore.showTimestamps" class="mt-1 flex items-center justify-end gap-1" :class="props.isOwn ? 'text-white/60' : 'text-text-on-main-bg-color'">
           <span class="text-[10px]">{{ time }}</span>
@@ -1597,10 +1668,21 @@ const replyPreviewSender = computed(() => {
           </button>
           <span class="text-xs opacity-60">{{ message.uploadProgress }}%</span>
         </div>
-        <!-- Failed with retry for file -->
-        <div v-if="isFailed && hasFileInfo" class="mt-1 flex items-center gap-2">
-          <button class="text-xs font-medium text-color-bg-ac" @click.stop="emit('retryMedia', message)">{{ t('message.retry') }}</button>
-          <button class="text-xs opacity-60" @click.stop="emit('cancelUpload', message)">{{ t('messageList.cancel') }}</button>
+        <!-- Failed file: 413 → delete only; otherwise retry -->
+        <div v-if="isFailed && hasFileInfo" class="mt-1 flex flex-col gap-1">
+          <p class="text-xs font-medium text-color-bad">{{ failedUploadLabel }}</p>
+          <div class="flex items-center gap-2">
+            <button
+              v-if="isServerFileTooLarge"
+              class="text-xs font-medium text-color-bad"
+              data-testid="delete-failed-upload"
+              @click.stop="emit('cancelUpload', message)"
+            >{{ t('message.deleteFailedSend') }}</button>
+            <template v-else>
+              <button class="text-xs font-medium text-color-bg-ac" @click.stop="emit('retryMedia', message)">{{ t('message.retry') }}</button>
+              <button class="text-xs opacity-60" @click.stop="emit('cancelUpload', message)">{{ t('messageList.cancel') }}</button>
+            </template>
+          </div>
         </div>
         <div v-if="message.fileInfo?.caption" class="mt-1 text-chat-base opacity-90">
           <MessageContent :text="message.fileInfo.caption" @mention-click="(userId) => openUserProfile?.(hexDecode(userId))" />
@@ -1802,7 +1884,7 @@ const replyPreviewSender = computed(() => {
           @click.stop
         >
           <span class="font-medium">{{ t('message.sendErrorTitle') }}:</span>
-          {{ message.sendError || t('message.sendErrorUnknown') }}
+          {{ isServerFileTooLarge ? t('errors.send.serverFileTooLarge') : (message.sendError || t('message.sendErrorUnknown')) }}
         </div>
 
         <!-- Reactions row. Jumbo emoji have no bubble, so the chips get a small

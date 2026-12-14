@@ -11,7 +11,7 @@ import { truncateMessage } from "@/shared/lib/message-format";
 import { useConnectivity } from "@/shared/lib/connectivity";
 import { enqueue, dequeue, getQueue } from "@/shared/lib/offline-queue";
 import type { QueuedMessage } from "@/shared/lib/offline-queue";
-import { isChatDbReady, getChatDb, describeSendError } from "@/shared/lib/local-db";
+import { isChatDbReady, getChatDb, describeSendError, isFileTooLargeError } from "@/shared/lib/local-db";
 import { detectUrl, fetchPreview } from "./use-link-preview";
 import { invalidateDownloadCache, getDecryptedBlobForMessage } from "./use-file-download";
 import { registerUploadAbort, unregisterUploadAbort, abortUpload } from "./upload-abort-registry";
@@ -24,6 +24,7 @@ import { isServerEventId } from "./redact-target";
 import { SendError, sendDiag } from "./send-errors";
 import { reportSendError } from "./send-error-bus";
 import { optimizeChatImage } from "@/shared/lib/upload-image";
+import { isOverUploadLimit } from "@/shared/lib/media-upload-limit";
 
 /** Per-phase media pipeline timeouts. Splitting the old single 5-minute cap
  *  lets us surface phase-specific failures (e.g. crypto hang vs upload stall)
@@ -36,9 +37,6 @@ const SEND_EVENT_TIMEOUT_MS = 20_000;
  *  download/upload can't block every later message. Covers the worst-case
  *  media chain: download+decrypt source blob, encrypt, upload, send. */
 const FORWARD_ITEM_TIMEOUT_MS = 5 * 60 * 1000;
-
-/** Max file size for uploads (100 MB — typical Matrix homeserver limit) */
-const MAX_UPLOAD_SIZE = 100 * 1024 * 1024;
 
 /** Minimum interval between Dexie writes of upload progress. A large file
  *  (~20MB) over a slow link produces hundreds of progress callbacks per second;
@@ -377,7 +375,7 @@ export function useMessages() {
       return false;
     }
 
-    if (file.size > MAX_UPLOAD_SIZE) {
+    if (isOverUploadLimit(file.size)) {
       console.warn(`[use-messages] File too large: ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
       reportSendError(new SendError("fileTooLarge", `File too large: ${file.name}`, { fileName: file.name, kind: "file" }, false));
       return false;
@@ -476,7 +474,7 @@ export function useMessages() {
       return false;
     }
 
-    if (file.size > MAX_UPLOAD_SIZE) {
+    if (isOverUploadLimit(file.size)) {
       console.warn(`[use-messages] Image too large: ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
       reportSendError(new SendError("fileTooLarge", `Image too large: ${file.name}`, { fileName: file.name, kind: "image" }, false));
       return false;
@@ -577,6 +575,12 @@ export function useMessages() {
     const roomId = chatStore.activeRoomId;
     if (!roomId || !file) {
       sendDiag("audio:no-room-or-file", { hasRoom: !!roomId, hasFile: !!file });
+      return false;
+    }
+
+    if (isOverUploadLimit(file.size)) {
+      console.warn(`[use-messages] Audio too large: ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
+      reportSendError(new SendError("fileTooLarge", `Audio too large: ${file.name}`, { fileName: file.name, kind: "audio" }, false));
       return false;
     }
 
@@ -685,6 +689,12 @@ export function useMessages() {
     sendDiag("videoCircle:start", { name: file?.name, size: file?.size });
     const roomId = chatStore.activeRoomId;
     if (!roomId || !file) return false;
+
+    if (isOverUploadLimit(file.size)) {
+      console.warn(`[use-messages] Video circle too large: ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
+      reportSendError(new SendError("fileTooLarge", `Video too large: ${file.name}`, { fileName: file.name, kind: "file" }, false));
+      return false;
+    }
 
     const matrixService = getMatrixClientService();
     if (!matrixService.isReady()) {
@@ -1849,6 +1859,8 @@ export function useMessages() {
   /** Retry a failed media upload. Only works if the blob URL is still valid (same session). */
   const retryMediaUpload = async (message: Message) => {
     if (message.status !== MessageStatus.failed || !message.fileInfo) return;
+    // nginx 413 / M_TOO_LARGE — retrying the same bytes cannot succeed.
+    if (isFileTooLargeError(message.sendError)) return;
 
     const roomId = message.roomId;
     const matrixService = getMatrixClientService();

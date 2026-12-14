@@ -38,6 +38,9 @@ import { readShareUriAsBlob } from "@/shared/lib/share-target";
 import { sendExternalShareFiles } from "../model/send-external-share";
 import { narrowExternalShareForward } from "@/entities/chat/lib/external-share-forward";
 import { BLANK_VIDEO_POSTER } from "@/shared/lib/video-poster";
+import { isOverUploadLimit } from "@/shared/lib/media-upload-limit";
+import { SendError } from "../model/send-errors";
+import { reportSendError } from "../model/send-error-bus";
 
 const PEER_KEYS_GRACE_MS = 2000;
 
@@ -60,11 +63,38 @@ const { t } = useI18n();
 const { toast } = useToast();
 const { sendMessage, sendFile, sendImage, sendAudio, sendVideoCircle, sendReply, sendForward, forwardMessages, editMessage, setTyping, sendPoll, sendGif } = useMessages();
 const mediaUpload = useMediaUpload();
+
+/** Drop oversized picks before preview/send — homeserver rejects above 25 MB. */
+const takeUploadableFiles = (list: FileList | File[]): File[] => {
+  const files = Array.from(list);
+  const allowed: File[] = [];
+  let rejected = 0;
+  for (const file of files) {
+    if (isOverUploadLimit(file.size)) {
+      rejected += 1;
+      console.warn(`[MessageInput] File too large: ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
+    } else {
+      allowed.push(file);
+    }
+  }
+  if (rejected > 0) {
+    reportSendError(
+      new SendError("fileTooLarge", `File too large (${rejected})`, { kind: "file" }, false),
+    );
+  }
+  return allowed;
+};
+
 const pasteDrop = usePasteDrop({
-  onMediaFiles: (files) => mediaUpload.addFiles(files),
+  onMediaFiles: (files) => {
+    const allowed = takeUploadableFiles(files);
+    if (allowed.length) mediaUpload.addFiles(allowed);
+  },
   onOtherFiles: async (files) => {
+    const allowed = takeUploadableFiles(files);
+    if (!allowed.length) return;
     sending.value = true;
-    try { await Promise.allSettled(files.map((file) => sendFile(file))); }
+    try { await Promise.allSettled(allowed.map((file) => sendFile(file))); }
     finally { sending.value = false; }
   },
 });
@@ -470,7 +500,8 @@ const openPhotoPicker = () => { photoInputRef.value?.click(); };
 const handlePhotoSelect = (e: Event) => {
   const target = e.target as HTMLInputElement;
   if (!target.files?.length) return;
-  mediaUpload.addFiles(target.files);
+  const allowed = takeUploadableFiles(target.files);
+  if (allowed.length) mediaUpload.addFiles(allowed);
   target.value = "";
 };
 
@@ -479,10 +510,13 @@ const handleFileSelect = async (e: Event) => {
   if (!target.files?.length) return;
   sending.value = true;
   try {
+    const allowed = takeUploadableFiles(target.files);
     // Multi-pick: kick off every send concurrently. Each call only does an
     // optimistic Dexie insert + enqueue; the real upload is serialised by
     // SyncEngine. allSettled keeps one failed enqueue from blocking the rest.
-    await Promise.allSettled(Array.from(target.files).map((file) => sendFile(file)));
+    if (allowed.length) {
+      await Promise.allSettled(allowed.map((file) => sendFile(file)));
+    }
   } finally { sending.value = false; target.value = ""; }
 };
 
@@ -903,10 +937,15 @@ const showEmojiPicker = ref(false);
 const emojiPickerPos = ref({ x: 0, y: 0 });
 
 defineExpose({
-  addMediaFiles: (files: File[]) => mediaUpload.addFiles(files),
+  addMediaFiles: (files: File[]) => {
+    const allowed = takeUploadableFiles(files);
+    if (allowed.length) mediaUpload.addFiles(allowed);
+  },
   sendOtherFiles: async (files: File[]) => {
+    const allowed = takeUploadableFiles(files);
+    if (!allowed.length) return;
     sending.value = true;
-    try { await Promise.allSettled(files.map((file) => sendFile(file))); }
+    try { await Promise.allSettled(allowed.map((file) => sendFile(file))); }
     finally { sending.value = false; }
   },
 });

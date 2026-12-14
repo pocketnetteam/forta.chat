@@ -47,6 +47,13 @@ export { ChannelRepository } from "./channel-repository";
 export { UserRepository } from "./user-repository";
 export { SyncEngine } from "./sync-engine";
 export { describeSendError } from "./describe-send-error";
+export {
+  isAbortError,
+  isFileTooLargeError,
+  isNonRetryableUploadError,
+  isUploadFatal,
+  SERVER_FILE_TOO_LARGE_ERROR,
+} from "./upload-error";
 export { EventWriter } from "./event-writer";
 export type {
   ParsedMessage,
