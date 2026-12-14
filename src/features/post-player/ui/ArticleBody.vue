@@ -16,9 +16,16 @@ const props = withDefaults(defineProps<Props>(), { forceWrap: false });
 const html = computed(() => {
   const raw = props.raw;
   if (!raw) return "";
+  // Editor.js path also URI-decodes block fields (Bastyon articleDecode).
   if (isArticleJson(raw)) return renderArticleHtml(raw);
-  // Non-JSON: always escape (URLs become links); forceWrap only affects <p> wrapping
-  const safe = linkifyToHtml(raw);
+  // Non-JSON / article v1: caption-style URI encoding still shows up as %XX.
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    /* bare % in plain text — keep original */
+  }
+  const safe = linkifyToHtml(decoded);
   return props.forceWrap ? `<p class="article-p">${safe}</p>` : safe;
 });
 

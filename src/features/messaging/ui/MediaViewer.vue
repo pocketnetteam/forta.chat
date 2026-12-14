@@ -386,7 +386,7 @@ const handleShareCurrent = async () => {
             :poster="BLANK_VIDEO_POSTER"
             controls
             playsinline
-            class="max-h-full max-w-full"
+            class="h-full w-full object-contain"
             @error="handleMediaError"
             @loadeddata="handleMediaLoad"
           />

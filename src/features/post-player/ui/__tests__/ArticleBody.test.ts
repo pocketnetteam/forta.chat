@@ -28,6 +28,21 @@ describe("ArticleBody", () => {
     expect(text).toContain("Second");
   });
 
+  it("URI-decodes articleEncode'd block text (no raw %XX in the UI)", () => {
+    const w = mount(ArticleBody, {
+      props: {
+        raw: json([
+          { type: "paragraph", data: { text: encodeURIComponent("Путешествие") } },
+          { type: "paragraph", data: { text: encodeURIComponent("Un viaje que resultó") } },
+        ]),
+      },
+    });
+    expect(w.text()).toContain("Путешествие");
+    expect(w.text()).toContain("Un viaje que resultó");
+    expect(w.text()).not.toContain("%D0");
+    expect(w.text()).not.toContain("%20");
+  });
+
   it("preserves safe inline tags via v-html", () => {
     const w = mount(ArticleBody, {
       props: {

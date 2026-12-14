@@ -23,13 +23,28 @@ const BATCH_SIZE = 20;
  *  help: the job goes dead immediately and recovery never resurrects it. */
 const EMPTY_KEY_ERROR = "emptykey";
 
-function isEmptyKeyError(e: unknown): boolean {
-  return e instanceof Error && e.message === EMPTY_KEY_ERROR;
+/** Ciphertext body has no entry for this user — never encrypted for us. Unlike
+ *  emptykey this is structural (independent of key fetch), so it is always final. */
+const EMPTY_FOR_ME_ERROR = "emptyforme";
+
+function errorMessage(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
 }
 
-/** emptykey counts as final only after a successful key fetch: before that
- *  (cold start, getusersinfo timeout) the sender's keys may simply be missing. */
+function isEmptyKeyError(e: unknown): boolean {
+  return errorMessage(e) === EMPTY_KEY_ERROR;
+}
+
+function isEmptyForMeError(e: unknown): boolean {
+  return errorMessage(e) === EMPTY_FOR_ME_ERROR;
+}
+
+/** Permanent when the message can never decrypt for this device.
+ *  emptyforme: always (body has no slot for us).
+ *  emptykey: only after a successful key fetch — before that (cold start,
+ *  getusersinfo timeout) the sender's keys may simply be missing. */
 function isPermanentFailure(e: unknown, roomCrypto: RoomCrypto | undefined): boolean {
+  if (isEmptyForMeError(e)) return true;
   return isEmptyKeyError(e) && roomCrypto?.getKeysLoadState?.() === "loaded";
 }
 
@@ -51,7 +66,13 @@ function hasExhaustedSivRetries(job: DecryptionJob): boolean {
 }
 
 function isUndecryptableJob(job: DecryptionJob): boolean {
-  return job.status === "dead" && (job.lastError === EMPTY_KEY_ERROR || hasExhaustedSivRetries(job));
+  // emptyforme is final regardless of status — recovery used to reset attempts
+  // on waiting jobs and loop forever.
+  if (job.lastError === EMPTY_FOR_ME_ERROR) return true;
+  return job.status === "dead" && (
+    job.lastError === EMPTY_KEY_ERROR
+    || hasExhaustedSivRetries(job)
+  );
 }
 
 /**
@@ -470,7 +491,8 @@ export class DecryptionWorker {
    *  dead/waiting job to queued; skips one that's currently processing.
    *  The read + write run in one rw transaction so the processing-skip guard
    *  is atomic against processJob (which flips status to "processing").
-   *  A permanently undecryptable job (emptykey) is left dead.
+   *  Permanently undecryptable jobs (emptykey / emptyforme) are left dead —
+   *  including a still-waiting emptyforme left by older builds that retried it.
    *  `lastError` is the reset job's previous failure, if any. */
   private async requeueStuckMessage(
     eventId: string,
@@ -481,8 +503,23 @@ export class DecryptionWorker {
       const existing = await this.db.decryptionQueue
         .where("eventId").equals(eventId).first();
       if (existing) {
-        if (existing.status === "processing" || isUndecryptableJob(existing)) {
-          return { requeued: false };
+        if (existing.status === "processing") {
+          return { requeued: false, lastError: existing.lastError };
+        }
+        // emptyforme is always final; older sessions may still have it as
+        // waiting/queued because recovery kept resetting attempts. Seal it
+        // dead here so boot / room-open sweeps stop re-logging it forever.
+        if (existing.lastError === EMPTY_FOR_ME_ERROR) {
+          if (existing.status !== "dead") {
+            await this.db.decryptionQueue.update(existing.id!, {
+              status: "dead",
+              nextAttemptAt: 0,
+            });
+          }
+          return { requeued: false, lastError: existing.lastError };
+        }
+        if (isUndecryptableJob(existing)) {
+          return { requeued: false, lastError: existing.lastError };
         }
         await this.db.decryptionQueue.update(existing.id!, {
           status: "queued",

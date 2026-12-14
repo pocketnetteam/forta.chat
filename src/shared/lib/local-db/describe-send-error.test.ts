@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { describeSendError } from "./describe-send-error";
+import { SERVER_FILE_TOO_LARGE_ERROR } from "./upload-error";
 
 describe("describeSendError", () => {
   it("keeps Matrix errcode and HTTP status", () => {
@@ -21,6 +22,15 @@ describe("describeSendError", () => {
     expect(describeSendError("plain")).toBe("plain");
     expect(describeSendError(undefined)).toBe("Unknown error");
     expect(describeSendError({})).toBe("[object Object]");
+  });
+
+  it("normalizes HTTP 413 / too-large failures for the bubble", () => {
+    expect(describeSendError(new Error("Upload failed: status 413"))).toBe(
+      SERVER_FILE_TOO_LARGE_ERROR,
+    );
+    expect(describeSendError(new Error("Request Entity Too Large"))).toBe(
+      SERVER_FILE_TOO_LARGE_ERROR,
+    );
   });
 
   it("truncates very long messages", () => {

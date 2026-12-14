@@ -232,7 +232,9 @@ const openExternally = async () => {
           :poster="BLANK_VIDEO_POSTER"
           controls
           autoplay
-          class="max-h-full max-w-full"
+          playsinline
+          muted
+          class="h-full w-full object-contain"
           @click.stop
         />
 

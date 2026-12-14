@@ -182,12 +182,17 @@ var pSDK = function ({ app, api, actions }) {
     // Forta publishes 12 BIP32 encryption public keys per account (see
     // src/entities/auth/lib/key-republish.ts). Pocketnet returns them as an
     // array or a comma-separated string under `k` (preferred) or `keys`
-    // (legacy). Mirrors countPublishedKeys() in that file.
-    var hasEncryptionKeys = function (data) {
+    // (legacy). Profiles with no published keys must not be written to
+    // userInfoLight (~14d TTL) as if they were valid.
+    var REQUIRED_ENCRYPTION_KEYS = 12
+    var countPublishedEncryptionKeys = function (data) {
         var raw = data.k != null ? data.k : data.keys
-        if (Array.isArray(raw)) return _.some(raw, (k) => !!k)
-        if (typeof raw === 'string') return raw.split(',').some((k) => !!k)
-        return false
+        if (Array.isArray(raw)) return _.filter(raw, (k) => !!k).length
+        if (typeof raw === 'string') return raw.split(',').filter((k) => !!k).length
+        return 0
+    }
+    var hasEncryptionKeys = function (data) {
+        return countPublishedEncryptionKeys(data) >= REQUIRED_ENCRYPTION_KEYS
     }
 
     var settodb = function (dbname, result, p = {}) {
@@ -437,8 +442,10 @@ var pSDK = function ({ app, api, actions }) {
         _.each(keys, (k) => {
 
             if (p.alternativeGetStorage) {
-
-                if (temp[p.alternativeGetStorage][k]) {
+                // Same update:true rule as the primary temp join below: a
+                // light crypto load uses alternativeGetStorage=userInfoFull,
+                // and joining a hung full-profile fetch would strand Retry.
+                if (temp[p.alternativeGetStorage][k] && !p.update) {
                     loading[k] = temp[p.alternativeGetStorage][k]
 
                     return
@@ -452,7 +459,11 @@ var pSDK = function ({ app, api, actions }) {
 
             }
 
-            if (temp[key][k]) {
+            // update:true (crypto Retry / forced refresh) must NOT join an
+            // in-flight load: withTimeout on getusersinfo does not cancel the
+            // underlying getuserprofile, so a blackholed node left addresses
+            // in `temp` and every Retry latched onto the same hung promise.
+            if (temp[key][k] && !p.update) {
                 loading[k] = temp[key][k]
 
                 return
@@ -631,10 +642,11 @@ var pSDK = function ({ app, api, actions }) {
             return filtered
 
         }).finally(() => {
-
-
+            // Only clear our own in-flight marker. A later update:true call may
+            // have replaced temp[k] with a newer promise; deleting that would
+            // let a third caller start a duplicate fetch while the second runs.
             _.each(fixload, (k) => {
-                delete temp[key][k]
+                if (temp[key][k] === promise) delete temp[key][k]
             })
 
         })

@@ -108,9 +108,10 @@ describe("sdk.js userInfo cache — encryption key guard", () => {
     expect(fakeDb.set).not.toHaveBeenCalled();
   });
 
-  it("persists a peer profile that has published encryption keys", async () => {
+  it("persists a peer profile that has a complete set of 12 encryption keys", async () => {
+    const keys = Array.from({ length: 12 }, (_, i) => `pub${i}`);
     await instance.userInfo.insertFromResponse(
-      [{ address: "addr-with-keys", name: "Bob", k: ["pub1", "pub2"] }],
+      [{ address: "addr-with-keys", name: "Bob", k: keys }],
       true,
     );
 
@@ -122,9 +123,19 @@ describe("sdk.js userInfo cache — encryption key guard", () => {
     );
   });
 
-  it("still does not persist a profile with no name (pre-existing behavior)", async () => {
+  it("does not persist a partial encryption key set (1–11)", async () => {
     await instance.userInfo.insertFromResponse(
-      [{ address: "addr-no-name", name: "", k: ["pub1"] }],
+      [{ address: "addr-partial-keys", name: "Carol", k: ["pub1", "pub2"] }],
+      true,
+    );
+
+    expect(fakeDb.set).not.toHaveBeenCalled();
+  });
+
+  it("still does not persist a profile with no name (pre-existing behavior)", async () => {
+    const keys = Array.from({ length: 12 }, (_, i) => `pub${i}`);
+    await instance.userInfo.insertFromResponse(
+      [{ address: "addr-no-name", name: "", k: keys }],
       true,
     );
 

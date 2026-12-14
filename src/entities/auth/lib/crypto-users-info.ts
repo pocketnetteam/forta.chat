@@ -59,19 +59,15 @@ function hasRequiredKeys(
  * Resolve participants' encryption keys for Pcrypto `getusersinfo`.
  *
  * Without a forced refresh, nobody whose keys are already in SDK memory is
- * sent to the SDK again.
+ * sent to the SDK again. The SDK's loadList joins in-flight requests before
+ * memory, so even a cached address can latch onto someone else's hanging
+ * getuserprofile — skipping the network when keys are already local avoids
+ * that (own profile via self-cache; peers via useUserStore).
  *
- * The own account is resolved without the network whenever possible: from
- * the SDK memory, else from the self-profile cache. Sending it to the SDK
- * while its own-profile request (fetchUserInfo) hangs on a dead proxy made
- * every room's getusersinfo join that request and time out — the room then
- * had no keys and every send failed with "peer keys unavailable", although
- * all keys were cached locally. It still goes to the SDK when neither has
- * the keys, and on an explicit forced refresh.
- *
- * Peers follow the same idea via `useUserStore`: name/avatar already lived
- * there offline; encryption keys now sit next to them so a dead proxy does
- * not yield `emptykey` for an interlocutor the UI can still show.
+ * The own account prefers SDK memory, then the self-profile cache, and only
+ * hits the network when neither has keys (or on an explicit forced refresh /
+ * peer-keys Retry). Peers follow the same pattern so a dead proxy does not
+ * block decrypt for an interlocutor whose keys are already on disk.
  */
 export async function resolveCryptoUsersInfo(
   ids: string[],
@@ -100,10 +96,10 @@ export async function resolveCryptoUsersInfo(
     });
 
   // Single SDK load (getuserprofile once per batch); raw rows stored pre-cleanData in SDK.
-  // forceUpdate bypasses the SDK's in-memory profile cache — only set
-  // from an explicit user retry (peer-keys "Retry" button), never from
-  // an automatic recheck, so a stale cached peer profile (e.g. fetched
-  // before they had keys) can't get stuck for the rest of the session.
+  // forceUpdate bypasses the SDK's in-memory profile cache and (after the
+  // loadList temp-latch fix) also skips joining a hung in-flight request —
+  // only set from an explicit user retry (peer-keys "Retry"), never from an
+  // automatic recheck.
   let lookupFailed = false;
   let verifiedProfiles: Record<string, Record<string, unknown>> | void = undefined;
   if (toLoad.length > 0) {

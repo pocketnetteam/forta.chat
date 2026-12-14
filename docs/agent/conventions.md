@@ -12,7 +12,7 @@ Detail reference for [AGENTS.md](../../AGENTS.md).
 - Booleans: prefixed with `is`, `has`, `should`, `can` (`isLoading`, `hasError`, `shouldSendOnEnter`, `canJoinRoom`)
 - Async functions: `async`/`await` (`refresh()`, `sendMessage()`, `toggleReaction()`)
 - Event handlers: prefixed with `handle` or `on` (`handleRetryUsername`, `handleUploadCancelled`, `onMounted`)
-- Constants: `UPPER_SNAKE_CASE` for globally accessible constants; descriptive inline constants (`MEDIA_PIPELINE_TIMEOUT = 5 * 60 * 1000`, `MAX_UPLOAD_SIZE = 100 * 1024 * 1024`)
+- Constants: `UPPER_SNAKE_CASE` for globally accessible constants; descriptive inline constants (`MEDIA_PIPELINE_TIMEOUT = 5 * 60 * 1000`, `MAX_UPLOAD_BYTES = 25 * 1024 * 1024`)
 - Types/interfaces: `PascalCase` (`Message`, `ChatRoom`, `FileInfo`, `LinkPreview`, `EnterKeyContext`); prop interfaces end with `Props` (`UserCardProps`)
 - Enum values: `PascalCase` (`MessageStatus.sent`, `MessageType.text`)
 - Refs: `camelCase`, self-documenting (`const fetchState = ref()`); computed: `camelCase` (`const isLoading = computed(...)`)

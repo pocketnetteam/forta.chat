@@ -198,6 +198,34 @@ describe("renderArticleText (preview, plain text)", () => {
     // No replacement char (which would indicate broken surrogate)
     expect(out).not.toContain("�");
   });
+
+  it("URI-decodes block text fields (Bastyon articleEncode / articleDecode)", () => {
+    // Real wire format: edjs.apply(content, articleEncode) before publish.
+    const input = json([
+      { type: "paragraph", data: { text: encodeURIComponent("Путешествие") } },
+      { type: "paragraph", data: { text: encodeURIComponent("Un viaje que resultó ser mucho") } },
+      { type: "header", data: { text: encodeURIComponent("Road Trip"), level: 2 } },
+      { type: "list", data: { style: "unordered", items: [encodeURIComponent("один"), encodeURIComponent("два")] } },
+      { type: "quote", data: { text: encodeURIComponent("цит"), caption: encodeURIComponent("автор") } },
+    ]);
+    const out = renderArticleText(input);
+    expect(out).toContain("Путешествие");
+    expect(out).toContain("Un viaje que resultó ser mucho");
+    expect(out).toContain("Road Trip");
+    expect(out).toContain("• один");
+    expect(out).toContain("• два");
+    expect(out).toContain("«цит» — автор");
+    expect(out).not.toContain("%D0");
+    expect(out).not.toContain("%20");
+  });
+
+  it("leaves already-decoded text and bare percent signs alone", () => {
+    const input = json([
+      { type: "paragraph", data: { text: "Already plain" } },
+      { type: "paragraph", data: { text: "100% sure" } },
+    ]);
+    expect(renderArticleText(input)).toBe("Already plain\n100% sure");
+  });
 });
 
 describe("renderArticleHtml (full render, sanitized)", () => {
@@ -209,6 +237,14 @@ describe("renderArticleHtml (full render, sanitized)", () => {
     const html = renderArticleHtml(json([{ type: "paragraph", data: { text: "Hello" } }]));
     expect(html).toContain("<p");
     expect(html).toContain("Hello");
+  });
+
+  it("URI-decodes paragraph text in HTML output", () => {
+    const html = renderArticleHtml(
+      json([{ type: "paragraph", data: { text: encodeURIComponent("Путешествие по северу") } }]),
+    );
+    expect(html).toContain("Путешествие по северу");
+    expect(html).not.toContain("%D0");
   });
 
   it("preserves safe inline tags (b, i, br, code, mark)", () => {
@@ -345,15 +381,15 @@ describe("renderArticleHtml (full render, sanitized)", () => {
     expect(html).not.toContain("rel=");
   });
 
-  it("escapes > in attribute values (defense in depth)", () => {
-    // Construct a paragraph with an a-tag whose href contains > literally
+  it("escapes > in attribute values after articleDecode (defense in depth)", () => {
+    // Wire text is URI-encoded like Bastyon articleEncode; after decode the
+    // href contains a literal >, which must still be attr-escaped.
     const tricky = json([
-      { type: "paragraph", data: { text: '<a href="https://x.com/?q=%3E">x</a>' } },
+      { type: "paragraph", data: { text: encodeURIComponent('<a href="https://x.com/?q=>">x</a>') } },
     ]);
     const html = renderArticleHtml(tricky);
-    // The %3E stays encoded; this just confirms attribute escaping doesn't itself emit raw <
     expect(html).not.toContain('"<');
-    expect(html).toContain('href="https://x.com/?q=%3E"');
+    expect(html).toContain('href="https://x.com/?q=&gt;"');
   });
 
   it("renders header h1-h6 with clamping", () => {

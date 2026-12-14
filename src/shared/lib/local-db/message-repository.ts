@@ -671,18 +671,24 @@ export class MessageRepository {
     status: LocalMessageStatus,
     sendError?: string,
   ): Promise<void> {
-    // sendError only travels with "failed"; any other status clears it.
-    const changes = { status, sendError: status === "failed" ? sendError : undefined };
+    // Callback form — Dexie's plain-object modify skips `undefined` keys, so
+    // `uploadProgress: undefined` would leave a stale percent on the bubble
+    // and a missing `sendError` arg would never clear a previous value.
+    const apply = (msg: LocalMessage) => {
+      msg.status = status;
+      if (status === "failed") {
+        if (sendError) msg.sendError = sendError;
+        else delete msg.sendError;
+        delete msg.uploadProgress;
+        delete msg.uploadPhase;
+      } else {
+        delete msg.sendError;
+      }
+    };
     if (identifier.eventId) {
-      await this.db.messages
-        .where("eventId")
-        .equals(identifier.eventId)
-        .modify(changes);
+      await this.db.messages.where("eventId").equals(identifier.eventId).modify(apply);
     } else if (identifier.clientId) {
-      await this.db.messages
-        .where("clientId")
-        .equals(identifier.clientId)
-        .modify(changes);
+      await this.db.messages.where("clientId").equals(identifier.clientId).modify(apply);
     }
   }
 
@@ -707,7 +713,13 @@ export class MessageRepository {
       await this.db.messages
         .where("clientId")
         .equals(clientId)
-        .modify({ status: "failed" as LocalMessageStatus, sendError });
+        .modify((msg) => {
+          msg.status = "failed";
+          if (sendError) msg.sendError = sendError;
+          else delete msg.sendError;
+          delete msg.uploadProgress;
+          delete msg.uploadPhase;
+        });
       const room = await this.db.rooms.get(msg.roomId);
       if (room && room.lastMessageTimestamp === msg.timestamp) {
         await this.db.rooms.update(msg.roomId, {
@@ -820,9 +832,10 @@ export class MessageRepository {
         .where("[roomId+status]")
         .equals(key)
         .filter((m) => m.uploadProgress !== undefined && m.timestamp < cutoff)
-        .modify({
-          status: "failed" as LocalMessageStatus,
-          uploadProgress: undefined,
+        .modify((msg) => {
+          msg.status = "failed";
+          delete msg.uploadProgress;
+          delete msg.uploadPhase;
         });
     }
     return count;

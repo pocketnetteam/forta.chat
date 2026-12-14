@@ -11,8 +11,9 @@
  * These tests pin three behaviours:
  *   1. A transient first failure must NOT propagate — the upload retries and
  *      the op completes within the same processTick.
- *   2. A "too large" error (Matrix repo 413) must short-circuit immediately —
- *      retrying just delays a deterministic failure.
+ *   2. A "too large" error (nginx/Matrix 413) must short-circuit immediately
+ *      at both the in-attempt and queue levels — retrying just delays a
+ *      deterministic failure and leaves the bubble spinner spinning.
  *   3. After exhausting the in-attempt budget, the op falls back to the
  *      queue's exponential-backoff retry path (delete-on-success once the
  *      next attempt succeeds).
@@ -378,8 +379,22 @@ describe("SyncEngine.syncSendFile — upload retry (WEE-50)", () => {
     h = makeHarness(`upload-413-${Date.now()}-${Math.random()}`);
     await h.db.open();
 
+    // Seed the optimistic message so markMessageFailed has a row to update.
+    await h.db.messages.add({
+      clientId: "cli_too_large",
+      roomId: "!room:server",
+      senderId: "@me:server",
+      type: "video",
+      content: "",
+      timestamp: Date.now(),
+      status: "pending",
+      uploadProgress: 42,
+      fileInfo: { name: "clip.mp4", type: "video/mp4", size: 52_000_000 },
+    } as LocalMessage);
+
     mockMatrix.uploadContent.mockImplementation(async () => {
-      throw new Error("413 Payload Too Large");
+      // Same shape xhr-upload throws for nginx 413 (HTML body, not Matrix JSON).
+      throw new Error("Upload failed: status 413");
     });
 
     const attachmentId = await seedAttachment(h.db);
@@ -391,10 +406,21 @@ describe("SyncEngine.syncSendFile — upload retry (WEE-50)", () => {
     await vi.waitFor(() => expect(mockMatrix.uploadContent).toHaveBeenCalled(), { timeout: 5_000 });
     await new Promise((r) => setTimeout(r, 50));
 
-    // Only one upload attempt — fatal error short-circuits the retry loop.
+    // Only one upload attempt — fatal error short-circuits the in-attempt loop.
     expect(mockMatrix.uploadContent).toHaveBeenCalledTimes(1);
 
-    // Op stays in the queue (failed or scheduled for queue-level retry).
+    // Queue-level retries must also stop: op + message flip to failed on the
+    // first 413 so the bubble drops the spinner instead of spinning for minutes.
+    await vi.waitFor(async () => {
+      const op = await h.db.pendingOps.where("clientId").equals("cli_too_large").first();
+      expect(op?.status).toBe("failed");
+    });
+    expect(h.messageRepo.updateStatus).toHaveBeenCalledWith(
+      { clientId: "cli_too_large" },
+      "failed",
+      expect.stringMatching(/413|too large/i),
+    );
+
     // confirmMediaSent must never run for an upload that never succeeded.
     expect(h.messageRepo.confirmMediaSent).not.toHaveBeenCalled();
   });

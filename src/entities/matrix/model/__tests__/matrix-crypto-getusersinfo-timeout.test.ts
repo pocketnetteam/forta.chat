@@ -42,9 +42,13 @@ describe("matrix-crypto getusersinfo — bounded key RPC (WEE-90 H1)", () => {
     expect(block).toMatch(/withTimeout\(\s*pcrypto\.getUsersInfoCb\(us,\s*\{\s*forceUpdate:\s*forceRefresh\s*\}\)\s*,\s*GETUSERSINFO_TIMEOUT_MS/);
   });
 
-  it("defines a finite timeout constant", () => {
+  it("defines a timeout longer than Local Node Proxy's 30s RPC budget", () => {
     const source = getSource();
-    expect(source).toMatch(/GETUSERSINFO_TIMEOUT_MS\s*=\s*[\d_]+/);
+    const match = source.match(/GETUSERSINFO_TIMEOUT_MS\s*=\s*([\d_]+)/);
+    expect(match).toBeTruthy();
+    // Must exceed LOCAL_NODE_CONSTANTS.DEFAULT_RPC_TIMEOUT_MS (30_000) so a
+    // slow Local getuserprofile is not abandoned while still in SDK temp[].
+    expect(Number(match![1].replace(/_/g, ""))).toBeGreaterThanOrEqual(45_000);
   });
 
   it("swallows the timeout/error and returns instead of hanging or throwing", () => {

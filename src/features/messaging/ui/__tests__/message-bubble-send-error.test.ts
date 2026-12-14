@@ -34,6 +34,20 @@ describe("MessageBubble — send error behind the red (!)", () => {
     expect(bubble).toMatch(/v-if="isFailed && props\.isOwn && isSendErrorShown"/);
   });
 
+  it("413 failures show a size label and Delete instead of Retry", () => {
+    expect(bubble).toContain("failedUploadLabel");
+    expect(bubble).toContain("isServerFileTooLarge");
+    expect(bubble).toContain("delete-failed-upload");
+    expect(bubble).toContain("message.deleteFailedSend");
+    expect(bubble).toMatch(
+      /v-if="isServerFileTooLarge"[\s\S]*?emit\('cancelUpload', message\)[\s\S]*?v-else[\s\S]*?emit\('retryMedia', message\)/,
+    );
+    expect(en["errors.send.serverFileTooLarge"]).toBeTruthy();
+    expect(ru["errors.send.serverFileTooLarge"]).toBeTruthy();
+    expect(en["message.deleteFailedSend"]).toBeTruthy();
+    expect(ru["message.deleteFailedSend"]).toBeTruthy();
+  });
+
   it("has the labels in both locales", () => {
     for (const key of ["message.sendErrorShow", "message.sendErrorTitle", "message.sendErrorUnknown"] as const) {
       expect(en[key]).toBeTruthy();

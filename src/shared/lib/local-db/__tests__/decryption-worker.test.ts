@@ -857,6 +857,87 @@ describe("DecryptionWorker", () => {
     });
   });
 
+  // ── emptyforme: ciphertext has no slot for us — always final ──
+  describe("emptyforme is permanent", () => {
+    const emptyForMe = () => Promise.reject(new Error("emptyforme"));
+
+    function makeEmptyForMeWorker(keysState = "loading") {
+      const decryptEvent = vi.fn(emptyForMe);
+      const getRoomCrypto = vi.fn().mockResolvedValue({ decryptEvent, getKeysLoadState: () => keysState });
+      const worker = new DecryptionWorker(db as any, getRoomCrypto);
+      return { worker, decryptEvent };
+    }
+
+    const addStuckMessage = () =>
+      db.messages.add({
+        eventId: "$ev1", roomId: "!r1", timestamp: 1, content: "[encrypted]",
+        decryptionStatus: "pending", encryptedBody: "{}",
+      } as any);
+
+    it("kills the job on the first attempt even when keys are not loaded", async () => {
+      const { worker } = makeEmptyForMeWorker("loading");
+      await addStuckMessage();
+      await worker.enqueue("$ev1", "!r1", "{}");
+      await db.decryptionQueue.toCollection().modify({ nextAttemptAt: 0 });
+      await worker.tick();
+
+      const job = await db.decryptionQueue.where("eventId").equals("$ev1").first();
+      expect(job?.status).toBe("dead");
+      expect(job?.lastError).toBe("emptyforme");
+      const msg = await db.messages.where("eventId").equals("$ev1").first();
+      expect(msg?.decryptionStatus).toBe("failed");
+      worker.dispose();
+    });
+
+    it("recovery paths never resurrect a dead emptyforme job", async () => {
+      const { worker } = makeEmptyForMeWorker();
+      await addStuckMessage();
+      await db.decryptionQueue.add({
+        eventId: "$ev1", roomId: "!r1", encryptedBody: "{}", status: "dead",
+        attempts: 1, nextAttemptAt: 0, createdAt: Date.now(), lastError: "emptyforme",
+      });
+
+      expect(await worker.recoverLatestStuckMessages("!r1")).toBe(0);
+      expect(await worker.recoverStuckMessages("!r1")).toBe(0);
+      expect(await worker.recoverLatestStuckMessages()).toBe(0);
+      await worker.retryForRoom("!r1");
+
+      const job = await db.decryptionQueue.where("eventId").equals("$ev1").first();
+      expect(job?.status).toBe("dead");
+      worker.dispose();
+    });
+
+    it("seals a legacy waiting emptyforme job instead of re-queuing it", async () => {
+      const { worker } = makeEmptyForMeWorker();
+      await addStuckMessage();
+      await db.decryptionQueue.add({
+        eventId: "$ev1", roomId: "!r1", encryptedBody: "{}", status: "waiting",
+        attempts: 3, nextAttemptAt: Date.now() + 60_000, createdAt: Date.now(),
+        lastError: "emptyforme",
+      });
+
+      expect(await worker.recoverLatestStuckMessages("!r1")).toBe(0);
+      const job = await db.decryptionQueue.where("eventId").equals("$ev1").first();
+      expect(job?.status).toBe("dead");
+      expect(job?.lastError).toBe("emptyforme");
+      worker.dispose();
+    });
+
+    it("decryptMessageNow marks it undecryptable and stops trying", async () => {
+      const { worker, decryptEvent } = makeEmptyForMeWorker();
+      await addStuckMessage();
+
+      expect(await worker.decryptMessageNow("$ev1")).toBe(false);
+      const job = await db.decryptionQueue.where("eventId").equals("$ev1").first();
+      expect(job?.status).toBe("dead");
+      expect(job?.lastError).toBe("emptyforme");
+
+      expect(await worker.decryptMessageNow("$ev1")).toBe(false);
+      expect(decryptEvent).toHaveBeenCalledTimes(1);
+      worker.dispose();
+    });
+  });
+
   // ── AES-SIV verification failure: at most MAX_SIV_FAILURES attempts in total ──
   describe("AES-SIV verification failure budget", () => {
     const SIV_ERROR = "AES-SIV: ciphertext verification failure!";

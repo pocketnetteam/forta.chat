@@ -131,4 +131,116 @@ describe("SyncEngine — participants complete before the encrypt decision", () 
     expect(mockMatrix.sendEncryptedText).not.toHaveBeenCalled();
     expect(mockMatrix.sendText).not.toHaveBeenCalled();
   });
+
+  it("does not burn retries while participant keys are still loading", async () => {
+    h = makeHarness(async () => {
+      throw new Error("participant keys not loaded");
+    });
+    Object.assign(h.roomCrypto, {
+      getKeysLoadState: () => "failed",
+      prepare: vi.fn(async () => h.roomCrypto),
+    });
+    await h.db.open();
+    await seedOp(h.db, { type: "send_message", payload: { content: "hi" }, retries: 0 });
+
+    await h.engine.processQueue();
+    await waitTicks(20);
+
+    const op = await h.db.pendingOps.toCollection().first();
+    expect(op?.status).toBe("pending");
+    expect(op?.retries).toBe(0);
+    expect(mockMatrix.sendEncryptedText).not.toHaveBeenCalled();
+  });
+
+  it("eventually burns retries after the soft key-wait budget is exhausted", async () => {
+    h = makeHarness(async () => {
+      throw new Error("participant keys not loaded");
+    });
+    Object.assign(h.roomCrypto, {
+      getKeysLoadState: () => "failed",
+      prepare: vi.fn(async () => h.roomCrypto),
+    });
+    await h.db.open();
+    await seedOp(h.db, {
+      type: "send_message",
+      payload: { content: "hi" },
+      retries: 0,
+      maxRetries: 1,
+    });
+
+    // Soft budget is 20; drive past it by re-running with nextAttemptAt=0.
+    let finalStatus = "pending";
+    for (let i = 0; i < 25; i++) {
+      await h.db.pendingOps.toCollection().modify((row) => {
+        if (row.status === "failed") return;
+        row.nextAttemptAt = 0;
+        row.status = "pending";
+      });
+      await h.engine.processQueue();
+      await waitTicks(5);
+      const op = await h.db.pendingOps.toCollection().first();
+      finalStatus = op?.status ?? "missing";
+      if (finalStatus === "failed") break;
+    }
+
+    expect(finalStatus).toBe("failed");
+  });
+
+  it("does not burn retries while a prior SDK send is still in flight", async () => {
+    h = makeHarness(async () => {});
+    // Force encrypt path; the Matrix send throws SendInFlightError.
+    Object.assign(h.roomCrypto, {
+      canBeEncrypt: () => true,
+      ensureMembers: vi.fn(async () => {}),
+    });
+    const inflight = new Error("still sending");
+    inflight.name = "SendInFlightError";
+    mockMatrix.sendEncryptedText.mockRejectedValueOnce(inflight);
+    await h.db.open();
+    await seedOp(h.db, { type: "send_message", payload: { content: "hi" }, retries: 0 });
+
+    await h.engine.processQueue();
+    await waitTicks(20);
+
+    const op = await h.db.pendingOps.toCollection().first();
+    expect(op?.status).toBe("pending");
+    expect(op?.retries).toBe(0);
+  });
+
+  it("eventually burns retries after the SendInFlight soft budget is exhausted", async () => {
+    h = makeHarness(async () => {});
+    Object.assign(h.roomCrypto, {
+      canBeEncrypt: () => true,
+      ensureMembers: vi.fn(async () => {}),
+    });
+    mockMatrix.sendEncryptedText.mockImplementation(async () => {
+      const inflight = new Error("still sending");
+      inflight.name = "SendInFlightError";
+      throw inflight;
+    });
+    await h.db.open();
+    await seedOp(h.db, {
+      type: "send_message",
+      payload: { content: "hi" },
+      retries: 0,
+      maxRetries: 1,
+    });
+
+    // Soft budget is 30; drive past it.
+    let finalStatus = "pending";
+    for (let i = 0; i < 35; i++) {
+      await h.db.pendingOps.toCollection().modify((row) => {
+        if (row.status === "failed") return;
+        row.nextAttemptAt = 0;
+        row.status = "pending";
+      });
+      await h.engine.processQueue();
+      await waitTicks(5);
+      const op = await h.db.pendingOps.toCollection().first();
+      finalStatus = op?.status ?? "missing";
+      if (finalStatus === "failed") break;
+    }
+
+    expect(finalStatus).toBe("failed");
+  });
 });
