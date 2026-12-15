@@ -37,8 +37,12 @@ import {
 const GETUSERSINFO_TIMEOUT_MS = 45_000;
 
 const mockMatrix = {
-  sendEncryptedText: vi.fn(async () => "$server_event_id"),
-  sendText: vi.fn(async () => "$server_event_id"),
+  sendEncryptedText: vi.fn<
+    (roomId: string, content: unknown, clientId?: string) => Promise<string>
+  >(async () => "$server_event_id"),
+  sendText: vi.fn<(roomId: string, body: string, clientId?: string) => Promise<string>>(
+    async () => "$server_event_id",
+  ),
   isReady: vi.fn(() => true),
 };
 
@@ -155,7 +159,7 @@ describe("hung getusersinfo — Pcrypto timeout + Retry", () => {
     // and surface "participant keys not loaded" (SyncEngine soft-waits on that).
     // Attach the assertion before advancing timers so the rejection is not
     // briefly unhandled under fake timers.
-    const ensurePromise = room.ensureMembers();
+    const ensurePromise = room.ensureMembers!();
     const ensureAssert = expect(ensurePromise).rejects.toThrow(/participant keys not loaded/);
     await vi.advanceTimersByTimeAsync(GETUSERSINFO_TIMEOUT_MS);
     await ensureAssert;
