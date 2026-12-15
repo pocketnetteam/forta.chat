@@ -784,9 +784,11 @@ export class SyncEngine {
           return;
         }
 
-        // User cancelled the upload: cancelMediaUpload owns message + op
+        // User cancelled a media upload: cancelMediaUpload owns message + op
         // deletion. Do not schedule retries or flip the bubble to "failed".
-        if (isAbortError(e)) {
+        // Scope to send_file only — AbortError on send_message (dead socket /
+        // client abort mid-PUT) must still go through the normal retry path.
+        if (isAbortError(e) && op.type === "send_file") {
           if (op.id != null) {
             this.keysNotReadySoftCounts.delete(op.id);
             this.sendInFlightSoftCounts.delete(op.id);

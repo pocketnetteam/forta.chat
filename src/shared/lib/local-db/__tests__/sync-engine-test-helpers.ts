@@ -9,7 +9,12 @@ import { expect, vi } from "vitest";
 import { SyncEngine } from "../sync-engine";
 import { MessageRepository } from "../message-repository";
 import { RoomRepository } from "../room-repository";
-import type { PendingOperation, LocalMessage, LocalRoom } from "../schema";
+import type {
+  PendingOperation,
+  LocalMessage,
+  LocalRoom,
+  DecryptionJob,
+} from "../schema";
 
 /** Drain micro/macrotask queues so in-flight SyncEngine bookkeeping settles. */
 export function waitTicks(n = 5): Promise<void> {
@@ -53,7 +58,7 @@ export class MessagingTestDb extends Dexie {
   attachments!: Dexie.Table<{ id?: number; localBlob?: Blob; size?: number; status?: string }, number>;
   users!: Dexie.Table<{ address: string }, string>;
   syncState!: Dexie.Table<{ key: string; value: string | number }, string>;
-  decryptionQueue!: Dexie.Table<{ id?: number; eventId?: string; roomId?: string; status: string }, number>;
+  decryptionQueue!: Dexie.Table<DecryptionJob, number>;
   listenedMessages!: Dexie.Table<{ messageId: string }, string>;
 
   constructor(name: string) {
@@ -399,8 +404,11 @@ export function networkFault(kind: NetworkFaultKind): Error {
  * Use with kickOpDue between attempts to skip backoff wall-clock.
  */
 export function flakySend(
+  // Accept any Vitest Mock-like: implementation ignores Matrix send args.
+  // Parameterized as `() => Promise<string>` so typed mocks
+  // (`(roomId, content, clientId?) => …`) remain assignable (fewer params OK).
   mockSend: {
-    mockImplementation: (fn: (...args: never[]) => Promise<string>) => unknown;
+    mockImplementation: (fn: () => Promise<string>) => unknown;
   },
   kind: NetworkFaultKind,
   failCount: number,
