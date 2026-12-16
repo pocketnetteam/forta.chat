@@ -17,6 +17,7 @@ Commands inside plans (e.g. `npm run lint`, old paths like `com/bastyon/chat`, `
 
 | Plan | State | What is open |
 |---|---|---|
+| [2026-12-15-qr-login-roadmap](2026-12-15-qr-login-roadmap.md) | stages 0–3 implemented; build + 6221 tests passed | 4: `/code-review` skill unavailable (self-review done); 5: device QA (`manual-verification.md`) |
 | [2026-12-03-performance-reliability](2026-12-03-performance-reliability.md) | closed 2026-12-07: stages 1, 6, 7, 8, 10, 12 done | stages 5, 4 deferred to a message-window plan (audit item 3); manual check of stage 6 |
 | [AVATAR-UPLOAD-PEERTUBE](AVATAR-UPLOAD-PEERTUBE.md) | plan only; bug still live | avatar upload still posts to `pocketnet.app:8092`, which timed out again on 2026-12-03 — changing an avatar never completes |
 | [2026-11-17-keyboard-ownership-refactor](2026-11-17-keyboard-ownership-refactor.md) | code landed (phases 1–3) | device QA: bulk forward IME, caption focus, GIF/search overlays — see `manual-verification.md` |

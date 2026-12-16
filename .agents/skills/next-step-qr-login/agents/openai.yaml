@@ -1,0 +1,4 @@
+interface:
+  display_name: "QR Login: следующий этап"
+  short_description: "Продолжить roadmap входа по QR в Forta Chat"
+  default_prompt: "Используй $next-step-qr-login и выполни следующий незавершённый этап мини-проекта."

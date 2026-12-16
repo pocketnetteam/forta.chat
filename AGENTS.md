@@ -47,6 +47,7 @@ Layers, data flow, key abstractions, cross-cutting concerns: [docs/agent/archite
 - Tailwind utilities and CSS design tokens; no ad-hoc CSS.
 - Errors: explicit `try-catch`, module-prefixed logs (`[App]`), user-facing text through i18n keys, no `console.log` in production code.
 - Tests co-located with source (`*.test.ts`). Target 200-400 lines per file, split at 800.
+- Mini-projects: create a roadmap in `docs/plans/` and a discoverable `next-step-<mini-project-name>` skill; keep the roadmap and plan index current as stages land.
 - Tests run in Node by default; a file that needs a DOM starts with `// @vitest-environment happy-dom`. While iterating run single files (`npx vitest run <file>`); run the full suite in the background or with a 10-minute timeout, never two at once (details in conventions.md, "Tests").
 - No ESLint/Prettier in the repo; `vue-tsc` is the type gate.
 
@@ -76,6 +77,7 @@ Do not commit until all checks pass. There is no separate `lint` script.
 | Skill | Description | Path |
 |-------|-------------|------|
 | device-ai-loop | On-device iteration on local-ai bugs via Capacitor/Android (Forta Chat as the consumer). | `.claude/skills/device-ai-loop/SKILL.md` |
+| next-step-qr-login | Continue the QR private-key login mini-project from its roadmap. | `.agents/skills/next-step-qr-login/SKILL.md` |
 
 ## Docs index
 

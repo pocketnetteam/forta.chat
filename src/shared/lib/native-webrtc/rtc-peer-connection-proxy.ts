@@ -1118,6 +1118,11 @@ async function nativeGetUserMedia(
   constraints?: MediaStreamConstraints,
   peerId?: string,
 ): Promise<MediaStream> {
+  // Standalone camera consumers need a real WebView stream without call audio.
+  if (!peerId && constraints?.video && !constraints.audio) {
+    if (!originalGetUserMedia) throw new DOMException("Camera unavailable", "NotSupportedError");
+    return originalGetUserMedia(constraints);
+  }
   const hasVideo = !!constraints?.video;
   console.log("[NativeRTCProxy] getUserMedia, video:", hasVideo);
 

@@ -43,6 +43,11 @@ Detail reference for [AGENTS.md](../../AGENTS.md). See also [local-first-archite
 - Purpose: infrastructure, UI primitives, database, API clients, composables
 - Depends on external libs only; used by all layers
 
+### QR private-key login
+
+- `features/qr-login/` lazily loads local QR generation and camera/image scanning from settings, login and add-account. The settings QR encodes `private:<WIF>` from the active session; `entities/auth/lib/login-qr.ts` validates prefixed WIF/hex/mnemonic imports before the existing login/addAccount handles the session.
+- No QR service or extra credential storage. The displayed canvas is cleared on close, account changes and background (document visibility + native App state); the scanner releases media tracks and destroys its worker on disposal. Device checks and the roadmap live in `docs/plans/2026-12-15-qr-login-roadmap.md`.
+
 ## Data flow
 
 - **Server state (Matrix):** Pinia stores in `entities/` (auth, chat, user, call, channel, ...) on top of the Dexie SSOT

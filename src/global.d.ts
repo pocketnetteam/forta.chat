@@ -24,8 +24,8 @@ interface BitcoinLib {
     };
   };
   ECPair: {
-    fromWIF(wif: string): { privateKey: Buffer; publicKey: Buffer };
-    fromPrivateKey(buffer: Buffer): { privateKey: Buffer; publicKey: Buffer };
+    fromWIF(wif: string): { privateKey: Buffer; publicKey: Buffer; toWIF(): string };
+    fromPrivateKey(buffer: Buffer): { privateKey: Buffer; publicKey: Buffer; toWIF(): string };
   };
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   ecc: any;
