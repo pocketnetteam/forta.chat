@@ -6,6 +6,10 @@
 > **Note:** This is an aspirational UX spec. Route map highlights core flows;
 > also shipped: `/apps`, `/download`, `/invite`, `/join`, `/settings/appearance`
 > (settings hub is primarily `SettingsPanel`, not a `/settings` index).
+> Where the shipped UI has diverged from the aspirational design, sections carry
+> an _Implementation note_ describing the current code (navigation is a sidebar
+> bottom tab bar, not a hamburger drawer; auth is private-key/QR based, not
+> phone-code based). See §12.4 for QR sign-in (shipped 2026-12).
 
 ---
 
@@ -60,7 +64,7 @@
                     └──────┬───────┘
                            │
                     ┌──────▼───────┐
-                    │    Login     │ (guest only)
+                    │    Login     │ (guest only; `/register` exists too)
                     │    /login    │
                     └──────┬───────┘
                            │ auth success
@@ -211,7 +215,7 @@ Base unit: **4px**. All spacing is multiples of 4.
 
 ```
 ┌────────────────────────────────────────┐
-│  ☰  Bastyon Chat              🔍  ✏️  │  ← Top Bar (56px)
+│  ☰  Forta Chat               🔍  ✏️  │  ← Top Bar (56px)
 ├────────────────────────────────────────┤
 │  All │ Personal │ Groups │ Channels   │  ← Folder Tabs (optional, 40px)
 ├────────────────────────────────────────┤
@@ -236,9 +240,18 @@ Base unit: **4px**. All spacing is multiples of 4.
 | Element | Position | Behavior |
 |---------|----------|----------|
 | Hamburger `☰` | Left, 44x44 touch target | Opens side drawer (ChatMenu): Profile, Contacts, Saved Messages, Settings, Logout |
-| Title "Bastyon Chat" | Center-left, semibold 18px | Static text. On narrow screens, can truncate or hide |
+| Title "Forta Chat" | Center-left, semibold 18px | Static text. On narrow screens, can truncate or hide |
 | Search `🔍` | Right, 44x44 | Toggles search mode (replaces room list with search results) |
 | New Chat `✏️` | Far right, 44x44 | Opens New Chat screen (contact picker) |
+
+> **Implementation note (current code):** the shipped sidebar differs from this
+> sketch. There is no hamburger drawer and no static app title in the sidebar;
+> the header row (`ChatSidebar.vue`) shows a connection-status indicator, Tor
+> shield and PKOIN wallet button, plus a "New Group" (user-plus) button. The
+> app name "Forta Chat" appears in the desktop title bar and Settings → About.
+> Search is an always-visible input under the header (not a 🔍 toggle).
+> Navigation happens via the bottom tab bar: Chats / Contacts / Settings
+> (`BottomTabBar.vue`); "Saved Messages" is not implemented.
 
 **Search Mode** (activated by tapping 🔍):
 
@@ -274,6 +287,11 @@ Horizontal scrollable row of filter tabs below the top bar. Only visible if user
 | Groups | Rooms with >2 members |
 | Channels | Rooms marked as channel (read-only for subscribers) |
 | Custom... | User-created folders (e.g., "Work", "Family") |
+
+> **Implementation note:** shipped filters are All / Personal / Groups /
+> Invites / Channels / AI (`SidebarFilter` in
+> `src/widgets/sidebar/model/sidebar-filter-storage.ts`); custom user folders
+> and the "Edit Folders" long-press are not implemented.
 
 **Behavior**:
 - Tap to filter instantly (no network call — local filter)
@@ -317,6 +335,12 @@ Each room item is a **72px tall** row:
 
 ### 4.4 Gestures on Room List Items
 
+> **Implementation note:** swipe actions are not implemented. On mobile,
+> long-press enters multi-select mode (`SelectionBar` with Mark as Read,
+> Pin/Unpin, Mute/Unmute, Delete); on desktop, right-click opens a room context
+> menu with the same actions plus Rename/alias (DM rooms only). Archive and
+> Move to Folder do not exist.
+
 | Gesture | Action | Visual |
 |---------|--------|--------|
 | **Tap** | Open chat room | Standard push transition (mobile) or load in chat window (desktop) |
@@ -326,6 +350,11 @@ Each room item is a **72px tall** row:
 | **Swipe left** (full, >160px) | Delete | Red bg revealed with 🗑 icon. Release to confirm → shows confirmation dialog. |
 
 ### 4.5 Context Menu (Long Press on Room)
+
+> **Implementation note:** the shipped room context menu (desktop right-click;
+> mobile uses long-press → selection instead) offers: Pin/Unpin, Mute/Unmute,
+> Mark as Read, Rename/alias (DM only), Delete (with confirmation). Archive and
+> Move to Folder are not implemented.
 
 Floating popover, 14px radius, shadow, max 6 items:
 
@@ -362,6 +391,11 @@ Floating popover, 14px radius, shadow, max 6 items:
 ```
 
 ### 4.7 Side Drawer (Hamburger Menu)
+
+> **Superseded by current code:** the shipped app replaced the hamburger drawer
+> with the bottom tab bar (Chats / Contacts / Settings) and the in-sidebar
+> `SettingsPanel.vue`. `ChatMenu.vue` remains only as a thin drawer wrapper.
+> Kept below for reference.
 
 Slides in from left, 300px wide (or 80% on mobile), with semi-transparent backdrop.
 
@@ -538,7 +572,7 @@ Timestamps sit **inline at the bottom-right of the message text**. For short mes
 └──────────────────────────────┘
 ```
 
-**Voice message** (future):
+**Voice message** (shipped: `useVoiceRecorder` + `voice-player-bar`):
 ```
 ┌──────────────────────────────┐
 │  ▶  ═══════●═══════  1:32   │
@@ -546,7 +580,8 @@ Timestamps sit **inline at the bottom-right of the message text**. For short mes
 └──────────────────────────────┘
 ```
 
-**Link preview** (future):
+**Link preview** (partially shipped: Bastyon link cards — profile / room /
+transaction, `src/features/bastyon-link-preview`; generic OG previews not implemented):
 ```
 ┌──────────────────────────────┐
 │  Check this out:             │
@@ -646,7 +681,7 @@ Appears when user scrolls **more than 300px from bottom**:
 |---------|----------|
 | **Clip** `📎` | Tap → opens attachment panel |
 | **Text input** | Placeholder "Message...", 15px regular. Pill-shaped bg (`--chat-input-bg`), 20px radius. |
-| **Mic** `🎤` | When input is empty. Tap → start voice recording (future). |
+| **Mic** `🎤` | When input is empty. Tap → start voice recording (shipped: `useVoiceRecorder`, preview-then-send). |
 
 #### Typing State (has text)
 
@@ -1058,6 +1093,16 @@ Accessed by tapping avatar/name in chat or contact list:
 
 ### 9.3 Settings
 
+> **Implementation note:** the shipped settings hub is the sidebar
+> `SettingsPanel.vue` (no `/settings` index route; only `/settings/appearance`
+> exists). Its current items: My Profile, Appearance, Call Providers,
+> Notifications, Storage, Local AI, Dark Mode toggle, Tor Networking, Desktop
+> Settings, Wallet, Check Updates, Download Apps, About, Bug Report, My Bug
+> Reports, Log Out, Remove Account. "Privacy & Security" and "Chat Folders"
+> sections below are aspirational; app language selection lives in Profile Edit
+> (`UserEditForm.vue`), not in the settings panel. QR sign-in entry points live
+> in Profile / Profile Edit (see §12.4).
+
 ```
 ┌────────────────────────────────────────┐
 │  ←           Settings                  │
@@ -1096,6 +1141,15 @@ Accessed by tapping avatar/name in chat or contact list:
 ```
 
 ### 9.4 Appearance / Theming
+
+> **Implementation note:** the shipped `/settings/appearance` (`AppearancePage.vue`)
+> offers: Theme (Light/Dark only — no explicit "Auto" option; with no theme
+> stored, the system dark mode is used), Accent Color (presets + custom color
+> picker with Apply/Cancel), Chat Background, Font Size
+> (small/default/large/xlarge), Message Density, Bubble Corners, Chat Options
+> (show avatars / timestamps / group messages / animations / animated
+> reactions) and a Quick Reactions editor. The mock live-preview panel below is
+> aspirational.
 
 ```
 ┌────────────────────────────────────────┐
@@ -1182,7 +1236,7 @@ Triggered by tapping an image/video in chat.
 | `↗` | Forward this media |
 | `⋮` | Save to device, Share, Delete |
 
-### Video (future)
+### Video (shipped: inline video messages + video playback in the viewer)
 
 - Plays inline in chat (auto-play muted for GIFs/short clips)
 - In viewer: full controls (play/pause, scrub, fullscreen, volume)
@@ -1266,6 +1320,13 @@ While data loads:
 
 ### 12.1 Registration Flow
 
+> **Outdated (kept for reference):** the shipped auth does not use phone/email
+> verification codes. Login (`/login`, `LoginForm.vue`) accepts a Bastyon
+> private key or 12-word mnemonic; registration (`/register`) runs a stepper
+> that prepares the account, registers it in the Bastyon blockchain and ends
+> with "Account successfully created" (`RegistrationStepper.vue`). QR
+> sign-in (shipped 2026-12) is described in §12.4.
+
 Minimal steps — no more than 4 screens:
 
 ```
@@ -1274,7 +1335,7 @@ Step 1: Welcome           Step 2: Verify        Step 3: Profile        Step 4: D
 │              │         │              │       │              │      │              │
 │  [Logo]      │         │  Enter code  │       │  [Tap to add │      │  ✓ All set!  │
 │              │         │  sent to     │       │   photo]     │      │              │
-│  Bastyon Chat│         │  +7(999)***  │       │              │      │  Your chats  │
+│  Forta Chat  │         │  +7(999)***  │       │              │      │  Your chats  │
 │              │         │              │       │  Your name:  │      │  are ready.  │
 │  [Phone/ID   │         │  [● ● ● ● ] │       │  [Alice    ] │      │              │
 │   input    ] │         │              │       │              │      │  [Start ➤]   │
@@ -1317,6 +1378,30 @@ Every screen has a meaningful empty state:
 | Saved Messages | Bookmark icon + "Save messages here for quick access" |
 | Media gallery | "No shared media yet" |
 | Contacts | "No contacts yet" + "Invite friends" button |
+
+### 12.4 QR Sign-In (shipped 2026-12, commit 83f04da8)
+
+Private-key auth also supports QR handoff between one's own devices
+(`src/features/qr-login/`):
+
+- **Scan to sign in** — the Login page (`LoginForm.vue`) and the "Add account"
+  modal (`AddAccountModal.vue`) have a "Sign in with QR code" button
+  (`qrLogin.signIn`). It opens `ScanLoginQrModal` — camera scan or "Read QR
+  from an image" — which decodes a QR containing `private:<key>` and logs in /
+  adds the account (`login-qr.ts` rejects codes without a valid key).
+- **Show login QR on this device** — Profile Edit (`UserEditForm.vue`) shows
+  "Sign in on another device with QR code" (`qrLogin.showOnOtherDevice`,
+  visible only when a private key is present). `AccountLoginQrModal` renders
+  `private:<key>` as a QR with an explicit "never share this QR" warning and
+  auto-hides/clears the canvas when the tab loses visibility or the key
+  changes (`use-qr-visibility.ts`).
+- **Share profile QR (public)** — separately, `ShareProfileQrButton` on the
+  Profile page and in Profile Edit opens `ProfileQrModal` with a QR of the
+  public invite URL (no private key) plus copy-link.
+
+The login QR contains the account private key (full account access), so the UI
+warns against sending it in chats or saving screenshots; it is meant to be
+shown only to the user's own other device.
 
 ---
 
@@ -1409,17 +1494,16 @@ Every screen has a meaningful empty state:
 ### Scenario 5: Change Theme
 
 ```
-1. User opens Side Drawer (☰)
-2. User taps "Settings"
-   → Settings page pushes in
-3. User taps "Appearance"
-   → Appearance page pushes in
-4. User taps "Dark" theme option
+1. User taps the "Settings" tab in the bottom tab bar
+   → SettingsPanel opens in the sidebar
+2. User taps "Appearance"
+   → /settings/appearance (AppearancePage) opens
+3. User taps "Dark" theme option
    → Theme switches immediately (200ms crossfade on all elements)
    → Preview area updates live
-5. User taps a different accent color circle
-   → Accent color changes immediately across preview
-6. User navigates back
+4. User taps a different accent color circle
+   → Accent color changes immediately (custom hex input uses Apply/Cancel)
+5. User navigates back
    → All changes already saved (no explicit save needed)
 ```
 

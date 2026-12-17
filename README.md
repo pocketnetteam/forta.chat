@@ -115,7 +115,7 @@ npm run test:watch  # watch mode
 
 ### Electron (desktop)
 
-Планы и чеклисты: [docs/plans/electron/](docs/plans/electron/README.md).
+Plans and checklists: [docs/plans/electron/](docs/plans/electron/README.md).
 
 ```bash
 npm run electron:dev              # dev (vite + electron together)

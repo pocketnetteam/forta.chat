@@ -1,4 +1,11 @@
 WebRTC Call Stability Analysis — Bastyon Chat (Matrix SDK)
+
+> **Status (2026-12-17): historical analysis, not a list of current decisions.** This document audits an old snapshot of the architecture. Since then, in the SDK fork / `patches/` and the app code:
+> - **Landed:** `iceReconnectionTimeOut` is cleared on `connected`/`completed`; per-candidate `try/catch` in `addIceCandidates()`; remote-candidate buffering by `party_id` (the `odid !== odid` bug is gone); the `evaluateEventBuffer` scoping bug; BroadcastChannel timeout 300 ms → 1000 ms (and the check is skipped entirely on native); no dynamic import in the `onIncomingCall` handler.
+> - **Reverted after landing:** explicit Google STUN via client options was added (`75ecca14`) and commented out again (`58596b95`, PR #46); on Android the STUN fallback is injected by `rtc-peer-connection-proxy.ts` instead.
+> - **Not adopted:** `connectionstatechange` listener, `track.onended` handlers, multiple ICE restarts with backoff, user-facing quality UI (`webrtc-diagnostics.ts` collects `getStats()` for bug reports only).
+> - **Still open:** the polite/impolite negotiation collision in the SDK (see `webrtc-logs-analysis.md`); TURN infrastructure is server-side, outside this repo.
+
 After deep analysis of your architecture document, here are the identified problems and concrete fixes.
 
 Where Models Agree

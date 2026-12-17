@@ -13,12 +13,12 @@ Forta Chat использует **offline-first** архитектуру с дв
 
 ## 1. Слои хранения
 
-### 1.1 Dexie (IndexedDB) — 15 таблиц (schema v19)
+### 1.1 Dexie (IndexedDB) — 15 таблиц (schema v20)
 
 | Таблица | Назначение | Ключ | Индексы |
 |---------|-----------|------|---------|
 | `rooms` | Метаданные комнат | `id` | `updatedAt`, `membership`, `isDeleted` |
-| `messages` | Сообщения | `++localId` | `eventId`, `clientId`, `[roomId+timestamp]`, `[roomId+status]`, `senderId` |
+| `messages` | Сообщения | `++localId` | `eventId`, `clientId`, `[roomId+timestamp]`, `[roomId+status]`, `[roomId+decryptionStatus+timestamp]`, `senderId` |
 | `users` | Профили пользователей | `address` | `updatedAt`, `aliasUpdatedAt` |
 | `pendingOps` | Очередь отправки (offline) | `++id` | `[roomId+createdAt]`, `status`, `clientId`, `[status+nextAttemptAt]` |
 | `syncState` | Точка синхронизации Matrix | `key` | — |
@@ -78,12 +78,13 @@ Forta Chat использует **offline-first** архитектуру с дв
 ```
 Matrix /sync response
   ↓
-matrix-js-sdk парсит события
+chat-store парсит события (Room.timeline и др.)
   ↓
-EventWriter.processEvents()          ← транзакционная запись
-  ├─ Dexie.rooms.bulkPut()          ← обновление метаданных
-  ├─ Dexie.messages.bulkPut()       ← новые сообщения
-  └─ Dexie.syncState.put()          ← сохранение since-токена
+EventWriter.writeMessageBuffered() → WriteBuffer → flushBatch()
+  └─ одна Dexie-транзакция [messages + rooms]:
+      ├─ messageRepo.upsertFromServer()  ← dedup (clientId/eventId) + upsert
+      ├─ ensureRoomExists()              ← комната гарантированно существует
+      └─ updateRoomPreview()             ← lastMessage* метаданные комнаты
   ↓
 liveQuery подписки срабатывают       ← Dexie observable API
   ↓
@@ -91,7 +92,7 @@ chatStore.rooms.value мутируется
   ↓
 triggerRef(rooms)                    ← явный триггер Vue reactivity
   ↓
-computeSortedRooms() / patchSortedRooms()
+computeSortedRoomsFallback() / patchSortedRooms()
   ↓
 sortedRooms обновляется
   ↓
@@ -108,16 +109,19 @@ ContactList.vue перерисовывает список
 ```
 Пользователь нажимает "Отправить"
   ↓
-SyncEngine.enqueue(pendingOp)
-  ├─ Dexie.pendingOps.add()         ← persisted offline
-  └─ Dexie.messages.add()           ← оптимистичная вставка (status: "sending")
+MessageRepository.createLocal() + SyncEngine.enqueue(type, roomId, payload)
+  ├─ Dexie.messages.add()           ← оптимистичная вставка (status: "pending")
+  └─ Dexie.pendingOps.add()         ← persisted offline (nextAttemptAt: 0)
   ↓
 UI мгновенно показывает сообщение    ← через liveQuery
   ↓
-SyncEngine обрабатывает очередь (FIFO)
-  ├─ matrixClient.sendEvent()
-  ├─ Успех → Dexie.messages.update(status: "sent")
-  └─ Ошибка → retry с exponential backoff + jitter
+SyncEngine обрабатывает очередь (строгий FIFO внутри комнаты,
+до 3 комнат параллельно)
+  ├─ шифрование (Pcrypto) → matrixService.sendEncryptedText()
+  ├─ Успех → messageRepo.confirmSent() (status: "synced", eventId)
+  └─ Ошибка → retry с exponential backoff + jitter (1с → 30с,
+     nextAttemptAt в БД — без блокировки очереди);
+     после maxRetries (5) → status: "failed" + sendError
 ```
 
 ### 2.3 Push-уведомление → Открытие чата
@@ -185,7 +189,7 @@ API Bastyon → профили
   ↓
 userStore.users обновляется
   ↓
-debouncedTrigger (50ms) → UI обновляется
+  debouncedTrigger (100ms) → UI обновляется
 ```
 
 ### 2.6 Read Receipts
@@ -193,15 +197,18 @@ debouncedTrigger (50ms) → UI обновляется
 ```
 Сообщение появляется в viewport
   ↓
-IntersectionObserver фиксирует видимость
+use-read-tracker.ts: IntersectionObserver (+ scroll/resize fallback)
+ведёт high-water mark; flush батча раз в 2с
   ↓
-chatStore.markAsRead(roomId, eventId)
-  ├─ Обновляет watermark в Dexie
-  └─ Буферизует для отправки (debounce 2s)
+chatStore.advanceInboundWatermark(roomId, highestTs)
+  → commitReadWatermark():
+  ├─ rooms.markAsRead() → watermark lastReadInboundTs в Dexie (мгновенный UI)
+  └─ отправка receipt с троттлингом (cooldown 3с на комнату):
+       sendReadReceiptIfVisible() → matrixService.sendReadReceipt()
+       при ошибке / скрытой вкладке → очередь pendingReadWatermarks
   ↓
-flushPendingReadWatermarks()
-  ↓
-matrixClient.sendReadReceipt()
+flushPendingReadWatermarks() — retry на sync-циклах и при возврате
+в foreground (глобальный троттлинг 5с)
 ```
 
 ---
@@ -237,35 +244,34 @@ Dexie автоматически отслеживает, какие таблиц
 ### 3.3 Каскадная защита (batch writes)
 
 ```typescript
-// Во время bulk-записи EventWriter:
-chatStore._suppressDexieRecompute = true;
-
-await db.transaction('rw', db.rooms, db.messages, async () => {
-  await db.rooms.bulkPut(roomUpdates);
-  await db.messages.bulkPut(newMessages);
-});
-
-chatStore._suppressDexieRecompute = false;
-chatStore._applyDeferredChanges();  // одна пересортировка вместо N
+// Во время fullRoomRefresh (chat-store; массовые записи комнат):
+_suppressDexieRecompute = true;
+try {
+  // ... bulk-запись rooms/messages в Dexie ...
+} finally {
+  _suppressDexieRecompute = false;
+  // накопленные _deferredChanges применяются инкрементально
+  // через patch-планировщик — одна пересортировка вместо N
+}
 ```
 
 ### 3.4 Сортировка комнат
 
 ```typescript
-// Полная пересортировка (только при инициализации):
-function computeSortedRooms(): ChatRoom[] {
-  return [...rooms.value].sort((a, b) => {
+// Полная пересортировка (инициализация / крупные батчи):
+function computeSortedRoomsFallback(source: ChatRoom[], pinned: ReadonlySet<string>): ChatRoom[] {
+  return [...source].sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
     return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
   });
 }
 
-// Инкрементальная (при каждом sync):
-function patchSortedRooms(changedIds: Set<string>) {
+// Инкрементальная (при каждом sync), через createPatchScheduler:
+function patchSortedRooms(changes: RoomChange[]) {
   // O(k log n): удалить изменённые, вставить binary search
-  for (const id of changedIds) {
-    removeFromSorted(id);
-    insertSorted(roomsById.get(id));
+  for (const change of changes) {
+    removeFromSorted(change);
+    insertSorted(/* комната из change */);
   }
 }
 ```
@@ -294,8 +300,9 @@ triggerRef(userStore.users);  // один ре-рендер в конце
 
 ```
 1. localStorage → userStore (мгновенные профили)
-2. Dexie open → syncState.get('since')
-3. matrixClient.startClient({ initialSyncLimit: 1 })
+2. initChatDb() — Dexie open; since-токен хранится в IndexedDB-сторе самого
+   SDK (matrix-js-sdk-v7:*), sync продолжается с него
+3. matrixClient.startClient({ initialSyncLimit: 4, lazyLoadMembers: false })
 4. Первый /sync ← сервер отправляет state для всех joined rooms
 5. EventWriter → Dexie → liveQuery → rooms заполняются
 6. roomsInitialized = true → скелетоны исчезают
@@ -319,12 +326,14 @@ App.addListener("appStateChange", ({ isActive }) => {
 
 ```
 authStore.logout()
-  ├─ matrixClient.stopClient()
-  ├─ matrixClient.clearStores()
-  ├─ Dexie.delete()              ← удаление всей базы
-  ├─ localStorage.clear()
-  └─ Pinia stores.$reset()
+  ├─ cleanup() пер-стора (chat, user, call, channel, aiChat)
+  ├─ resetMatrixClientService()  ← destroy(): stopClient() + снятие слушателей
+  ├─ clearAccountLocalStorage()  ← per-account ключи (не localStorage.clear())
+  ├─ clearMediaCache() + deleteChatDb()   ← удаление всей базы Dexie
+  └─ deleteLegacyCache()         ← старый IndexedDB "bastyon-chat-cache"
 ```
+
+IndexedDB-стор самого Matrix SDK (`matrix-js-sdk-v7:*`) при logout не удаляется.
 
 ---
 
@@ -335,12 +344,25 @@ authStore.logout()
 ```typescript
 const filter = {
   room: {
-    timeline: { limit: 1 },          // только последнее сообщение
-    state: { lazy_load_members: true }, // члены по запросу
-    ephemeral: { types: [] },          // без typing indicators
+    timeline: {
+      limit: 4,                        // до 4 событий на комнату (1 терял call
+                                       // invites, 20 делал sync слишком тяжёлым)
+      lazy_load_members: false,
+    },
+    state: {
+      lazy_load_members: false,        // полный member-state: lazy-load ломал
+                                       // canBeEncrypt() у свежих 1:1 чатов (Pcrypto)
+      types: ["m.room.name", "m.room.avatar", "m.room.canonical_alias",
+              "m.room.encryption", "m.room.member", "m.room.create",
+              "m.room.topic", "m.room.history_visibility", "m.room.tombstone"],
+    },
+    ephemeral: { types: ["m.receipt", "m.typing"] },
+    account_data: { types: ["m.fully_read", "m.tag", "m.bastyon.clear_history",
+                            "m.bastyon.contact_aliases"] },
   },
   presence: { types: [] },             // без статусов онлайн
 };
+// startClient: { pollTimeout: 60000, initialSyncLimit: 4, lazyLoadMembers: false }
 ```
 
 Это критично для 100k+ комнат — без фильтра каждый sync тащит полную timeline + все state events.

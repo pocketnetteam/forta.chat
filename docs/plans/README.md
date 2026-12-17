@@ -11,7 +11,7 @@ For living docs use:
 
 Commands inside plans (e.g. `npm run lint`, old paths like `com/bastyon/chat`, `Podfile` / `App.xcworkspace`) may be stale — follow `AGENTS.md` for current verification. Unticked checkboxes in a plan do not mean the work is open: most plans were never ticked. The table below is the status.
 
-## Status index (checked against the code, 2026-12-03)
+## Status index (checked against the code, 2026-12-17)
 
 **Open work**
 
@@ -35,7 +35,7 @@ Commands inside plans (e.g. `npm run lint`, old paths like `com/bastyon/chat`, `
 | [2026-06-30-maestro-android-e2e](2026-06-30-maestro-android-e2e.md) | done differently (`e2e/README.md`) | `03-room-switch` flow |
 | [2026-09-18-calls-handoff](2026-09-18-calls-handoff.md) | branch merged (PR #253) | items without ✅ in «Открытые задачи»: CI build for real bug reports, TURN 443, release + report recount, OEM devices, Tor binary |
 | [TURN-443-REQUEST](TURN-443-REQUEST.md) | request to homeserver admins | TURN over TLS on 443 |
-| [ios/](ios/README.md) | all sub-plans landed | Sygnal pushers, NSE decrypt, AASA check — see its status table |
+| [ios/](ios/README.md) | source done; extension targets not wired | Share Extension + NSE Xcode targets missing from `App.xcodeproj`, Sygnal pushers, NSE decrypt, AASA check — see its status table |
 | [electron/](electron/README.md) | shipping | user install doc, `electron.d.ts`, IPC tests, signing checks (`ci-desktop.md`) |
 | [llama2/](llama2/README.md) | phases 1–7, perf tuning, multi-model done | device QA (`qa-checklist-phase7.md`), phase R (RAG) |
 | [tor/forta-chat-tor-integration-plan](tor/forta-chat-tor-integration-plan.md) | phases done | unit tests for `TorRouteDecider.kt`; first-run defaults (product decision) |

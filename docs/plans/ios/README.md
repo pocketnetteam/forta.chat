@@ -14,16 +14,16 @@
 
 ## Status (checked against the code, 2026-10-05)
 
-All eight sub-plans have landed; the per-plan checkboxes below were never ticked and are not the status. What still needs work is listed in the last column.
+All eight sub-plans have landed in source; the per-plan checkboxes below were never ticked and are not the status. Caveat: the **Share Extension and NSE Xcode targets were never added to `App.xcodeproj`** (the committed project has only the `App` target) — the manual step in each extension's README is still open, so neither `.appex` is built yet (rows 3 and 6). What else needs work is listed in the last column.
 
 | # | Plan | State | Commits | Still open |
 |---|---|---|---|---|
 | 1 | simple tasks | done | `6e6d5624`, `75a728ec` | — |
 | 2 | keyboard / safe area | done, reworked | `99c75914`, PR #235 (`73cb789c`); later one rule for both platforms (`--app-bottom-inset`, `de40a1c0`) | keyboard on a real iPhone not re-checked after `de40a1c0` |
-| 3 | APNs push + NSE | code done | `f13e77c5`, `a0770162`, `570b8236` | Sygnal `fortaios` / `fortaios.voip` not configured on the homeserver (pushers dropped 2026-09-24, see `../2026-09-18-calls-handoff.md`); NSE decrypt deferred (`2026-05-14-nse-e2e-decrypt-issue.md`) |
+| 3 | APNs push + NSE | source done | `f13e77c5`, `a0770162`, `570b8236` | NSE target not created in `App.xcodeproj` (`NotificationService/README.md` — manual Xcode step); Sygnal `fortaios` / `fortaios.voip` not configured on the homeserver (pushers dropped 2026-09-24, see `../2026-09-18-calls-handoff.md`); the `fortaios2`/`fortachat` Firebase migration is coded but switched off (`../2026-10-14-firebase-fortachat-migration.md`); NSE decrypt deferred (`2026-05-14-nse-e2e-decrypt-issue.md`) |
 | 4 | WebRTC decision | done | `11199863` | — |
 | 5 | CallKit / PushKit | done, checked on iPhone XR | `605f53c9`, `6f79bccc`, `09e3e314`, `ed870de4` | real VoIP push delivery depends on Sygnal (row 3) |
-| 6 | Share Extension | done | `c9d12fb6`, `ecbc286c` | — |
+| 6 | Share Extension | source done; target not wired | `c9d12fb6`, `ecbc286c` | Xcode target never added to `App.xcodeproj` — manual step in `ios/App/ShareExtension/README.md`; until then no `.appex` is built and the app does not appear in the Share Sheet |
 | 7 | Universal Links | app side done | `f92d4c73` | AASA on `forta.chat` is deployed by the web team; not verified from here |
 | 8 | file transfer stub | done | `d509ebbc` | — |
 
@@ -106,7 +106,7 @@ Goal: empty iOS shell builds and runs the Vue app.
    - Task 2 → bundle id, signing team
    - Task 3 → app icon + splash
    - Task 9 → `capacitor.config.ts` consolidated config
-2. Open `ios/App/App.xcworkspace`, run on iOS 17 simulator.
+2. Open `ios/App/App.xcodeproj`, run on iOS 17 simulator.
 3. App should boot, show splash, hit login screen. **Stop here — do not proceed until this works.**
 
 Verification: simulator launches the existing Vue web app inside WKWebView. Login screen renders. No errors in Xcode console beyond unrelated Capacitor info logs.
@@ -127,7 +127,7 @@ Goal: app functions for text-only chats; no calls, no push, no Tor.
 3. Manual test on real device:
    - Login works.
    - Chat list loads from Matrix sync.
-   - Open chat, send text, send emoji, send 1 image (uses WKWebView's built-in `getUserMedia` → no, that's calls; image upload uses `@capacitor/camera` + `fetch` to homeserver — confirm both work).
+   - Open chat, send text, send emoji, send 1 image (upload uses `@capacitor/camera` + the image server — confirm both work).
    - Keyboard slides correctly, composer sits above it, no white gap.
    - Theme toggle flips status bar.
 
@@ -253,9 +253,9 @@ Verification: App Store Connect → app status changes to "Ready for Sale" or "I
 
 ## Working agreements during the port
 
-- **Worktree per plan.** Per the project rule (`CLAUDE.md` → "Git Worktree Isolation"), every sub-plan is implemented in its own git worktree to avoid step-on-toes between parallel sessions.
+- **Worktree per plan.** Every sub-plan is implemented in its own git worktree to avoid step-on-toes between parallel sessions.
 - **Conventional Commits** — same as Android. Prefer `feat(ios): ...` to make `git log --grep "ios"` clean.
-- **No skipping verification gates** — each sub-plan ends with `npm run build`, `npx vitest run`, `xcodebuild -workspace ...`, plus a real-device manual matrix. All three must be green before moving to the next plan.
+- **No skipping verification gates** — each sub-plan ends with `npm run build`, `npx vitest run`, `xcodebuild -project ios/App/App.xcodeproj ...`, plus a real-device manual matrix. All three must be green before moving to the next plan.
 - **Tests follow code** — every Vue/TS change ships with co-located `*.test.ts`. Swift code without unit tests is acceptable for v1 (CI-running iOS tests is a separate effort), but every Swift plugin should have a paragraph in its plan describing the manual test.
 - **No Tor on iOS** is a hard rule. If a plan ever says "wait, what if we add Tor on iOS?" — abort, that's out of scope.
 - **No native WebRTC** is a hard rule unless Phase 3 smoke-tests it as broken. If you hit it, the escalation is documented inside `2026-05-12-ios-webrtc-decision.md` "Plan B".
@@ -282,5 +282,5 @@ Verification: App Store Connect → app status changes to "Ready for Sale" or "I
 - **Apple-side** — Apple Developer Forums (PushKit, CallKit, App Review tags).
 - **Capacitor** — `https://github.com/ionic-team/capacitor` issues and Discord.
 - **Capgo plugins** — each plugin has a Discord invite in its README; maintainer responds within 1–2 days.
-- **Internal** — code review skills (`.claude/skills/review-team/SKILL.md`) before each PR.
+- **Internal** — code review of the diff per `AGENTS.md` ("Definition of done") before each PR.
 

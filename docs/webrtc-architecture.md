@@ -92,6 +92,8 @@
 | `src/features/video-calls/model/call-peer-info.ts` | Имя и аватар собеседника |
 | `src/features/video-calls/model/call-tor-facts.ts` | Факты Tor и ICE для отчётов о баге, предупреждение «звонок мимо Tor» |
 | `src/features/video-calls/model/finalize-call.ts` | Единственный выход звонка: остановка маршрутизации (по `callId`), отчёт натива, закрытие экрана и соединений |
+| `src/features/video-calls/model/webrtc-diagnostics.ts` | Диагностика `getStats()` (опрос каждые 3 с): ICE-состояние, байтовые счётчики, предупреждения о нулевом аудио и «ICE failed без relay» для отчётов о баге |
+| `src/features/video-calls/model/permissions.ts` | Пре-флайт разрешений микрофона/камеры до создания звонка |
 | `src/features/video-calls/model/use-media-devices.ts` | Composable для перечисления устройств (камера, микрофон, динамик) |
 | `src/features/video-calls/model/call-tab-lock.ts` | Блокировка звонков между вкладками через BroadcastChannel |
 | `src/features/video-calls/model/call-sounds.ts` | Звуки звонков (рингтон, гудок, конец) через Web Audio API |
@@ -103,6 +105,14 @@
 | `src/entities/call/model/call-store.ts` | Pinia store для состояния звонка |
 | `src/entities/call/model/types.ts` | TypeScript типы: CallInfo, CallStatus, CallHistoryEntry |
 | `src/entities/matrix/model/matrix-client.ts` | Matrix клиент с настройками VoIP и обработкой `Call.incoming` |
+| `src/shared/lib/native-webrtc/` | Мост к нативному WebRTC-движку Android: прокси `RTCPeerConnection` (инъекция Google STUN, ICE restart), камера, микрофон |
+| `src/shared/lib/native-calls/` | Мост к нативным звонкам: Android — Kotlin-плагин `NativeCall` (CallPlugin/CallActivity/Telecom), iOS — адаптер поверх `@capgo/capacitor-incoming-call-kit` (CallKit) |
+
+### Пути по платформам
+
+- **Web и Electron** — чистый путь SDK: `RTCPeerConnection` и `getUserMedia` в Chromium/WebView, UI в Vue.
+- **Android** — поверх JS-слоя: нативный экран звонка (`CallActivity`), Telecom-соединение, рингер и аудиомаршрутизация в Kotlin (`plugins/calls/`), нативный WebRTC-движок за прокси (`plugins/webrtc/`, включается `isNativeWebRTCEngineEnabled()`; на iOS прокси не ставится — там WebRTC идёт через WKWebView, а вызовы/аудио — через CallKit).
+- У каждого нативного ресурса звонка один владелец по `callId` (JS-выход `finalizeCall`, нативный выход `CallTeardown`, рингер `IncomingRinger`, слот Telecom, владелец `AudioRouter`); поздние действия чужого звонка отбрасываются. Подробнее — [docs/agent/architecture.md](agent/architecture.md), раздел «Calls».
 
 ### SDK Layer (node_modules/matrix-js-sdk-bastyon)
 
@@ -128,23 +138,20 @@
                     │
                     ▼
     ┌───────────────┴───────────────┐
-    │  1. checkOtherTabHasCall()    │ ← Проверка через BroadcastChannel
-    │  2. createNewMatrixCall()     │ ← SDK создаёт MatrixCall
-    │  3. Создание CallInfo         │
-    │  4. callStore.setActiveCall() │
-    │  5. wireCallEvents()          │ ← Подписка на события SDK
-    │  6. hintStoredDevices()       │ ← Намёк на сохранённые устройства
-    │  7. playDialtone()            │
+    │  1. checkOtherTabHasCall()    │ ← BroadcastChannel (только Web/Electron)
+    │  2. ensureCallPermissions()   │ ← пре-флайт микрофона/камеры
+    │  3. createNewMatrixCall()     │ ← SDK создаёт MatrixCall
+    │  4. Создание CallInfo         │
+    │  5. callStore.setActiveCall() │
+    │  6. wireCallEvents()          │ ← Подписка на события SDK
+    │  7. placeVoiceCall() / placeVideoCall()
     └───────────────┬───────────────┘
-                    │
-                    ▼
-    call.placeVoiceCall() / call.placeVideoCall()
                     │
                     ▼
     SDK отправляет m.call.invite в комнату Matrix
                     │
                     ▼
-    Состояние: Ringing → Connecting → Connected
+    Состояние: Ringing → InviteSent (здесь загорается гудок) → Connecting → Connected
 ```
 
 ### Входящий звонок (Incoming)
@@ -166,12 +173,13 @@ Matrix сервер доставляет m.call.invite
                     │
                     ▼
     ┌───────────────┴───────────────┐
-    │  1. Проверка: уже в звонке?   │
-    │  2. checkOtherTabHasCall()    │
-    │  3. Создание CallInfo         │
-    │  4. wireCallEvents()          │
-    │  5. playRingtone()            │
-    │  6. Таймер 30с авто-reject    │
+    │  1. Дедуп: invite уже обработан? (incoming-call-dedup)
+    │  2. Бронь слота входящего (одна настройка за раз)
+    │  3. Проверка: уже в звонке?   │
+    │  4. checkOtherTabHasCall()    │
+    │  5. wireCallEvents()          │
+    │  6. playRingtone() (если натив не звонил сам)
+    │  7. Таймер 30с авто-reject    │
     └───────────────┬───────────────┘
                     │
                     ▼
@@ -189,6 +197,8 @@ Matrix сервер доставляет m.call.invite
    call.answer()         call.reject()
 ```
 
+На Android входящий может первым подобрать нативный рингер (пуш → `IncomingRinger`/`CallActivity`); тогда JS пропускает дубль рингтона по маркеру «ответили нативно». На iOS входящий показывают CallKit.
+
 ### Завершение звонка (Hangup)
 
 ```
@@ -196,10 +206,11 @@ Matrix сервер доставляет m.call.invite
             │
             ▼
 ┌───────────┴───────────┐
-│ 1. clearIncomingTimeout()
+│ 1. clearIncomingTimeout() + clearConnectingWatchdog()
 │ 2. stopAllSounds()
 │ 3. call.hangup(CallErrorCode.UserHangup, false)
-│ 4. scheduleClearCall(3000) ← fallback очистка
+│ 4. Native: finalizeCall() и releaseLocalMedia() сразу, не дожидаясь Ended
+│ 5. scheduleClearCall(3000) ← fallback очистка
 └───────────┬───────────┘
             │
             ▼
@@ -301,10 +312,12 @@ const userClientData = {
     baseUrl: this.baseUrl,
     userId: userData.user_id,
     accessToken: userData.access_token,
-    // WebRTC настройки
-    iceCandidatePoolSize: 20,        // Предварительный сбор ICE candidates
-    fallbackICEServerAllowed: true,  // Разрешить fallback STUN сервер
-    disableVoip: false,              // Включить VoIP обработчик
+    // ... store, scheduler, fetchFn и прочие опции
+    disableVoip: false, // Включить VoIP обработчик (CallEventHandler, Call.incoming)
+    // iceCandidatePoolSize / fallbackICEServerAllowed / явные iceServers
+    // (Google STUN) закомментированы в коде (PR #46, 2026-04): на Web приложение
+    // полагается на TURN homeserver'а (/turnServer); на Android запасные STUN
+    // инжектит rtc-peer-connection-proxy.ts, если у звонка нет своих iceServers.
 };
 ```
 
@@ -440,7 +453,7 @@ private onIceConnectionStateChanged = (): void => {
 | `localScreensharingStream` | Локальный screen share | Отправляется удалённому участнику |
 | `remoteScreensharingStream` | Удалённый screen share | Отображается в UI |
 
-### Синхронизация потоков с store (call-service.ts)
+### Синхронизация потоков с store (call-feeds.ts)
 
 ```typescript
 function updateFeeds(call: MatrixCall) {
@@ -663,7 +676,7 @@ function mapSDKState(state: SDKCallState, direction: "outgoing" | "incoming"): C
 
 ## Обработка ошибок и переподключения
 
-### Уровень приложения (call-service.ts)
+### Уровень приложения (call-outgoing / call-events / call-answer)
 
 ```typescript
 // Ошибка при размещении звонка
@@ -773,7 +786,7 @@ async function startCallFromHeader(type: "voice" | "video") {
 ```
 
 ```typescript
-// call-service.ts - startCall
+// call-outgoing.ts - startCall
 async function startCall(roomId: string, type: CallType) {
     // Проверки
     if (callStore.isInCall) {
@@ -795,6 +808,10 @@ async function startCall(roomId: string, type: CallType) {
         console.error("[call-service] No Matrix client");
         return;
     }
+
+    // Пре-флайт разрешений (permissions.ts): без своего потока SDK молча
+    // создаёт invite без медиа — оттуда массовые репорты «нет звука»
+    await ensureCallPermissions(type === "video");
 
     // Создание объекта звонка через SDK
     const call = createNewMatrixCall(client, roomId);
@@ -829,11 +846,9 @@ async function startCall(roomId: string, type: CallType) {
     callStore.setMatrixCall(call);
     callStore.videoMuted = type === "voice";
 
-    // Подписка на события
+    // Подписка на события; гудок стартует внутри onState по InviteSent —
+    // когда invite реально ушёл на сервер, а не в момент нажатия «дозвон» (#866)
     wireCallEvents(call, "outgoing");
-
-    // Звуковые эффекты
-    playDialtone();
 
     // Намёк на сохранённые устройства
     hintStoredDevices(client);
@@ -845,7 +860,8 @@ async function startCall(roomId: string, type: CallType) {
         } else {
             await call.placeVoiceCall();
         }
-        console.log("[call-service] Call placed successfully");
+        // На нативе после placeCall стартует аудиомаршрутизация
+        // (MODE_IN_COMMUNICATION и т.п.) и поднимается нативный экран звонка
     } catch (e) {
         console.error("[call-service] Failed to place call:", e);
         // Обработка ошибки...
@@ -861,18 +877,29 @@ this.client.on("Call.incoming" as string, (call: unknown) => {
     this.onIncomingCall?.(call);
 });
 
-// stores.ts
+// stores.ts (entities/auth/model/stores.ts)
 matrixService.setHandlers({
-    onIncomingCall: async (call: unknown) => {
-        const { useCallService } = await import("@/features/video-calls/model/call-service");
-        const callService = useCallService();
-        callService.handleIncomingCall(call as MatrixCall);
+    onIncomingCall: (call: unknown) => {
+        // Динамического import больше нет — модуль звонков импортирован сразу,
+        // иначе на медленных устройствах invite успевал истечь до обработчика.
+        useCallService().handleIncomingCall(call as MatrixCall)
+            .catch((err: unknown) => console.error("[auth] Failed to handle incoming call:", err));
     },
 });
 
-// call-service.ts
+// call-incoming.ts (упрощёно; в полном коде — слот входящего, дедуп invite,
+// маркеры нативного ответа, отложенные решения)
 async function handleIncomingCall(matrixCall: MatrixCall) {
-    console.log("[call-service] Incoming call, callId=%s", matrixCall.callId);
+    console.log("[call-service] handleIncomingCall: callId=" + matrixCall.callId);
+
+    // Дедуп: один и тот же invite может прийти дважды (гонка пуша и Matrix-sync,
+    // несколько клиентов одного аккаунта) — второй молча пропускается
+    if (isIncomingCallSeen(matrixCall.callId)) {
+        return;
+    }
+
+    // Слот входящего резервируется до await: одна настройка звонка за раз,
+    // второй invite ждёт её завершения и потом оценивается как обычный
 
     // Отклоняем если уже в звонке
     if (callStore.isInCall) {
@@ -889,7 +916,7 @@ async function handleIncomingCall(matrixCall: MatrixCall) {
 
     // Получение информации о звонящем
     const peerId = matrixCall.getOpponentMember()?.userId ?? "";
-    const { peerAddress, peerName } = resolvePeerInfo(peerId);
+    const { peerAddress, peerName } = await resolvePeerInfo(peerId);
     const isVideo = matrixCall.type === "video";
 
     // Создание CallInfo
@@ -913,8 +940,8 @@ async function handleIncomingCall(matrixCall: MatrixCall) {
 
     playRingtone();
 
-    // Авто-отклонение через 30 секунд
-    incomingTimeoutId = setTimeout(() => {
+    // Авто-отклонение через 30 секунд (call-timers.ts)
+    armIncomingTimeout(() => {
         if (callStore.activeCall?.status === CallStatus.incoming) {
             rejectCall();
         }
@@ -948,12 +975,13 @@ The room transport preserves the SDK's call-signalling policy when audio is upgr
 - Использование `{exact: deviceId}` вместо `{ideal: deviceId}` для гарантированного выбора
 
 ### 4. Защита от race conditions
-- Блокировка между вкладками через BroadcastChannel
-- Lock на toggle операции (toggleCameraLock)
+- Блокировка между вкладками через BroadcastChannel (Web/Electron)
+- Синхронный лок исходящего (`outgoingCallInProgress`) и один слот настройки входящего (`call-incoming`): второй invite ждёт первую настройку
+- Дедуп повторных invite (`incoming-call-dedup`)
 - Fallback очистка при незавершённых звонках
 
 ### 5. Graceful degradation
-- Fallback STUN сервер если TURN недоступен
+- Запасные Google STUN, инжектимые нативным прокси на Android, когда у звонка нет своих iceServers (на Web fallback сейчас выключен — см. «Конфигурация клиента»)
 - Попытки ICE restart при проблемах соединения
 - Автоматическое downgrade video → voice при ошибке камеры
 
@@ -968,13 +996,13 @@ The room transport preserves the SDK's call-signalling policy when audio is upgr
 
 ### 1. Отсутствие собственных TURN/STUN серверов
 
-**Проблема**: Приложение зависит от TURN серверов homeserver'а (из `.well-known`) и fallback `stun:turn.matrix.org`.
+**Проблема**: Приложение зависит от TURN серверов homeserver'а (`/turnServer` / `.well-known`). На Web `fallbackICEServerAllowed` и явные `iceServers` закомментированы (PR #46), то есть если homeserver не отдаёт TURN — запасного пути у ICE нет; на Android нативный прокси добавляет Google STUN, но STUN не помогает за симметричным NAT.
 
 **Последствия**:
 - За симметричным NAT звонки могут не устанавливаться
-- Зависимость от внешней инфраструктуры Matrix.org
+- Зависимость от TURN-инфраструктуры homeserver'а
 
-**Решение**: Развернуть собственные TURN серверы (coturn) и передавать их в опциях клиента:
+**Решение**: Развернуть собственные TURN серверы (coturn) и отдавать их через `/turnServer` homeserver'а (SDK берёт credы оттуда, log «current turn creds expire in …»):
 ```typescript
 turnServers: [
     {
@@ -988,40 +1016,17 @@ turnServers: [
 ]
 ```
 
-### 2. Race condition в call-tab-lock
+### 2. Блокировка звонков между вкладками (call-tab-lock)
 
-**Проблема**: Проверка `checkOtherTabHasCall()` использует 300ms timeout.
+**Текущее состояние**: `checkOtherTabHasCall()` ждёт ответ другой вкладки 1000 ms (`TAB_CHECK_TIMEOUT_MS`); исходные 300 ms были расширены из-за дублей звонков при быстрых действиях. На нативе (`isNative`) проверка пропускается целиком — в одном WebView других вкладок нет, и канал не создаётся.
 
-**Последствия**: При быстрых действиях в нескольких вкладках возможны дубликаты звонков.
-
-**Код проблемы**:
-```typescript
-export function checkOtherTabHasCall(): Promise<boolean> {
-    return new Promise((resolve) => {
-        // ... отправка сообщения
-        setTimeout(() => {
-            if (!responded) {
-                resolve(false); // 300ms — может быть недостаточно
-            }
-        }, 300);
-    });
-}
-```
+**Остаточный риск**: звонок, начатый в третьей вкладке в пределах секунды после проверки, может не обнаружиться.
 
 ### 3. Отсутствие UI для качества связи
 
-**Проблема**: SDK имеет API для получения статистики соединения, но UI их не показывает.
+**Проблема**: статистика соединения собирается, но пользователю не показывается. `webrtc-diagnostics.ts` опрашивает `getStats()` каждые 3 с и кладёт ICE-состояние, байтовые счётчики и предупреждения (`no_inbound_audio`, `ice_failed_no_relay`) в отчёты о баге; индикатора для пользователя нет.
 
-**Код SDK (доступно, но не используется)**:
-```typescript
-// SDK предоставляет
-public async getCurrentCallStats(): Promise<any[] | undefined> {
-    const statsReport = await this.peerConn.getStats();
-    // ...
-}
-```
-
-**Решение**: Добавить индикатор качества связи в CallWindow.vue.
+**Решение**: Добавить индикатор качества связи в CallWindow.vue, используя те же данные.
 
 ### 4. Зависимость от Ended event SDK
 
@@ -1077,7 +1082,7 @@ function hangup() {
 │  │  │ 5. callStore.setMatrixCall(matrixCall)                         │ │   │
 │  │  │ 6. wireCallEvents(call, "outgoing")                            │ │   │
 │  │  │ 7. hintStoredDevices(client)                                   │ │   │
-│  │  │ 8. playDialtone()                                              │ │   │
+│  │  │ 8. гудок — по InviteSent внутри wireCallEvents                                              │ │   │
 │  │  │ 9. call.placeVoiceCall() / call.placeVideoCall()               │ │   │
 │  │  └────────────────────────────────────────────────────────────────┘ │   │
 │  └──────────────────────────────────┬──────────────────────────────────┘   │
