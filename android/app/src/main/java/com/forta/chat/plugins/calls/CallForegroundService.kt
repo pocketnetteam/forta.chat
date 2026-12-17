@@ -197,6 +197,14 @@ class CallForegroundService : Service() {
                 ?: Log.w("WebRTCAudio", "reRequestAudioFocus: service not running")
         }
 
+        /** Main thread. The user may already have muted again while the command was in flight. */
+        fun retryMicrophoneFocus(owner: String) {
+            val service = instance ?: return
+            if (!service.ownsAudioFocusRequest(owner) || WebRTCPlugin.manager?.microphone?.needsFocus(owner) != true) return
+            runCatching { service.requestAudioFocus() }
+                .onFailure { Log.w(TAG, "Could not regain audio focus for microphone", it) }
+        }
+
         /**
          * Telecom has created the Connection for the call being dialled. It took
          * audio focus for that call before creating it, and the focus listener
@@ -711,8 +719,11 @@ class CallForegroundService : Service() {
 
     // D-09: Full audio focus change listener with duck/mute/restore
     private var audioFocusChangeListener = focusListenerFor("")
+    private fun ownsAudioFocusRequest(owner: String) =
+        hasStarted && instance === this && callId == owner && !isStartStale(owner)
+
     private fun focusListenerFor(owner: String) = AudioManager.OnAudioFocusChangeListener { focusChange ->
-        if (!hasStarted || instance !== this || callId != owner || isStartStale(owner)) return@OnAudioFocusChangeListener
+        if (!ownsAudioFocusRequest(owner)) return@OnAudioFocusChangeListener
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                 // D-09: Lower volume to ~30%
@@ -774,6 +785,17 @@ class CallForegroundService : Service() {
 
     private fun requestAudioFocus() {
         val am = audioManager ?: return
+        val owner = callId
+        val result = requestCallAudioFocus(am)
+        Log.d("WebRTCAudio", "Audio focus requested (GAIN), result=$result")
+        // On resume we abandon the old request. If the replacement succeeds
+        // immediately, there need not be a later GAIN callback for either one.
+        if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED && ownsAudioFocusRequest(owner)) {
+            releaseFocusLossMute("audio focus granted immediately")
+        }
+    }
+
+    private fun requestCallAudioFocus(am: AudioManager): Int {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             // AudioFocusRequest is Android 8+; Android 7 takes the stream form.
             @Suppress("DEPRECATION")
@@ -785,8 +807,7 @@ class CallForegroundService : Service() {
                 AudioManager.AUDIOFOCUS_GAIN,
             )
             legacyFocusHeld = true
-            Log.d("WebRTCAudio", "Audio focus requested (GAIN, legacy), result=$result")
-            return
+            return result
         }
 
         // Release the previous request before building another one. This is not
@@ -814,8 +835,7 @@ class CallForegroundService : Service() {
             .setOnAudioFocusChangeListener(audioFocusChangeListener)
             .build()
 
-        val result = am.requestAudioFocus(audioFocusRequest!!)
-        Log.d("WebRTCAudio", "Audio focus requested (GAIN), result=$result")
+        return am.requestAudioFocus(audioFocusRequest!!)
     }
 
     private fun abandonAudioFocus() {

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { MatrixClient } from "matrix-js-sdk-bastyon/lib/client";
-import { CallEvent, MatrixCall } from "matrix-js-sdk-bastyon/lib/webrtc/call";
+import { CallErrorCode, CallEvent, CallState, MatrixCall } from "matrix-js-sdk-bastyon/lib/webrtc/call";
 import type { CallFeed } from "matrix-js-sdk-bastyon/lib/webrtc/callFeed";
 import { MediaHandler } from "matrix-js-sdk-bastyon/lib/webrtc/mediaHandler";
 import { MatrixEvent } from "matrix-js-sdk-bastyon/lib/models/event";
@@ -48,6 +48,21 @@ function setup() {
 }
 
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+it("keeps an established call muted if the SDK cannot reacquire its missing microphone sender", async () => {
+  const { call, media, microphone, onError } = setup();
+  microphone.enabled = false;
+  Object.assign(call, { state: CallState.Connected, transceivers: new Map() });
+  vi.spyOn(media, "hasAudioDevice").mockResolvedValue(true);
+  const capture = vi.spyOn(media, "getUserMediaStream").mockRejectedValue(new Error("microphone busy"));
+  const hangup = vi.spyOn(call, "hangup");
+  await expect(call.setMicrophoneMuted(false)).resolves.toBe(true);
+  expect(capture).toHaveBeenCalledOnce();
+  expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: CallErrorCode.NoUserMedia }), call);
+  expect(hangup).not.toHaveBeenCalled();
+  expect(call.state).toBe(CallState.Connected);
+  expect(microphone.enabled).toBe(false);
+});
 
 describe("adding an iOS 17 camera to an established call microphone", () => {
   it("keeps the original audio track and sender through camera stop and reacquisition", async () => {

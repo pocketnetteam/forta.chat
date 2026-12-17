@@ -70,6 +70,29 @@ describe("microphone control from Vue with the Android native media engine", () 
     }
   });
 
+  it("rechecks the same native peer on ICE recovery without issuing an unmute", async () => {
+    const { call, getMicrophoneMutedForCall, setMicrophoneMutedForCall, placeholder } = setup();
+    const handlers = new Map<string, (state: string) => void>();
+    Object.assign(call.peerConn, { __callServiceDiagAttached: true });
+    Object.assign(call, { on: (name: string, handler: (state: string) => void) => handlers.set(name, handler), off: vi.fn() });
+    const { wireCallEvents, unwireCallEvents } = await import("./call-events");
+    try {
+      wireCallEvents(call as unknown as Parameters<typeof wireCallEvents>[0], "incoming");
+      getMicrophoneMutedForCall.mockRejectedValueOnce(new Error("sender still retiring")).mockResolvedValueOnce(true);
+      const state = handlers.get("State")!;
+      state("connected");
+      state("connecting");
+      state("connected");
+      await vi.waitFor(() => expect(mockCallStore.audioMuted).toBe(true));
+      expect(getMicrophoneMutedForCall.mock.calls).toEqual([["active"], ["active"]]);
+      expect(placeholder.enabled).toBe(false);
+      expect(setMicrophoneMutedForCall).not.toHaveBeenCalled();
+      expect(call.setMicrophoneMuted).not.toHaveBeenCalled();
+    } finally {
+      unwireCallEvents();
+    }
+  });
+
   it("uses a hardware readback after a native-screen mute and filters events for other calls", async () => {
     const { call, getMicrophoneMutedForCall, setMicrophoneMutedForCall } = setup();
     await import("./call-engine-setup");
