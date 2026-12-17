@@ -22,8 +22,7 @@ function liveSenderTrack(call: MatrixCall) {
   return sender?.track?.readyState === "live" ? sender.track : undefined;
 }
 
-function readMute(call: MatrixCall): boolean | null {
-  const track = liveSenderTrack(call);
+function readMute(call: MatrixCall, track = liveSenderTrack(call)): boolean | null {
   if (!track) return null;
   const muted = !track.enabled;
   return call.isMicrophoneMuted() === muted ? muted : null;
@@ -33,8 +32,13 @@ export function bindWebMicrophone(call: MatrixCall) {
   const peer = call.peerConn;
   if (!isAndroid || !peer || "getUserMediaForCall" in peer || !owns(call, peer)) return;
   if (bindings.get(call)?.peer === peer || !call.localUsermediaFeed) return;
-  const muted = readMute(call);
-  if (muted === null) return;
+  const track = liveSenderTrack(call);
+  const muted = track ? readMute(call, track) : null;
+  if (muted === null) {
+    console.warn("[call-service] WebView microphone binding deferred:", track
+      ? "SDK mute differs from the outgoing track" : "no live microphone sender");
+    return;
+  }
   const binding: Binding = {
     peer,
     ready: NativeWebRTC.bindWebMicrophoneCall({ callId: call.callId, muted }).then(() => true).catch(error => {
@@ -93,7 +97,16 @@ export async function changeWebMicrophone(
 ) {
   const binding = bindings.get(call);
   if (!binding || !owns(call, binding.peer)) {
-    if (requestId === 0) await apply(call, muted);
+    if (requestId !== 0) return;
+    const peer = call.peerConn;
+    // As on a bound peer, a stale SDK mute bit must not turn a tap on a
+    // transmitting microphone into an unmute. A missing sender can still be
+    // reacquired by the SDK on an explicit unmute.
+    const target = isAndroid && liveSenderTrack(call)?.enabled ? true : muted;
+    await apply(call, target);
+    // A local toggle can restore the sender or resolve an SDK/track mismatch
+    // without producing another FeedsChanged event.
+    if (isAndroid && peer && owns(call, peer)) bindWebMicrophone(call);
     return;
   }
   const afterRequestId = lastRequest.get(call) ?? 0;

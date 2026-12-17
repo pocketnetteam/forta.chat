@@ -229,16 +229,19 @@ export function wireCallEvents(call: MatrixCall, direction: "outgoing" | "incomi
       clearConnectingWatchdog();
     }
 
-    if (status === CallStatus.connected && connectedOnce) {
+    if (status === CallStatus.connected) {
       stopAllSounds();
-      updateFeeds(call);
-    } else if (status === CallStatus.connected) {
-      connectedOnce = true;
-      stopAllSounds();
-      clearIncomingTimeout();
-      callStore.startTimer();
+      // ICE can recover on the same peer without a new feed or an app resume.
+      // A native read retries a pending focus change. WebView may now have a live sender.
       void syncAndroidMicrophone(call);
       bindWebMicrophone(call);
+      if (connectedOnce) {
+        updateFeeds(call);
+        return;
+      }
+      connectedOnce = true;
+      clearIncomingTimeout();
+      callStore.startTimer();
       if (callStore.activeCall) {
         callStore.setActiveCall({
           ...callStore.activeCall,

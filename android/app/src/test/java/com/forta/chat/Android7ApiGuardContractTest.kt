@@ -57,7 +57,7 @@ class Android7ApiGuardContractTest {
 
     @Test
     fun audioFocusHasALegacyPath() {
-        val s = read("plugins/calls/CallForegroundService.kt")
+        val s = read("plugins/calls/CallForegroundService.kt").replace("\r\n", "\n")
         assertTrue(s.contains("AudioManager.STREAM_VOICE_CALL,\n                AudioManager.AUDIOFOCUS_GAIN"))
         assertTrue(s.contains("abandonAudioFocus(audioFocusChangeListener)"))
     }

@@ -51,6 +51,19 @@ class FocusLossMuteContractTest {
     }
 
     @Test
+    fun immediateGrant_releasesOnlyTheCurrentCallsInterruption_evenWithoutAGainCallback() {
+        val request = block(service, "private\\s+fun\\s+requestAudioFocus\\s*\\(")
+        assertTrue(request, request.contains("val result = requestCallAudioFocus(am)"))
+        assertTrue(request, Regex(
+            "if\\s*\\(result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED && ownsAudioFocusRequest\\(owner\\)\\)\\s*\\{\\s*" +
+                "releaseFocusLossMute\\(",
+        ).containsMatchIn(request))
+        assertTrue(service.contains("hasStarted && instance === this && callId == owner && !isStartStale(owner)"))
+        val platforms = block(service, "private\\s+fun\\s+requestCallAudioFocus\\s*\\(")
+        assertTrue(platforms, platforms.contains("return result") && platforms.contains("return am.requestAudioFocus(audioFocusRequest!!)"))
+    }
+
+    @Test
     fun outgoingConnection_releasesTheMuteTelecomsOwnFocusCaused() {
         val body = block(connections, "override\\s+fun\\s+onCreateOutgoingConnection\\s*\\(")
         val slot = body.indexOf("currentConnection = connection")

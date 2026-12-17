@@ -3,8 +3,14 @@ package com.forta.chat.plugins.webrtc
 internal data class MicrophoneState(val callId: String, val peerId: String, val muted: Boolean)
 
 /** One shared libwebrtc AudioTrack. The UI/focus thread never waits for camera or PC teardown. */
-internal class CallMicrophone(private val refresh: (String) -> Unit = {}) {
+internal class CallMicrophone(
+    private val scheduleRetry: (Runnable) -> Unit = {},
+    private val requestFocus: (String) -> Unit = {},
+    private val refresh: (String) -> Unit = {},
+) {
     private class Track(val enabled: () -> Boolean, val setEnabled: (Boolean) -> Boolean) {
+        var retired = false
+
         fun apply(enabled: Boolean) {
             if (this.enabled() != enabled) check(setEnabled(enabled)) { "Microphone change rejected" }
             check(this.enabled() == enabled) { "Microphone change not confirmed" }
@@ -19,9 +25,11 @@ internal class CallMicrophone(private val refresh: (String) -> Unit = {}) {
     private var userMuted = false
     private var focusMuted = false
     private var pendingPolicy = false
+    private var retry: Runnable? = null
 
     @Synchronized fun open(callId: String) {
         if (callId.isBlank() || callId == activeCall) return
+        retry = null
         activeCall = callId
         userMuted = false
         focusMuted = false
@@ -30,7 +38,9 @@ internal class CallMicrophone(private val refresh: (String) -> Unit = {}) {
     }
 
     @Synchronized fun end(callId: String) {
-        if (activeCall == callId) activeCall = null
+        if (activeCall != callId) return
+        activeCall = null
+        retry = null
     }
 
     @Synchronized fun addPeer(peerId: String) {
@@ -47,7 +57,10 @@ internal class CallMicrophone(private val refresh: (String) -> Unit = {}) {
 
     @Synchronized fun prepareAttach(peerId: String) { attaching += peerId }
 
-    @Synchronized fun cancelAttach(peerId: String) { attaching -= peerId }
+    @Synchronized fun cancelAttach(peerId: String) {
+        attaching -= peerId
+        reconcile()
+    }
 
     @Synchronized fun attach(peerId: String) {
         attaching -= peerId
@@ -57,10 +70,15 @@ internal class CallMicrophone(private val refresh: (String) -> Unit = {}) {
 
     @Synchronized fun retirePeer(peerId: String) { peers.remove(peerId) }
 
-    @Synchronized fun removePeer(peerId: String) {
+    @Synchronized fun removePeer(peerId: String, released: Boolean = true) {
         attaching -= peerId
-        senders -= peerId
         peers.remove(peerId)
+        if (senders.remove(peerId) && !released) {
+            // Neither close nor sender detachment was confirmed. Never reopen
+            // this shared track for a peer that may still be transmitting.
+            track?.retired = true
+            pendingPolicy = true
+        }
         reconcile()
     }
 
@@ -71,6 +89,7 @@ internal class CallMicrophone(private val refresh: (String) -> Unit = {}) {
     }
 
     @Synchronized fun removeTrack() {
+        retry = null
         track = null
         senders.clear()
         attaching.clear()
@@ -81,32 +100,60 @@ internal class CallMicrophone(private val refresh: (String) -> Unit = {}) {
         if (activeCall != callId) return
         focusMuted = muted
         pendingPolicy = true
-        // A genuine interruption must silence shared capture even during PC turnover.
-        if (muted) track?.apply(false)
         reconcile()
     }
 
+    @Synchronized fun needsFocus(callId: String) =
+        focusMuted && !userMuted && track?.retired == false && exclusiveSender(callId) != null
+
+    private inner class Retry : Runnable {
+        override fun run() = synchronized(this@CallMicrophone) {
+            if (retry !== this) return@synchronized
+            retry = null
+            if (pendingPolicy) reconcile()
+        }
+    }
+
     private fun reconcile() {
-        // A lifecycle callback cannot confirm a failed native write. Leave it pending so the
-        // next explicit read retries and reports the failure to its caller.
-        try { applyPending() } catch (_: RuntimeException) { }
+        // A failed native write can outlive the last ICE or focus event.
+        // Only retry failed writes, never poll a healthy or unowned sender.
+        try {
+            applyPending()
+        } catch (_: RuntimeException) {
+            if (retry == null) {
+                val task = Retry()
+                retry = task
+                scheduleRetry(task)
+            }
+        }
         activeCall?.let(refresh)
     }
 
     private fun applyPending() {
-        if (!pendingPolicy || attaching.isNotEmpty()) return
-        val owner = activeCall ?: return
-        val sender = senders.singleOrNull() ?: return
-        if (peers[sender] != owner) return
+        if (!pendingPolicy) return
         val current = track ?: return
+        if (current.retired) {
+            current.apply(false)
+            pendingPolicy = false
+            return
+        }
+        val owner = activeCall ?: return
+        // An interruption must silence shared capture even during PC turnover.
+        // Restoring it always requires a single, fully attached owner.
+        if (!focusMuted && exclusiveSender(owner) == null) return
         current.apply(!userMuted && !focusMuted)
         pendingPolicy = false
     }
 
+    private fun exclusiveSender(callId: String): String? {
+        if (callId != activeCall || attaching.isNotEmpty()) return null
+        return senders.singleOrNull()?.takeIf { peers[it] == callId }
+    }
+
     private fun ownSender(callId: String, peerId: String?): String {
-        val sender = senders.singleOrNull()
-        check(attaching.isEmpty() && callId == activeCall && sender != null && peers[sender] == callId &&
-            (peerId == null || peerId == sender)) { "No exclusive microphone sender for this call" }
+        check(track?.retired != true) { "Microphone track still shared with a retired connection" }
+        val sender = exclusiveSender(callId)
+        check(sender != null && (peerId == null || peerId == sender)) { "No exclusive microphone sender for this call" }
         return sender
     }
 
@@ -123,6 +170,9 @@ internal class CallMicrophone(private val refresh: (String) -> Unit = {}) {
         checkNotNull(track).apply(!muted && !focusMuted)
         userMuted = muted
         pendingPolicy = false
+        // A missing GAIN must not strand an explicit unmute on either screen.
+        // The track stays silent until the service confirms focus.
+        if (needsFocus(callId)) requestFocus(callId)
         return MicrophoneState(callId, sender, muted)
     }
 

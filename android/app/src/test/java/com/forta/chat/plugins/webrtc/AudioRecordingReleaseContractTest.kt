@@ -36,7 +36,7 @@ class AudioRecordingReleaseContractTest {
         val remove = body.indexOf("peerConnections.remove(peerId)")
         val stop = Regex("if\\s*\\(\\s*peerConnections\\.isEmpty\\(\\)\\s*\\)\\s*stopAudioRecording\\(pc, peerId\\)")
             .find(body)?.range?.first ?: -1
-        val close = body.indexOf("pc.close()")
+        val close = body.indexOf("closePeerLocked(pc, peerId)")
         assertTrue("the last connection must stop recording:\n$body", stop >= 0)
         assertTrue("the emptiness check must follow the remove:\n$body", remove in 0 until stop)
         assertTrue("recording must stop before close():\n$body", stop < close)
@@ -48,9 +48,19 @@ class AudioRecordingReleaseContractTest {
         assertTrue("closeAllPeerConnections must stay under mediaLock", locked.containsMatchIn(manager))
         val body = functionBody(manager, "private\\s+fun\\s+closeAllPeerConnectionsLocked\\s*\\(")
         val stop = body.indexOf("stopAudioRecording(")
-        val close = body.indexOf(".close()")
+        val close = body.indexOf("closePeerLocked(pc, peerId)")
         assertTrue("closing every connection must stop recording:\n$body", stop >= 0)
         assertTrue("recording must stop before the first close():\n$body", stop < close)
+    }
+
+    @Test
+    fun allClosePaths_retireAndRemoveTheMicrophonePeer_evenOnFailure() {
+        val create = functionBody(manager, "fun\\s+createPeerConnection\\s*\\(")
+        assertTrue("replacing a peer must retire its sender", create.contains("closePeerLocked(it, peerId)"))
+        val close = functionBody(manager, "private\\s+fun\\s+closePeerLocked\\s*\\(")
+        assertTrue(close, close.indexOf("microphone.retirePeer(peerId)") in 0 until close.indexOf("pc.close()"))
+        assertTrue(close, close.indexOf("pc.removeTrack(") in close.indexOf("pc.close()") until close.indexOf("finally"))
+        assertTrue(close, Regex("finally\\s*\\{\\s*microphone.removePeer\\(peerId, released\\)").containsMatchIn(close))
     }
 
     @Test
@@ -80,8 +90,12 @@ class AudioRecordingReleaseContractTest {
         // while the next call can be setting up. Unlocked, the raise could land
         // between that worker's snapshot and its stop, and the new call, left out
         // of the snapshot, would keep a lowered switch and go out silent.
-        val lock = body.indexOf("synchronized(mediaLock)")
-        assertTrue("raise it under mediaLock, like closeAll's stop:\n$body", lock in (register + 1) until enable)
+        val lock = body.lastIndexOf("synchronized(mediaLock)", register)
+        assertTrue("register under mediaLock, like closeAll's stop:\n$body", lock >= 0)
+        val locked = braceBody(body, body.indexOf('{', lock) + 1)
+        assertTrue("registration and audio setup must be atomic:\n$locked",
+            locked.contains("peerConnections[peerId] = pc") && locked.contains("microphone.addPeer(peerId)") &&
+                locked.contains("enableAudioRecording(pc, peerId)"))
     }
 
     @Test
