@@ -1359,6 +1359,22 @@
 есть и не-звонковые фиксы той же ветки (iOS Tor-загрузки, пуши iOS, баннер «Непрочитанные») —
 их проверяет тот же разработчик вместе со своей веткой.
 
+### Android focus denial and microphone handoff after an uncertain close
+
+- Change: see `git log -1 -- android/app/src/main/java/com/forta/chat/plugins/calls/FocusRequestRetry.kt`.
+- On two QA devices, interrupt a native call and deny audio focus. Check bounded retries and the failure message. Mute before a delayed grant. Verify silence at the receiver until explicit unmute.
+- With a debug build simulating failure of both peer close and sender detachment, redial immediately. Check that the old peer hears nothing and only the active peer receives speech. Repeat while muted and during focus loss.
+- On WebView, interrupt the active input during a network change and verify recovery once connected. Repeat while muted.
+- Status: ☐ Real interruptions, OS focus denial and two-device speech still need verification.
+
+### Ended microphone and manual mute during recapture
+
+- Change: see `git log -1 -- src/features/video-calls/model/microphone-recapture.ts`.
+- Devices: two QA peers, real Safari, Android WebView and iOS WKWebView with removable audio input.
+- Interrupt an active microphone so its track ends. Verify speech returns from the same device, or mute is shown if capture fails. Retry explicitly after granting permission.
+- Mute before interruption and while permission is pending. Switch cameras and return from background. Verify silence at the receiver until explicit unmute. Hang up during capture and verify the input indicator closes.
+- Status: ☐ Hardware interruptions, real permissions, system controls and speech need verification.
+
 ### Microphone recovery with a physical headset during a video upgrade
 
 - Change: the microphone recovery fix in this commit.

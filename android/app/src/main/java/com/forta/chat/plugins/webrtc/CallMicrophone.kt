@@ -88,6 +88,29 @@ internal class CallMicrophone(
         track = fresh
     }
 
+    @Synchronized fun isRetired() = track?.retired == true
+
+    // mediaLock serializes topology changes. Do not hold the UI lock
+    // across WebRTC sender operations: a concurrent mute must still win.
+    fun replaceRetired(enabled: () -> Boolean, setEnabled: (Boolean) -> Boolean, swap: (String) -> Boolean) {
+        val fresh = Track(enabled, setEnabled)
+        fresh.apply(false)
+        val (old, targets) = synchronized(this) {
+            val old = checkNotNull(track)
+            check(old.retired && attaching.isEmpty())
+            old.apply(false)
+            old to senders.toSet()
+        }
+        for (peer in targets) check(swap(peer)) { "Microphone replacement rejected" }
+        synchronized(this) {
+            check(track === old && targets == senders)
+            track = fresh
+            retry = null
+            pendingPolicy = true
+            reconcile()
+        }
+    }
+
     @Synchronized fun removeTrack() {
         retry = null
         track = null
@@ -104,7 +127,9 @@ internal class CallMicrophone(
     }
 
     @Synchronized fun needsFocus(callId: String) =
-        focusMuted && !userMuted && track?.retired == false && exclusiveSender(callId) != null
+        // Focus belongs to the call. A gain during replacement still leaves
+        // the retired track silent; only its successor can apply the gain.
+        focusMuted && !userMuted && track != null && exclusiveSender(callId) != null
 
     private inner class Retry : Runnable {
         override fun run() = synchronized(this@CallMicrophone) {
@@ -166,6 +191,11 @@ internal class CallMicrophone(
     }
 
     @Synchronized fun set(callId: String, peerId: String, muted: Boolean): MicrophoneState {
+        if (muted && isRetired() && exclusiveSender(callId) == peerId) {
+            userMuted = true
+            checkNotNull(track).apply(false)
+            return MicrophoneState(callId, peerId, true)
+        }
         val sender = ownSender(callId, peerId)
         checkNotNull(track).apply(!muted && !focusMuted)
         userMuted = muted
@@ -177,6 +207,7 @@ internal class CallMicrophone(
     }
 
     @Synchronized fun toggle(callId: String): MicrophoneState {
+        if (isRetired()) return set(callId, checkNotNull(exclusiveSender(callId)), true)
         val current = read(callId)
         return set(callId, current.peerId, !current.muted)
     }

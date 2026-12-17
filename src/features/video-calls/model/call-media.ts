@@ -10,6 +10,8 @@ import { isIOS } from "@/shared/lib/platform";
 import { beginCameraCommand } from "./ios-camera-handoff";
 import { updateFeeds } from "./call-feeds";
 import { bindWebMicrophone, changeWebMicrophone } from "./android-web-microphone";
+import { cancelRecapture, muteRequest, queueMicrophoneChange, recapture, watchMicrophone } from "./microphone-recapture";
+export { watchMicrophone, unwatchMicrophone } from "./microphone-recapture";
 import { syncAndroidMicrophone } from "./android-microphone";
 
 /**
@@ -119,9 +121,19 @@ export async function applyBrowserMicrophoneMute(call: MatrixCall, requestedMute
   try {
     const feed = call.localUsermediaFeed;
     const missingMicrophone = feed && !feed.stream.getAudioTracks().some(track => track.readyState !== "ended");
+    if (requestedMute) cancelRecapture(call);
+    if (missingMicrophone && !requestedMute && feed.stream.getAudioTracks().length) {
+      const restored = await recapture(call, true, stillCurrent);
+      if (!stillCurrent() || !ownsLiveCall(call)) return;
+      if (restored) bindWebMicrophone(call);
+      return !restored;
+    }
     if (missingMicrophone && requestedMute) {
       // The SDK treats an empty feed as muted and can refuse to set mute when
       // enumeration is empty. Remember the button press on the actual feed.
+      // replaceTrack can already expose the new sender while the feed
+      // still holds the old track. Silence both before any rollback.
+      for (const old of feed.stream.getAudioTracks()) old.enabled = false;
       const track = microphoneSender(call)?.track;
       if (track) track.enabled = false;
       feed.setAudioVideoMuted(true, null);
@@ -163,6 +175,7 @@ async function applyCameraMute(call: MatrixCall, muted: boolean, restoreDevice: 
   if (!ownsLiveCall(call)) return;
 
   const callStore = useCallStore();
+  watchMicrophone(call);
   callStore.videoMuted = actualMuted;
   if (!actualMuted && callStore.activeCall?.type === "voice") {
     callStore.setActiveCall({ ...callStore.activeCall, type: "video" });
@@ -232,20 +245,11 @@ export async function toggleScreenShare() {
 }
 
 // A saved-device restore and a manual selection can target the same sender.
-const microphoneChanges = new WeakMap<MatrixCall, Promise<boolean>>();
-
 export async function setAudioDevice(deviceId: string) {
   const call = useCallStore().matrixCall as MatrixCall | null;
   if (!call) return false;
-  const previous = microphoneChanges.get(call);
-  const apply = () => replaceMicrophone(call, deviceId);
-  const change = previous ? previous.then(apply) : apply();
-  microphoneChanges.set(call, change);
-  try {
-    return await change;
-  } finally {
-    if (microphoneChanges.get(call) === change) microphoneChanges.delete(call);
-  }
+  cancelRecapture(call);
+  return queueMicrophoneChange(call, () => replaceMicrophone(call, deviceId));
 }
 
 async function replaceMicrophone(call: MatrixCall, deviceId: string) {
@@ -286,10 +290,11 @@ async function replaceMicrophone(call: MatrixCall, deviceId: string) {
       oldTrack.stop();
     }
     unadopted = undefined;
-    track.enabled = !call.isMicrophoneMuted() && !call.isRemoteOnHold();
+    track.enabled = !muteRequest(call) && !call.isMicrophoneMuted() && !call.isRemoteOnHold();
     adopted = true;
     updateFeeds(call);
     bindWebMicrophone(call);
+    watchMicrophone(call);
     if (!oldTrack && !call.isMicrophoneMuted()) notifyMicrophoneState(call);
     const mediaHandler = getClient()?.getMediaHandler?.();
     mediaHandler?.restoreMediaSettings?.(deviceId, localStorage.getItem("bastyon_call_video_device") ?? "");

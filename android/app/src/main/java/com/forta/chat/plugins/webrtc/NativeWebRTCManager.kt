@@ -292,6 +292,7 @@ class NativeWebRTCManager(private val context: Context) {
                 peerCreatedAt.remove(peerId)
                 remoteVideo.forgetPeer(peerId)
             }
+            recoverRetiredMicrophoneLocked(required = true)
         }
 
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
@@ -598,6 +599,7 @@ class NativeWebRTCManager(private val context: Context) {
         closing?.get(3, TimeUnit.SECONDS)
         val (readiness, resuming) = synchronized(mediaLock) {
             if (peerId !in peerConnections.keys || (hasVideo && !upgradedCamera.canAttach(peerId))) return false
+            recoverRetiredMicrophoneLocked(required = true)
             if (localAudioTrack == null) startLocalAudioLocked(peerId)
             if (!hasVideo) return true
             if (cameraReadiness?.failed == true) discardFailedCameraLocked()
@@ -643,6 +645,11 @@ class NativeWebRTCManager(private val context: Context) {
     }
 
     private fun startLocalAudioLocked(peerId: String) {
+        if (microphone.isRetired()) {
+            recoverRetiredMicrophoneLocked(required = true)
+            attachLocalTrackLocked(checkNotNull(localAudioTrack), "audio", peerId, "recovery")
+            return
+        }
         Log.d("WebRTCAudio", "startLocalAudio: begin, peerId=$peerId")
 
         // === OEM audio fix (Xiaomi MIUI / Realme UI / INFINIX XOS) ===
@@ -1074,6 +1081,34 @@ class NativeWebRTCManager(private val context: Context) {
         }
     }
 
+    // Keep the existing audio source and route. The uncertain connection
+    // must only ever reference the permanently silenced original track.
+    private fun recoverRetiredMicrophoneLocked(required: Boolean = false) {
+        if (!microphone.isRetired()) return
+        try {
+            val old = checkNotNull(localAudioTrack)
+            val fresh = checkNotNull(factory?.createAudioTrack(old.id(), checkNotNull(localAudioSource)))
+            try {
+                microphone.replaceRetired(fresh::enabled, fresh::setEnabled) { peer ->
+                    val sender = peerConnections[peer]?.senders?.singleOrNull {
+                        it.track()?.kind() == "audio" && it.track()?.id() == old.id()
+                    }
+                    sender?.setTrack(fresh, false) == true
+                }
+            } catch (failure: RuntimeException) {
+                runCatching { fresh.dispose() }
+                throw failure
+            }
+            localAudioTrack = fresh
+            runCatching { old.dispose() }.onFailure { Log.w(TAG, "Old microphone cleanup failed", it) }
+        } catch (failure: RuntimeException) {
+            val message = "Could not safely replace the retired microphone"
+            Log.e(TAG, message, failure)
+            onAudioError?.invoke("audio_source_failed", message)
+            if (required) throw AudioInitException("audio_source_failed", message, failure)
+        }
+    }
+
     fun closePeerConnection(peerId: String): Unit = synchronized(mediaLock) {
         val pc = peerConnections.remove(peerId)
         peerCreatedAt.remove(peerId)
@@ -1091,6 +1126,7 @@ class NativeWebRTCManager(private val context: Context) {
         } else if (upgradedCamera.ownerGone(peerConnections.keys)) {
             stopLocalMediaLocked(videoOnly = true)
         }
+        if (peerConnections.isNotEmpty()) recoverRetiredMicrophoneLocked()
     }
 
     /** Close only this peer's Camera2 input. Keep its negotiated video track, source and preview sink. */
@@ -1193,6 +1229,7 @@ class NativeWebRTCManager(private val context: Context) {
         } else if (upgradedCamera.ownerGone(peerConnections.keys)) {
             stopLocalMediaLocked(videoOnly = true)
         }
+        recoverRetiredMicrophoneLocked()
         // Recording is one switch for the whole factory: lowered above for the
         // closed connections, raised again for the ones that stay.
         for ((peerId, pc) in kept) enableAudioRecording(pc, peerId)
