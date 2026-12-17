@@ -745,6 +745,7 @@ const handleLogout = () => {
       </div>
     </div>
 
+
     <AddAccountModal
       :show="showAddModal"
       @close="showAddModal = false"

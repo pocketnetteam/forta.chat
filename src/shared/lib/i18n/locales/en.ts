@@ -738,6 +738,22 @@ export const en = {
   "auth.keyPlaceholder": "Private key or 12 words...",
   "auth.login": "Log In",
 
+  "qrLogin.showOnOtherDevice": "Sign in on another device with QR code",
+  "qrLogin.signIn": "Sign in with QR code",
+  "qrLogin.title": "Sign in on another device",
+  "qrLogin.warning": "Never share this QR code! It contains your private key and grants full access to your account and funds. Do not send it in a chat or save a screenshot.",
+  "qrLogin.showHint": "On your other device, open sign-in or add account, select ‘Sign in with QR code’ and scan this code. Only show it to your own device.",
+  "qrLogin.codeLabel": "QR code containing the account private key",
+  "qrLogin.generateError": "Could not create the QR code. Close this window and try again.",
+  "qrLogin.scanTitle": "Scan QR code to sign in",
+  "qrLogin.scanHint": "Point your camera at your account QR code on another device. In Forta Chat, open Settings → My Profile → Sign in on another device with QR code.",
+  "qrLogin.cameraPreview": "QR scanner camera preview",
+  "qrLogin.startCamera": "Start camera",
+  "qrLogin.chooseImage": "Read QR from an image",
+  "qrLogin.invalidCode": "This is not a sign-in QR code. A code containing private: and a valid private key is required.",
+  "qrLogin.cameraError": "Camera unavailable. Allow camera access and retry, or select an image containing the QR code.",
+  "qrLogin.imageError": "Could not read a QR code from this image. Choose another image or use the camera.",
+
   // ── Welcome ──
   "welcome.title": "Forta Chat",
   "welcome.description": "Decentralized messaging with video calls. Private, secure, and censorship-resistant.",
@@ -933,6 +949,9 @@ export const en = {
 
   // ── Invite friend ──
   "invite.title": "Invite a Friend",
+  "profile.shareQr": "Share QR code",
+  "profile.shareQrHint": "Scan this code to open my Forta Chat invite and start a conversation.",
+  "profile.shareQrError": "Could not create the QR code. You can still copy the link.",
   "invite.subtitle": "Share this link and start chatting right away",
   "invite.copyLink": "Copy Link",
   "invite.copied": "Copied!",

@@ -24,7 +24,7 @@ Detail reference for [AGENTS.md](../../AGENTS.md). See also [local-first-archite
 
 ### `src/widgets/`
 - Purpose: composed surfaces (sidebar, layouts, chat window, header)
-- Contains: `ChatSidebar.vue`, `ChatWindow.vue`, `MainLayout.vue`, `AuthLayout.vue`, `ChatMenu.vue`
+- Contains: `ChatSidebar.vue` (+ sidebar panels), `ChatWindow.vue`, `MainLayout.vue`, `AuthLayout.vue`, `ChatMenu.vue`, `AppHeader.vue`, `TitleBar.vue`, `VoicePlayerBar.vue`
 - Depends on features, shared UI, entities; used by pages
 
 ### `src/features/`
@@ -35,13 +35,21 @@ Detail reference for [AGENTS.md](../../AGENTS.md). See also [local-first-archite
 
 ### `src/entities/`
 - Purpose: core domain logic, types, Pinia stores for entity data
-- Contains: `auth/`, `chat/`, `user/`, `matrix/`, `channel/`, `call/`, `media/`, `theme/`, `locale/`, `tor/`, `local-ai/`, `ai-chat/`
+- Contains: `auth/`, `chat/`, `user/`, `matrix/`, `channel/`, `call/`, `media/`, `theme/`, `locale/`, `tor/`, `proxy/`, `local-ai/`, `ai-chat/`
 - Structure per entity: `model/` (stores, types), `lib/` (helpers), `index.ts`
 - Depends on shared lib; used by features, app providers
 
 ### `src/shared/`
 - Purpose: infrastructure, UI primitives, database, API clients, composables
 - Depends on external libs only; used by all layers
+
+### `src/test-utils/` (test support, not an FSD layer)
+- Shared test helpers: domain factories (`makeMsg`, `makeRoom`, `makeUTXO`) and `node-llama-cpp-stub`; imported by `*.test.ts` only
+
+### QR private-key login
+
+- `features/qr-login/` lazily loads local QR generation and camera/image scanning. Entry points: the login page (`LoginForm.vue`) and the add-account modal (`AddAccountModal.vue`) get `ScanLoginQrModal`; Profile Edit (`UserEditForm.vue`, also embedded in the settings content panel) gets `AccountLoginQrModal`. The login QR encodes `private:<WIF>` from the active session; `entities/auth/lib/login-qr.ts` validates prefixed WIF/hex/mnemonic imports before the existing login/addAccount handles the session.
+- No QR service or extra credential storage. The displayed canvas is cleared on close, account changes and background (document visibility + native App state); the scanner releases media tracks and destroys its worker on disposal. The profile page has a separate **public** QR (`ShareProfileQrButton` → `ProfileQrModal` in `features/user-profile/`) encoding the invite URL `https://forta.chat/invite?ref=<address>` — no secret, safe to share. Device checks and the roadmap live in `docs/plans/2026-12-15-qr-login-roadmap.md`.
 
 ## Data flow
 
@@ -56,7 +64,7 @@ Detail reference for [AGENTS.md](../../AGENTS.md). See also [local-first-archite
 - Singleton per logged-in user; `initChatDb()` on login, `closeChatDb()` / `deleteChatDb()` on logout
 
 ### Repositories
-- Encapsulate Dexie table access with domain-aware queries: `MessageRepository.writeOutbound()`, `RoomRepository.getOrCreateRoom()`, `UserRepository.upsert()`
+- Encapsulate Dexie table access with domain-aware queries: `MessageRepository.createLocal()`, `RoomRepository.upsertRoom()`, `UserRepository.upsertUser()`
 - Reactive reads through `useLiveQuery()`
 
 ### EventWriter

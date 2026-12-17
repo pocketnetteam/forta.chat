@@ -1,5 +1,7 @@
 # Анализ логов WebRTC: Mobile ↔ Mac
 
+> **Статус (2026-12-17):** датированный разбор трёх конкретных логов. Выводы перепроверены по текущему коду SDK — остаются в силе: строка `ignoring colliding negotiate event because we're impolite` по-прежнему в `matrix-js-sdk-bastyon` (caller = impolite), TURN-креды по-прежнему берутся с homeserver'а. Ни одна из рекомендаций ниже (TURN, polite/impolite в SDK) не реализована.
+
 ## Исходные данные
 
 | Сценарий | Файл | Результат |

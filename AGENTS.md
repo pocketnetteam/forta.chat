@@ -46,7 +46,8 @@ Layers, data flow, key abstractions, cross-cutting concerns: [docs/agent/archite
 - Naming: components `PascalCase`, composables/files `kebab-case`, booleans `is/has/should/can`, handlers `handle*`/`on*`, constants `UPPER_SNAKE_CASE`.
 - Tailwind utilities and CSS design tokens; no ad-hoc CSS.
 - Errors: explicit `try-catch`, module-prefixed logs (`[App]`), user-facing text through i18n keys, no `console.log` in production code.
-- Tests co-located with source (`*.test.ts`). Target 200-400 lines per file, split at 800.
+- Tests: `*.test.ts`, placed next to the source or in an adjacent `__tests__/` folder (both patterns are in use). Target 200-400 lines per file, split at 800.
+- Mini-projects: create a roadmap in `docs/plans/` and a discoverable `next-step-<mini-project-name>` skill; keep the roadmap and plan index current as stages land.
 - Tests run in Node by default; a file that needs a DOM starts with `// @vitest-environment happy-dom`. While iterating run single files (`npx vitest run <file>`); run the full suite in the background or with a 10-minute timeout, never two at once (details in conventions.md, "Tests").
 - No ESLint/Prettier in the repo; `vue-tsc` is the type gate.
 
@@ -63,7 +64,7 @@ Run the full verification after every task, before committing:
 1. `npm run build` (runs `vue-tsc --noEmit` + vite; a separate `vue-tsc` run is not needed)
 2. `npm run test`
 3. Kotlin tests when `android/` changed: `cd android && ./gradlew :app:testSideloadDebugUnitTest --rerun-tasks` (without `--rerun-tasks` Gradle reports BUILD SUCCESSFUL from cache without running the tests)
-4. Code review of the diff with the `code-review` skill (`/code-review`); pick the level by change size: `low`/`medium` for routine tasks, `high`/`max` for large changes, `ultra` for a PR before merge
+4. Code review of the diff with the `code-review` skill (`/code-review`) when the skill is available in the environment; pick the level by change size: `low`/`medium` for routine tasks, `high`/`max` for large changes, `ultra` for a PR before merge. Without the skill, review the whole diff yourself (self-review is an explicit substitute, not the skill running)
 
 Do not commit until all checks pass. There is no separate `lint` script.
 
@@ -76,6 +77,7 @@ Do not commit until all checks pass. There is no separate `lint` script.
 | Skill | Description | Path |
 |-------|-------------|------|
 | device-ai-loop | On-device iteration on local-ai bugs via Capacitor/Android (Forta Chat as the consumer). | `.claude/skills/device-ai-loop/SKILL.md` |
+| next-step-qr-login | Continue the QR private-key login mini-project from its roadmap. | `.agents/skills/next-step-qr-login/SKILL.md` |
 
 ## Docs index
 

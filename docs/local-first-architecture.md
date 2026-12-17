@@ -10,7 +10,7 @@
 
 ### Current state (реализовано)
 Приложение использует **local-first** модель:
-- **IndexedDB (Dexie.js)** — локальный источник истины (`shared/lib/local-db/schema.ts`, schema v19, 15 таблиц)
+- **IndexedDB (Dexie.js)** — локальный источник истины (`shared/lib/local-db/schema.ts`, schema v20, 15 таблиц)
 - Все чтения идут из локальной БД через `useLiveQuery`, а не напрямую из Matrix SDK
 - Все мутации сначала пишутся локально, затем синхронизируются в фоне через `SyncEngine`
   (FIFO-очередь `pendingOps`, exponential backoff + jitter)
@@ -45,6 +45,13 @@
 
 ### 2.1 Core Tables
 
+> **Note:** the snippets in §2 are the original v1 design sketch (6 tables).
+> The shipped schema is `schema.ts` v20 with 15 tables (rooms, messages, users,
+> pendingOps, syncState, attachments, decryptionQueue, listenedMessages,
+> searchCache, channels, mediaCacheIndex, mediaCacheBlobs, callProviders,
+> aiChats, aiMessages) — full table in
+> [architecture-data-flow.md](architecture-data-flow.md) §1.1.
+
 ```typescript
 // src/shared/lib/local-db/schema.ts
 
@@ -71,7 +78,6 @@ export class ChatDatabase extends Dexie {
       //   eventId — unique server event ID lookup
       //   [roomId+status] — find pending messages per room
       //   senderId — search by sender
-      rooms: "id, updatedAt, membership",
       messages: "++localId, eventId, [roomId+timestamp], [roomId+status], senderId",
 
       // PK: Bastyon address
@@ -151,7 +157,8 @@ type LocalMessageStatus =
   | "pending"    // Created locally, not yet sent
   | "syncing"    // Currently being sent to server
   | "synced"     // Confirmed by server (has eventId)
-  | "failed"     // Send failed (will retry)
+  | "failed"     // Send failed (will retry or user taps retry)
+  | "cancelled"  // User cancelled upload — cleanup pending
   | "delivered"  // Read receipt from server
   | "read";      // Read by recipient
 
@@ -178,6 +185,8 @@ interface PendingOperation {
   lastAttemptAt?: number;
   errorMessage?: string;
   clientId: string;            // Links to message.clientId for dedup
+  nextAttemptAt?: number;      // Epoch-ms when the op becomes eligible again
+                               // (non-blocking backoff; 0/undefined = due now)
 }
 
 type OperationType =
@@ -189,9 +198,11 @@ type OperationType =
   | "remove_reaction"   // payload: { eventId, reactionEventId }
   | "send_poll"         // payload: { question, options }
   | "vote_poll"         // payload: { pollEventId, optionId }
-  | "send_transfer"     // payload: { txId, amount, from, to, message? }
-  | "send_read_receipt" // payload: { eventId }
-  | "mark_typing";      // payload: { isTyping }
+  | "send_transfer";    // payload: { txId, amount, from, to, message? }
+
+// Note: read receipts are NOT queued — they are sent directly via
+// matrixService.sendReadReceipt() (see architecture-data-flow.md §2.6).
+// Typing indicators are not queued either.
 
 // --- SYNC STATE ---
 interface SyncState {
@@ -342,6 +353,18 @@ class SyncEngine {
 }
 ```
 
+> **Note:** the shipped `SyncEngine` (`sync-engine.ts`) differs from this sketch
+> in key ways: the retry backoff does **not** block the queue — the delay is
+> stored in `PendingOperation.nextAttemptAt` and a scheduler re-polls when ops
+> become due. Ordering is strictly FIFO *within a room*; up to
+> `MAX_CONCURRENT_ROOMS` (3) rooms run in parallel so a slow room cannot
+> head-of-line block others. `setOnline(false/true)` pauses/resumes the queue,
+> and a watchdog releases stale "syncing" claims (lease expiry) and re-kicks
+> processing when a connectivity signal was missed (e.g. Android sleep+wake).
+> The per-op helpers below are sketches too: real sends go through
+> `MatrixClientService.sendEncryptedText()`; edits are built with
+> `buildEditContent()` (`edit-content.ts`), there is no `sendEdit()`.
+
 **Operation-specific sync:**
 
 ```typescript
@@ -369,7 +392,8 @@ async syncSendMessage(op: PendingOperation) {
 async syncEditMessage(op: PendingOperation) {
   const { eventId, newContent } = op.payload as { eventId: string; newContent: string };
   // Matrix edit: send new event with m.relates_to.rel_type = "m.replace"
-  await matrixService.sendEdit(op.roomId, eventId, newContent);
+  // Shipped: content = buildEditContent(eventId, newContent, encrypted)
+  //          → matrixService.sendEncryptedText(op.roomId, content)
 }
 
 // Delete message: send redaction
@@ -594,6 +618,14 @@ async writeIncomingEvent(event: ParsedEvent) {
 ```
 
 ### 5.2 Repository Pattern
+
+> **Note:** the snippets in §5.2–5.4 are design sketches. The shipped
+> repositories expose different methods (e.g. `MessageRepository.createLocal()`,
+> `confirmSent()`, `confirmMediaSent()`, `updateStatus()`, `upsertFromServer()`;
+> `RoomRepository.upsertRoom()`, `markAsRead()`), and `chat-store.ts` reads
+> everything through `useLiveQuery()` over Dexie rather than mirroring state
+> manually. Authoritative API: the sources in `src/shared/lib/local-db/` and
+> [architecture-data-flow.md](architecture-data-flow.md).
 
 ```typescript
 // src/shared/lib/local-db/message-repository.ts
@@ -944,10 +976,10 @@ Matrix's `txnId` parameter on `PUT /send` endpoints provides built-in idempotenc
 
 ### 6.3 Sync Token Persistence
 
-The Matrix SDK already persists sync state in its own IndexedDB store (`matrix-js-sdk-v7:*`). Our additional persistence in the `syncState` table is for:
-- Tracking per-room sync freshness (`roomId:last_synced_at`)
-- Storing pagination tokens per room
-- Detecting stale rooms that need refresh
+The Matrix SDK already persists sync state in its own IndexedDB store (`matrix-js-sdk-v7:*`). Our additional persistence:
+- Per-room sync freshness and pagination tokens live on the `rooms` rows
+  (`LocalRoom.syncedAt`, `LocalRoom.paginationToken`, `hasMoreHistory`) — used to detect stale rooms that need refresh
+- The `syncState` table is a global key-value store (currently `device_telemetry`; `sync_token`/`last_sync_at` keys are exposed via `EventWriter.saveSyncToken()`/`getSyncToken()`, but the SDK's own IndexedDB store remains the source of the sync token)
 
 ### 6.4 Server Events (WebSocket)
 
@@ -1153,16 +1185,30 @@ const sendMessage = async (content: string) => {
 
 ```
 src/shared/lib/local-db/
-├── index.ts                    # Export DB instance, repos, engine
-├── schema.ts                   # Dexie database class + table interfaces
-├── message-repository.ts       # CRUD for messages table
-├── room-repository.ts          # CRUD for rooms table
-├── user-repository.ts          # CRUD for users table
-├── attachment-repository.ts    # CRUD for attachments table
-├── sync-engine.ts              # Pending ops processing + Matrix bridge
-├── event-writer.ts             # Incoming Matrix events → local DB
-└── migration.ts                # Migrate from old chat-cache.ts
+├── index.ts                     # Export DB instance, repos, engine
+├── schema.ts                    # Dexie database class + table interfaces
+│                                # (version upgrades live here — no migration.ts)
+├── message-repository.ts        # CRUD for messages table
+├── room-repository.ts           # CRUD for rooms table
+├── user-repository.ts           # CRUD for users table
+├── sync-engine.ts               # Pending ops processing + Matrix bridge
+│                                # (attachments table handled inline by SyncEngine)
+├── event-writer.ts              # Incoming Matrix events → local DB
+├── write-buffer.ts              # Buffered bulk writes for EventWriter
+├── decryption-worker.ts         # Decryption retry queue (decryptionQueue table)
+├── timeline-sort.ts             # Timeline ordering helpers
+├── use-live-query.ts            # Reactive Dexie reads (composable)
+├── mappers.ts                   # Local* ↔ domain mappers
+├── channel-repository.ts        # channels table
+├── search-cache-repository.ts   # searchCache table
+├── listened-repository.ts       # listenedMessages table
+├── call-providers-repository.ts # callProviders table
+├── ai-chat-repository.ts        # aiChats table
+└── ai-message-repository.ts     # aiMessages table
 ```
+
+Plus helpers: `describe-send-error.ts`, `upload-error.ts`, `edit-content.ts`,
+`media-upload-deadline.ts`.
 
 ---
 
@@ -1184,9 +1230,10 @@ src/shared/lib/local-db/
 ```
 Login  → Create ChatDatabase (per-user, based on address)
 Usage  → Read/write local DB, sync with Matrix
-Logout → Delete ChatDatabase entirely (Dexie.delete())
-         Clear localStorage auth data
-         Clear Matrix SDK IndexedDB store
+Logout → Delete ChatDatabase entirely (deleteChatDb())
+         Clear per-account localStorage keys (clearAccountLocalStorage())
+         Delete legacy "bastyon-chat-cache" IndexedDB (deleteLegacyCache())
+         (the Matrix SDK's own IndexedDB store, matrix-js-sdk-v7:*, is kept)
 ```
 
 ### 10.3 Multi-User on Same Device

@@ -22,9 +22,8 @@
 
 ### 3. ICE/STUN/TURN
 
-- В опциях клиента заданы `iceCandidatePoolSize: 20` и `fallbackICEServerAllowed: true`. TURN сервера SDK берёт через `client.getTurnServers()` (часто из `.well-known` сервера).
-- Если оба абонента за симметричным NAT и TURN не настроен или недоступен, установка соединения может не пройти.
-- **Идея на будущее**: при необходимости добавить запасной STUN (например `stun:stun.l.google.com:19302`) через опции клиента, если форк SDK это допускает.
+- TURN сервера SDK берёт через `client.getTurnServers()` (credы с homeserver'а, `/turnServer` / `.well-known`; в логе — «current turn creds expire in …»). Опции `iceCandidatePoolSize` / `fallbackICEServerAllowed` / явные `iceServers` (Google STUN) в `matrix-client.ts` закомментированы (PR #46): на Web запаса нет, на Android запасные Google STUN инжектит `rtc-peer-connection-proxy.ts`, если у звонка нет своих iceServers.
+- Если оба абонента за симметричным NAT и TURN не настроен или недоступен, установка соединения может не пройти (диагностика: `webrtc-diagnostics.ts` пишет «ICE failed без relay» в отчёт о баге).
 
 ### 4. `createNewMatrixCall` возвращает `null`
 
@@ -37,18 +36,19 @@
 
 ## Что смотреть в консоли при отладке
 
-- При **исходящем** звонке: `[call-service] supportsVoip: ...`, `[call-service] Starting ... call in room ...`, `[call-service] Call placed successfully` или текст ошибки из `placeVoiceCall`/`placeVideoCall`.
-- При **входящем**: появляется ли лог `[call-service] Incoming call, callId=...` — если нет, то либо не приходит `m.call.invite`, либо SDK не эмитит `"Call.incoming"`.
-- Состояние звонка: логи `[call-service] state: ... → ...` (ожидаем переход в `connected` при успехе).
-- **Фаза соединения (WiFi ↔ 4G)**: логи `[call-service] connection phase: waiting for ICE/media`, `[call-service] peer connection created, ICE state: ...`, `[call-service] ICE connection state: ...`, `[call-service] ICE gathering state: ...`; при ошибке — `[call-service] call error: <code> <message>` (например `ice_failed` = нужен TURN).
+- При **исходящем** звонке: `[call-service] createNewMatrixCall returned null — WebRTC not available ...` (WebRTC недоступен), `[call-service] VoIP not supported by client but call created — attempting anyway` (предупреждение, попытка звонка всё равно выполняется), `[call-service] Failed to place call: ...` (ошибка размещения).
+- При **входящем**: появляется ли лог `[call-service] handleIncomingCall: callId=...` — если нет, то либо не приходит `m.call.invite`, либо SDK не эмитит `"Call.incoming"`.
+- Ошибки звонка: `[call-service] call error: <code> <message>` (например `ice_failed` = нужен TURN), `[call-service] PC connectiondead → hangup`.
+- Состояния и ICE-статистика — не в консоли, а в диагностике отчёта о баге (`webrtc-diagnostics.ts`: ICE-состояние, GatheringState, байтовые счётчики, тип выбранной пары).
 
 ### Звонок с телефона (4G) на компьютер (WiFi)
 
-На компьютере открой DevTools (F12) → Console, очисти лог. Позвони с телефона, прими на компе. Смотри: если `ICE connection state` застревает на `checking` или переходит в `failed`, или есть `call error: ice_failed` — скорее всего нужен TURN. Сохрани вывод консоли для настройки TURN или отладки.
+На компьютере открой DevTools (F12) → Console, очисти лог. Позвони с телефона, прими на компе. Смотри: если в логах есть `call error: ice_failed` или в диагностике отчёта нет ни одного relay-кандидата — скорее всего нужен TURN. Сохрани отчёт о баге (он собирает ICE-факты автоматически) для настройки TURN или отладки.
 
 ## Внесённые изменения в коде
 
 - **matrix-client.ts**: в опции создания Matrix-клиента добавлено `disableVoip: false`.
-- **call-service.ts**: проверка VoIP не блокирует звонок; добавлен fallback на `canSupportVoip`. Расширено логирование: фаза соединения (connection phase), детальный вывод ошибки (code/message), подписка на ICE-состояние peer connection для отладки WiFi↔4G.
+- **call-events.ts**: детальный вывод ошибки звонка (`call error: <code> <message>`); «мёртвое» соединение (событие `connectiondead` — ICE не восстановился за 20 с после restart) ловится и корректно рвёт звонок с тостом.
+- **webrtc-diagnostics.ts**: опрос `getStats()` каждые 3 с — ICE/медиа-статистика и предупреждения для отчётов о баге (заменил ранние отладочные логи фаз соединения).
 
 Подробный разбор логов при звонках Mobile ↔ Mac (успех только Mobile→Mac, фейл Mac→Mobile из‑за ICE + «impolite»): см. **docs/webrtc-logs-analysis.md**.

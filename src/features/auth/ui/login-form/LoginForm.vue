@@ -3,6 +3,7 @@ import { useAuthStore } from "@/entities/auth";
 import { useI18n } from "@/shared/lib/i18n";
 import { isNative } from "@/shared/lib/platform";
 import PrivateKeyInput from "./PrivateKeyInput.vue";
+import { ScanLoginQrModal } from "@/features/qr-login";
 
 const router = useRouter();
 const authStore = useAuthStore();
@@ -10,6 +11,7 @@ const { t, locale } = useI18n();
 
 const cryptoCredential = ref("");
 const errorMessage = ref("");
+const isQrScannerOpen = ref(false);
 
 const HELP_PATH = `/help/how-to-get-private-key.html`;
 const openHelp = () => {
@@ -20,15 +22,16 @@ const openHelp = () => {
   window.open(url, "_blank");
 };
 
-const handleLogin = async () => {
+const handleLogin = async (credential = cryptoCredential.value) => {
+  if (authStore.isLoggingIn) return;
   errorMessage.value = "";
 
-  if (!cryptoCredential.value.trim()) {
+  if (!credential.trim()) {
     errorMessage.value = t("auth.enterKeyError");
     return;
   }
 
-  const result = await authStore.login(cryptoCredential.value.trim());
+  const result = await authStore.login(credential.trim());
   if (result?.error) {
     errorMessage.value = result.error;
   } else {
@@ -58,7 +61,7 @@ const handleLogin = async () => {
     </p>
 
     <!-- Form -->
-    <form class="flex w-full flex-col gap-4" @submit.prevent="handleLogin">
+    <form class="flex w-full flex-col gap-4" @submit.prevent="handleLogin()">
       <div>
         <div class="mb-1.5 flex items-center justify-between">
           <label class="text-sm font-medium text-text-color">
@@ -98,7 +101,17 @@ const handleLogin = async () => {
           {{ authStore.isLoggingIn ? t("auth.signingIn") : t("auth.signIn") }}
         </span>
       </button>
+      <button
+        type="button"
+        :disabled="authStore.isLoggingIn"
+        class="h-11 w-full rounded-xl border border-neutral-grad-1 text-sm font-medium text-text-color transition-colors hover:bg-neutral-grad-0 disabled:opacity-50"
+        @click="isQrScannerOpen = true"
+      >
+        {{ t("qrLogin.signIn") }}
+      </button>
     </form>
+
+    <ScanLoginQrModal v-if="isQrScannerOpen" @credential="handleLogin" @close="isQrScannerOpen = false" />
 
     <!-- Security hint -->
     <p class="mt-4 text-center text-[11px] text-text-on-main-bg-color/70">

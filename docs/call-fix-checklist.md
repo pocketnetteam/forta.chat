@@ -4,36 +4,39 @@
 
 Два списка: **1** — что исправлено на ветке, с шагами воспроизведения на старой сборке и проверки на новой; **2** — что ещё открыто. Дальше план. Состояние чекбоксов сохраняет страница: https://claude.ai/code/artifact/7bbf3a5b-2db0-474c-a305-ace0ae23f09d (приватная, статусы и заметки читаются оттуда напрямую). Здесь можно ставить `[x]`.
 
-## Статус на 2026-10-05
+## Статус (сводка актуализирована 2026-12-17)
 
 Чеклист — снимок 2026-09-07; ветка влита в `master` (PR #253). Источник правды по проверкам —
-`docs/manual-verification.md`; ниже сводка по нему. `[x]` в пунктах проставлены только для проверенных.
+`docs/manual-verification.md`; проверенные записи после снимка перенесены в
+`docs/manual-verification-archive.md` (раздел «Проверено») — в таблице помечены «архив».
+Чекбоксы в пунктах ниже — исторические отметки самой проверки; актуальное состояние — в таблице.
 
-| Пункт | Состояние | Запись в `manual-verification.md` |
+| Пункт | Состояние | Запись о проверке |
 |---|---|---|
-| F01 | ☑ проверено | «Микрофон освобождается после смахивания приложения из «недавних»» |
-| F02 | ☐ частично (защита проверена на Samsung с внедрённой гонкой) | «Разговор переживает завершение предыдущего звонка» |
-| F03 | ☑ закрыто решением владельца 2026-09-21 | «Зависший звонок отпускается при возврате в приложение» |
-| F07 | ☑ проверено 2026-09-10 | «Кнопка приёма не роняет приложение на границе таймаута» |
-| F10 | ☑ проверено 2026-09-10 | «Второй входящий не кладёт трубку идущему разговору» |
-| F11 | ☒ шаг 4 провален, путь заменён `27541373` (☑) | «Второй звонок перерисовывает экран входящего», «Второй звонок из другой комнаты не забирает экран у звонящего» |
-| F15 | ☑ проверено 2026-09-10 | «Баннер непрочитанного переживает схлопывание записей о звонке» |
-| F16 | ☑ проверено 2026-09-14 | «Тыловая камера не зеркалится» |
-| F17 | ☑ проверено 2026-09-17 | «Проба эхоподавителя не срабатывает ложно на здоровом аппарате» |
-| F18 | ☐ не проверено (нужна пара «старый релиз → релиз из CI») | «Пустые каналы уведомлений не возвращаются после обновления» |
-| F19 | ☐ частично: шаг 3 ☑, шаги 1–2 недостижимы на Samsung/Pixel | «В «Аккаунтах вызовов» значится Forta Chat» |
-| F22 | ☐ не проверено (нужна CI-сборка) | «Таймлайн аудио доезжает в реальном отчёте» |
+| F01 | ☑ проверено | «Микрофон освобождается после смахивания приложения из «недавних»» (архив) |
+| F02 | ☑ релиз dbf8c20 (тест 1.13.9) 2026-10-05: 10 голосовых звонков, гейт зелёный; гонка отложенного `onDestroy` по-прежнему ждёт Xiaomi/HONOR/realme (защита проверена на Samsung с внедрённой гонкой 2026-09-21) | «Разговор переживает завершение предыдущего звонка» (архив) |
+| F03 | ☑ закрыто решением владельца 2026-09-21 | «Зависший звонок отпускается при возврате в приложение» (архив) |
+| F07 | ☑ проверено 2026-09-10 | «Кнопка приёма не роняет приложение на границе таймаута» (архив) |
+| F10 | ☑ проверено 2026-09-10 | «Второй входящий не кладёт трубку идущему разговору» (архив) |
+| F11 | ☒ шаг 4 провален, путь заменён `27541373` (☑) | «Второй звонок перерисовывает экран входящего», «Второй звонок из другой комнаты не забирает экран у звонящего» (архив) |
+| F15 | ☑ проверено 2026-09-10 | «Баннер непрочитанного переживает схлопывание записей о звонке» (архив) |
+| F16 | ☑ проверено 2026-09-14 | «Тыловая камера не зеркалится» (архив) |
+| F17 | ☑ проверено 2026-09-17 | «Проба эхоподавителя не срабатывает ложно на здоровом аппарате» (архив) |
+| F18 | ☐ не проверено (нужна пара «старый релиз → релиз из CI»; запись в разделе «Пуши и уведомления») | «Пустые каналы уведомлений не возвращаются после обновления» |
+| F19 | ☑ шаг 3 проверен 2026-09-22 (Pixel, поверх 1.11.1); шаги 1–2 недостижимы на обеих прошивках — имя аккаунта системные экраны не показывают | «В «Аккаунтах вызовов» значится Forta Chat» (архив) |
+| F20 | ☑ проверено 2026-10-08 в прогоне релиза dbf8c20 (forta-bugs#1441: опрос открыл форму отчёта); отдельной записи нет — пометка в пункте | — |
+| F22 | ☑ проверено 2026-10-08: настоящий отчёт из CI-сборки (forta-bugs#1441), секция «Audio timeline» описывает последний звонок | «Таймлайн аудио доезжает в реальном отчёте» (архив) |
 | F23 | ☐ не проверено (нужен телефон с жалобой на звук) | «Переключатель движка WebRTC меняет поведение» |
-| F24 | ☑ проверено 2026-09-17/21 | «Tor работает после удаления libconjure.so» |
-| F25 | ☑ проверено | «Аудиорежим сбрасывается без JS-финализации…» |
-| F26 | ☑ проверено | «Ответ из шторки и с экрана блокировки переживает 30-ю секунду» |
-| F27 | ☑ проверено | «ICE-кандидаты до answer доходят до соединения» |
-| F28 | ☑ проверено | «Одна камера на исходящий видеозвонок» |
-| F29 | ☑ закрыто 2026-09-22 | «Громкая связь: отказ и пин ручного выбора» |
-| F30 | ☐ частично (шаг 2 ☑; строка `Tor` и TURN — нет) | «Факты ICE и Tor в отчёте» |
-| F31 | ☐ частично (Pixel ☑; Samsung шаг 2 — нет) | «Full-screen intent и качелька громкости» |
-| F32 | ☑ проверено | «Слот Telecom по callId» |
-| F04, F05, F06, F08, F09, F12, F13, F14, F20, F21 | нет отдельной записи — статус неизвестен | — |
+| F24 | ☑ проверено 2026-09-17/21 | «Tor работает после удаления libconjure.so» (архив) |
+| F25 | ☑ проверено | «Аудиорежим сбрасывается без JS-финализации…» (архив) |
+| F26 | ☑ проверено | «Ответ из шторки и с экрана блокировки переживает 30-ю секунду» (архив) |
+| F27 | ☑ проверено | «ICE-кандидаты до answer доходят до соединения» (архив) |
+| F28 | ☑ проверено | «Одна камера на исходящий видеозвонок» (архив) |
+| F29 | ☑ закрыто 2026-09-22 | «Громкая связь: отказ и пин ручного выбора» (архив) |
+| F30 | ◐ частично: шаг 1 ☑ (2026-10-08, #1441); тосты при наборе и ответе ☑ (Samsung, 2026-09-15); строка `Tor` в отчёте не проверена — отчёты не уходят при включённом Tor (открыто); `turns:` на 443 нет | «Факты ICE и Tor в отчёте» |
+| F31 | ◐ частично: шаги 1 и 3 ☑ (Samsung 2026-09-14, Pixel 2026-09-17); шаг 2 не проверен; в #1441 есть строка `Full-screen intent \| allowed`, вариант `REVOKED` не проверен | «Full-screen intent и качелька громкости» |
+| F32 | ☑ проверено | «Слот Telecom по callId» (архив) |
+| F04, F05, F06, F08, F09, F12, F13, F14, F21 | нет отдельной записи — статус неизвестен | — |
 
 Список 2 (O01–O16) — открытые кластеры отчётов пользователей; их состояние — в
 `docs/call-bugs-needing-you.md` и `docs/plans/2026-09-18-calls-handoff.md`.
@@ -266,7 +269,7 @@ cp android/app/build/outputs/apk/sideload/debug/app-sideload-debug.apk ~/forta-n
     adb: adb shell dumpsys audio | grep -i mode — ожидание: MODE_NORMAL (никогда MODE_IN_COMMUNICATION или MODE_RINGTONE после завершения вызова).
     adb: adb logcat -s AudioLifecycle | grep -E 'start|stop|force' | tail -30 — ожидание: либо start → ... → stop(): set mode=MODE_NORMAL (нормальный путь), либо start → ... → stop() with brute-resetting → forceStop() complete (восстановление).
   - Если не исправлен, приложить: adb logcat -s AudioLifecycle | grep -E 'stop|mode|brute' — полный лог до/после завершения вызова; adb shell dumpsys audio | grep -i mode — текущий audio mode (собрать несколько раз: до вызова, после завершения, перед следующим вызовом); adb shell dumpsys media — детальное состояние audio subsystem (если MODE не сбросился); logcat с тегом 'AudioRouter' и 'NativeWebRTCManager' — трассировка lifecycle
-  - Автотесты: android/app/src/test/java/com/forta/chat/plugins/calls/AudioRouterStrandedModeTest.kt — 5 JVM-тестов для shouldAdoptStrandedMode() (все режимы + boundaries); android/app/src/test/java/com/forta/chat/plugins/calls/CallForegroundServiceDestroyContractTest.kt — contract-тесты teardown (onDestroy + onTaskRemoved вызывают forceStop()); npm run test — при каждой сборке автоматически запускаются эти тесты
+  - Автотесты: android/app/src/test/java/com/forta/chat/plugins/calls/AudioRouterStrandedModeTest.kt — 5 JVM-тестов для shouldAdoptStrandedMode() (все режимы + boundaries); android/app/src/test/java/com/forta/chat/plugins/calls/CallForegroundServiceDestroyContractTest.kt — contract-тесты teardown (onDestroy + onTaskRemoved вызывают forceStop()); Kotlin-тесты гоняются в CI командой `./gradlew :app:testSideloadDebugUnitTest` (`npm run test` — только vitest)
   - Запись в `docs/manual-verification.md`: «Зависший звонок отпускается при возврате в приложение»
 
 
@@ -508,14 +511,14 @@ cp android/app/build/outputs/apk/sideload/debug/app-sideload-debug.apk ~/forta-n
   - Симптом: При завершении звонка обе стороны нажимают красную кнопку, Matrix создаёт два события m.call.hangup (по одному на участника), и одна запись о звонке появляется в таймлайне дважды. Пользователь сообщил: «Позвонил товарищу 2 раза, а уведомления об исходящем вызове 4шт» (#1027)
   - Причина: src/entities/chat/lib/dedupe-call-events.ts:1–40 (baseline не сохраняет callId из события Matrix; звонки идентифицируются только по event_id). Когда оба участника кладут трубку, в комнате лежат два hangup-события с разными event_id, но одним call_id; фикс дедупликирует при рендеринге в MessageList.vue, оставляя одно (более раннее) событие
   - Воспроизвести на старой сборке:
-    1. Переключиться на baseline: git checkout origin/master && npm run build:android
+    1. Переключиться на baseline: `git checkout origin/master && npm run cap:build && cd android && ./gradlew assembleSideloadDebug`
     2. Установить на оба эмулятора: adb install -r android/app/build/outputs/apk/sideload/debug/app-sideload-debug.apk
     3. Запустить полный e2e: scripts/e2e-call.sh (автоматическая авторизация TEST1/TEST2, оба Maestro-потока)
     4. После завершения скрипта вручную нажать красную кнопку на обоих эмуляторах одновременно (<2 сек разница)
     5. Открыть чат комнаты на обоих эмуляторах → проверить таймлайн
     Признак бага: В таймлайне одна запись о звонке появляется дважды: две идентичные строки (например, «Исходящий звонок» или «Входящий») с одинаковым временем и длительностью
   - Проверить на новой сборке:
-    1. Переключиться на HEAD: git checkout HEAD && npm run build:android
+    1. Переключиться на HEAD: `git checkout HEAD && npm run cap:build && cd android && ./gradlew assembleSideloadDebug`
     2. Переустановить (данные базы сохранятся): adb install -r android/app/build/outputs/apk/sideload/debug/app-sideload-debug.apk на оба эмулятора
     3. Запустить e2e с пропуском логина: scripts/e2e-call.sh --skip-login (аккаунты уже авторизованы от baseline)
     4. После завершения вручную нажать красную кнопку на обоих эмуляторах одновременно
@@ -531,12 +534,12 @@ cp android/app/build/outputs/apk/sideload/debug/app-sideload-debug.apk ~/forta-n
 
 - [x] **F15. Баннер новых сообщений сохраняется при схлопывании записей о звонке**
   - Коммиты: `2d639194` · Кластер: unread-banner-collapse
-  - Где: Samsung и Pixel · Можно ли: можно проверить · Нужно: git для сборки промежуточной версии (git checkout 2254c375 или git checkout 2d639194^); npm run build:android для сборки debug APK; эмулятор Pixel API-35 или реальный Pixel/Samsung; браузер с localhost:5173 (Vite dev server, npm run dev)
+  - Где: Samsung и Pixel · Можно ли: можно проверить · Нужно: git для сборки промежуточной версии (git checkout 2254c375 или git checkout 2d639194^); сборка debug APK через `npm run cap:build` + `./gradlew assembleSideloadDebug`; эмулятор Pixel API-35 или реальный Pixel/Samsung; браузер с localhost:5173 (Vite dev server, npm run dev)
   - Ограничения: Требует синхронизации между браузером (web client) и эмулятором на одной учетке TEST1; невозможен на single-device setup без cross-client sync. Сборка baseline требует git checkout (используйте git checkout 2d639194^ для быстрого получения версии без фикса).
   - Симптом: Баннер «новые сообщения» не отображается в комнате, когда отметка прочтения (установленная с браузера) указывает на вторую запись о завершении звонка — именно ту, что удаляется при схлопывании дублей.
   - Причина: src/features/messaging/ui/MessageList.vue:329–333 (baseline 2d639194^): после вызова dedupeCallEvents вторая запись о завершении звонка удаляется из timeline для отображения. Водяной знак «последнее прочитанное» указывает именно на эту удаляемую запись. При поиске якоря баннера сначала по frozenLastReadId, а затем по отображаемому ID (после маппинга collapsed id через collapsedCallEventIds), якорь не находится, баннер не рендерится.
   - Воспроизвести на старой сборке:
-    1. Собрать baseline: git checkout 2d639194^ && npm run build:android
+    1. Собрать baseline: `git checkout 2d639194^ && npm run cap:build && cd android && ./gradlew assembleSideloadDebug`
     2. На эмуляторе Pixel API-35: войти под TEST1
     3. На браузере localhost:5173: войти под TEST1, открыть любую комнату для синхронизации
     4. На эмуляторе: позвонить в комнату, обеим сторонам нажать hang up (создаются две записи о завершении)
@@ -546,7 +549,7 @@ cp android/app/build/outputs/apk/sideload/debug/app-sideload-debug.apk ~/forta-n
     8. Баннер «новые сообщения» НЕ появляется, хотя есть 2–3 непрочитанных сообщения
     Признак бага: Баннер отсутствует над первым непрочитанным сообщением; счётчик в сайдбаре может показывать число, но visually баннер не видна; в Chrome DevTools console можно наблюдать что поиск якоря по mapped id вернул -1 или undefined.
   - Проверить на новой сборке:
-    1. Собрать HEAD: git checkout HEAD && npm run build:android
+    1. Собрать HEAD: `git checkout HEAD && npm run cap:build && cd android && ./gradlew assembleSideloadDebug`
     2. Повторить шаги 2–7 (тот же сценарий с TEST1, браузер + эмулятор, hangup, сообщения)
     3. Баннер «новые сообщения» обязан ПОЯВИТЬСЯ над первым непрочитанным сообщением
     4. Свернуть/открыть приложение несколько раз — баннер обязан остаться на месте и не исчезать
@@ -620,7 +623,7 @@ cp android/app/build/outputs/apk/sideload/debug/app-sideload-debug.apk ~/forta-n
     adb: На unlisted с working AEC ожидаем: отсутствие 'setMicrophoneMute(false) on start' (probe вернул true)
     adb: На listed (Xiaomi) ожидаем: '[vendor=XIAOMI] explicit setMicrophoneMute(false) on start', БЕЗ 'canCreateHardwareAec threw'
   - Если не исправлен, приложить: adb logcat -s AudioLifecycle | grep -E 'start|requiresMic|prefersSoftware|explicit|vendor|canCreateHardwareAec' — вся последовательность решений; adb shell getprop ro.build.manufacturer && adb shell getprop ro.build.brand — какой device; adb shell dumpsys audio | grep -i 'mode\|mute' — состояние audio HAL; adb logcat -s AudioLifecycle | grep 'threw' — какие API ломаются на device; На реальном аппарате: video vs audio во время звонка — работает ли видео? (указывает на mute specifically на capture); VERBOSE logcat AudioRouter lifecycle (start/stop/applyVendorStartTweaks) — полный path решений
-  - Автотесты: android/app/src/test/java/com/forta/chat/plugins/calls/VendorAudioPolicyTest.kt::vendorListDominates_evenWhenHwAecAvailable() — listed vendor с available HW AEC всё равно использует software AEC (не регрессия); android/app/src/test/java/com/forta/chat/plugins/calls/VendorAudioPolicyTest.kt::unlistedDeviceWithBrokenHwAec_needsSoftwareProcessing() — unlisted (OnePlus) с broken HW AEC (hwAecCreatable=false) нужен software fallback; android/app/src/test/java/com/forta/chat/plugins/calls/VendorAudioPolicyTest.kt::unlistedDeviceWithBrokenHwAec_needsMicUnmute() — unlisted с broken HW AEC должна быть mic unmute; android/app/src/test/java/com/forta/chat/plugins/calls/VendorAudioPolicyTest.kt::unlistedHealthyDevice_staysHealthy() — unlisted (Samsung, Pixel) с working HW AEC (hwAecCreatable=true) остаются на hardware AEC (не false positive); android/app/src/test/java/com/forta/chat/plugins/calls/VendorAudioPolicyTest.kt::allMicUnmuteBoundariesMatchSoftwareAecBoundaries() — mic-unmute gate всегда матчит software-AEC gate для всех 4х комбинаций (listed/unlisted × working/broken); android/app/src/test/java/com/forta/chat/plugins/calls/VendorAudioPolicyTest.kt::unavailableHwAecSignal_fallsBackToVendorList() — когда probe недоступен (null/threw), fallback на vendor list (safe на ROMs с неправильными audio API); npm run test — выполняет './gradlew :app:testSideloadDebugUnitTest' и включает все новые VendorAudioPolicy тесты
+  - Автотесты: android/app/src/test/java/com/forta/chat/plugins/calls/VendorAudioPolicyTest.kt::vendorListDominates_evenWhenHwAecAvailable() — listed vendor с available HW AEC всё равно использует software AEC (не регрессия); android/app/src/test/java/com/forta/chat/plugins/calls/VendorAudioPolicyTest.kt::unlistedDeviceWithBrokenHwAec_needsSoftwareProcessing() — unlisted (OnePlus) с broken HW AEC (hwAecCreatable=false) нужен software fallback; android/app/src/test/java/com/forta/chat/plugins/calls/VendorAudioPolicyTest.kt::unlistedDeviceWithBrokenHwAec_needsMicUnmute() — unlisted с broken HW AEC должна быть mic unmute; android/app/src/test/java/com/forta/chat/plugins/calls/VendorAudioPolicyTest.kt::unlistedHealthyDevice_staysHealthy() — unlisted (Samsung, Pixel) с working HW AEC (hwAecCreatable=true) остаются на hardware AEC (не false positive); android/app/src/test/java/com/forta/chat/plugins/calls/VendorAudioPolicyTest.kt::allMicUnmuteBoundariesMatchSoftwareAecBoundaries() — mic-unmute gate всегда матчит software-AEC gate для всех 4х комбинаций (listed/unlisted × working/broken); android/app/src/test/java/com/forta/chat/plugins/calls/VendorAudioPolicyTest.kt::unavailableHwAecSignal_fallsBackToVendorList() — когда probe недоступен (null/threw), fallback на vendor list (safe на ROMs с неправильными audio API); Kotlin-тесты гоняются командой `./gradlew :app:testSideloadDebugUnitTest` (в CI — вместе с `npm run test`, который запускает только vitest) и включают все новые VendorAudioPolicy тесты
   - Запись в `docs/manual-verification.md`: «Проба эхоподавителя не срабатывает ложно на здоровом аппарате — проверить что unlisted device с working HW AEC НЕ получает forced mic unmute.»
 
 

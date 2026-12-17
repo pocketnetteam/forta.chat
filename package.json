@@ -82,6 +82,8 @@
     "node-fetch": "^2.7.0",
     "pbkdf2": "^3.1.2",
     "pinia": "^2.2.0",
+    "qr-scanner": "^1.4.2",
+    "qrcode": "^1.5.4",
     "qs": "^6.10.3",
     "socks-proxy-agent": "^8.0.5",
     "stream-browserify": "^3.0.0",
@@ -98,6 +100,7 @@
   "devDependencies": {
     "@pinia/testing": "~0.1.7",
     "@types/node": "^20.14.12",
+    "@types/qrcode": "^1.5.6",
     "@types/underscore": "^1.13.0",
     "@vitejs/plugin-vue": "^5.0.5",
     "@vue/test-utils": "^2.4.6",

@@ -6,6 +6,8 @@ import type { Locale } from "@/entities/locale";
 import Avatar from "@/shared/ui/avatar/Avatar.vue";
 import { fileToAvatarBase64, uploadImage } from "@/shared/lib/upload-image";
 import { useToast } from "@/shared/lib/use-toast";
+import { AccountLoginQrModal } from "@/features/qr-login";
+import { ShareProfileQrButton } from "@/features/user-profile";
 import ShowPrivateKeyDialog from "./ShowPrivateKeyDialog.vue";
 
 const authStore = useAuthStore();
@@ -15,6 +17,7 @@ const { t } = useI18n();
 const { toast } = useToast();
 
 const showPrivateKeyDialog = ref(false);
+const showLoginQr = ref(false);
 
 // Start empty — we sync from userInfo via watch below. Initializing from
 // authStore.userInfo at mount captures a snapshot that never updates when
@@ -216,6 +219,7 @@ watch(
 
 <template>
   <div class="flex flex-col">
+    <ShareProfileQrButton />
     <!-- Avatar section -->
     <div class="flex flex-col items-center pb-6 pt-2">
       <div class="group relative cursor-pointer" @click="handleAvatarClick">
@@ -354,6 +358,16 @@ watch(
         </svg>
         {{ t("settings.showPrivateKey") }}
       </button>
+
+      <button
+        v-if="authStore.privateKey"
+        type="button"
+        class="flex w-full items-center justify-center rounded-xl border border-neutral-grad-1 bg-background-secondary-theme px-4 py-3 text-sm font-medium text-text-color transition-colors hover:bg-neutral-grad-0"
+        @click="showLoginQr = true"
+      >
+        {{ t("qrLogin.showOnOtherDevice") }}
+      </button>
+      <AccountLoginQrModal v-if="showLoginQr" @close="showLoginQr = false" />
 
       <ShowPrivateKeyDialog
         :show="showPrivateKeyDialog"

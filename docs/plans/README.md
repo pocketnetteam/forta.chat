@@ -11,12 +11,13 @@ For living docs use:
 
 Commands inside plans (e.g. `npm run lint`, old paths like `com/bastyon/chat`, `Podfile` / `App.xcworkspace`) may be stale — follow `AGENTS.md` for current verification. Unticked checkboxes in a plan do not mean the work is open: most plans were never ticked. The table below is the status.
 
-## Status index (checked against the code, 2026-12-03)
+## Status index (checked against the code, 2026-12-17)
 
 **Open work**
 
 | Plan | State | What is open |
 |---|---|---|
+| [2026-12-15-qr-login-roadmap](2026-12-15-qr-login-roadmap.md) | stages 0–3 implemented; build + 6221 tests passed | 4: `/code-review` skill unavailable (self-review done); 5: device QA (`manual-verification.md`) |
 | [2026-12-03-performance-reliability](2026-12-03-performance-reliability.md) | closed 2026-12-07: stages 1, 6, 7, 8, 10, 12 done | stages 5, 4 deferred to a message-window plan (audit item 3); manual check of stage 6 |
 | [AVATAR-UPLOAD-PEERTUBE](AVATAR-UPLOAD-PEERTUBE.md) | plan only; bug still live | avatar upload still posts to `pocketnet.app:8092`, which timed out again on 2026-12-03 — changing an avatar never completes |
 | [2026-11-17-keyboard-ownership-refactor](2026-11-17-keyboard-ownership-refactor.md) | code landed (phases 1–3) | device QA: bulk forward IME, caption focus, GIF/search overlays — see `manual-verification.md` |
@@ -34,7 +35,7 @@ Commands inside plans (e.g. `npm run lint`, old paths like `com/bastyon/chat`, `
 | [2026-06-30-maestro-android-e2e](2026-06-30-maestro-android-e2e.md) | done differently (`e2e/README.md`) | `03-room-switch` flow |
 | [2026-09-18-calls-handoff](2026-09-18-calls-handoff.md) | branch merged (PR #253) | items without ✅ in «Открытые задачи»: CI build for real bug reports, TURN 443, release + report recount, OEM devices, Tor binary |
 | [TURN-443-REQUEST](TURN-443-REQUEST.md) | request to homeserver admins | TURN over TLS on 443 |
-| [ios/](ios/README.md) | all sub-plans landed | Sygnal pushers, NSE decrypt, AASA check — see its status table |
+| [ios/](ios/README.md) | source done; extension targets not wired | Share Extension + NSE Xcode targets missing from `App.xcodeproj`, Sygnal pushers, NSE decrypt, AASA check — see its status table |
 | [electron/](electron/README.md) | shipping | user install doc, `electron.d.ts`, IPC tests, signing checks (`ci-desktop.md`) |
 | [llama2/](llama2/README.md) | phases 1–7, perf tuning, multi-model done | device QA (`qa-checklist-phase7.md`), phase R (RAG) |
 | [tor/forta-chat-tor-integration-plan](tor/forta-chat-tor-integration-plan.md) | phases done | unit tests for `TorRouteDecider.kt`; first-run defaults (product decision) |

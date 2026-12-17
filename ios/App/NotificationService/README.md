@@ -23,7 +23,7 @@ a `.appex` bundle.
 
 Follow these steps in Xcode:
 
-1. Open `ios/App/App.xcworkspace`.
+1. Open `ios/App/App.xcodeproj`.
 2. **File → New → Target…**
 3. Choose **iOS → Notification Service Extension**.
 4. Settings:
@@ -59,7 +59,7 @@ Follow these steps in Xcode:
     and is embedded into the `.app` bundle. Verify with:
     ```
     cd ios/App
-    xcodebuild -workspace App.xcworkspace -scheme App -configuration Debug \
+    xcodebuild -project App.xcodeproj -scheme App -configuration Debug \
       -sdk iphonesimulator build
     ls -d build/Debug-iphonesimulator/App.app/PlugIns/NotificationService.appex
     ```

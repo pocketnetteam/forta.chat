@@ -20,7 +20,7 @@ Detail reference for [AGENTS.md](../../AGENTS.md). Versions are ranges from `pac
 
 - Vue ^3.4.31 (Composition API), Vite ^5.3.4, Vue Router 4, Pinia ^2.2.0
 - Dexie ^4.3.0, TailwindCSS ^3.4.7, Vitest ^4.0.18, vue-tsc ^2.0.26
-- Electron ^40.6.0, electron-builder ^26.8.1
+- Electron ^40.6.0, electron-builder ^26.17.0
 - TypeScript ^5.5.4, @vue/test-utils, happy-dom, fake-indexeddb
 - unplugin-vue-components, unplugin-auto-import, class-variance-authority, Terser
 
@@ -28,7 +28,8 @@ Detail reference for [AGENTS.md](../../AGENTS.md). Versions are ranges from `pac
 
 - `matrix-js-sdk-bastyon` ^23.2.5: Matrix client (Bastyon fork)
 - Capacitor plugins: camera, filesystem, share, push/local notifications, haptics, app, status-bar, keyboard, network, device
-- `@capgo/capacitor-share-target`, `@capgo/capacitor-incoming-call-kit`, `@capacitor-community/sqlite`, `@capacitor-community/safe-area`
+- `@capgo/capacitor-share-target`, `@capgo/capacitor-incoming-call-kit`, `@capacitor-community/sqlite` (safe-area insets are handled natively + CSS vars, not a plugin)
+- QR login / profile sharing: `qrcode` (local generation), `qr-scanner` (decoder fallback in a worker)
 - Crypto: `@noble/secp256k1`, `miscreant`, `pbkdf2`, `bn.js`, `create-hash`; `underscore` in `matrix-crypto.ts` for every ordering step that feeds key derivation (same library as bastyon-chat `pcrypto.js`, so sort/uniq/iteration semantics match exactly)
 - UI/media: `emoji-kitchen-mart`, `virtua`, `vue-virtual-scroller`, `heic2any`, `audio-recorder-polyfill`, `file-saver`
 - Video: `@videojs/html` 10.0.1 (exact) — one player for PeerTube post videos (`PeerTubePlayer.vue`, HLS) and

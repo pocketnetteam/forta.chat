@@ -3,6 +3,8 @@
 > **Dated audit (2026-08-13), not a post-fix status report.** Treat findings as a checklist;
 > verify against current `vite.config.ts` / boot path before assuming fixes landed.
 
+> **Статус на 2026-12-17:** с момента аудита сделано: Rust-crypto WASM (~8.5 МБ) Matrix SDK вынесен из бандла плагином `stubRustCrypto` (`vite.config.ts` + `scripts/lib/vite-stub-rust-crypto.mjs`); `manualChunks` переехал из `vite.config.ts` в `scripts/lib/vite-manual-chunks.mjs` (добавлен чанк `video-js`); `gif.js` / `gif-frames.min.js` переведены на ленивую загрузку через `loadlib()` в `functions.js`, `emojionearea*` на старте больше не грузятся. Всё ещё открыто: P0 #1 (статическая цепочка auth store → Matrix SDK), P0 #2 (последовательная загрузка legacy-скриптов), #3 (visualizer), #5 (`web.config`), #7 (`preconnect`); `target: "chrome60"` не менялся (ждём telemetry).
+
 **Дата:** 2026-08-13
 **Контекст:** проект использует **Vite**, не Webpack (см. `vite.config.ts`, `package.json`). Ниже — аудит `vite.config.ts`, `index.html` и цепочки загрузки скриптов, с конкретными цифрами из `dist/` после `npm run build`, и приоритизированный список фиксов под холодный старт на Android (minSdk 24).
 
@@ -21,9 +23,9 @@
 Чтобы не создавать ложное впечатление, что всё плохо — вот что в текущей конфигурации уже правильно:
 
 - **Route-level code splitting** — все страницы подключены через `component: () => import(...)` ([routes/*.ts](../src/app/providers/router/routes)). Ни одна страница не тянется eager.
-- **manualChunks** в `vite.config.ts:87-92` уже выносит `matrix`, `vue-core`, `virtual-scroller`, `crypto-polyfills` в отдельные чанки — это даёт независимое кэширование между релизами (обновили app-код — не инвалидировали matrix-чанк).
-- **`heic2any`** (1.3 МБ) и **`emoji-kitchen-data.json`** (2.5 МБ) уже подключены через `await import(...)` в момент реального использования ([use-messages.ts:103](../src/features/messaging/model/use-messages.ts#L103), [emoji-kitchen.ts:51](../src/shared/lib/emoji-kitchen.ts#L51)) — не в критическом пути.
-- `/download` роут явно пропускает ожидание chat-scripts ([providers/index.ts:184-193](../src/app/providers/index.ts#L184-L193)) — лендинг рендерится мгновенно.
+- **manualChunks** (сейчас в [`scripts/lib/vite-manual-chunks.mjs`](../scripts/lib/vite-manual-chunks.mjs), подключён из `vite.config.ts`) уже выносит `matrix`, `vue-core`, `virtual-scroller`, `crypto-polyfills` (позже добавлен `video-js`) в отдельные чанки — это даёт независимое кэширование между релизами (обновили app-код — не инвалидировали matrix-чанк).
+- **`heic2any`** (1.3 МБ) и **`emoji-kitchen-data.json`** (2.5 МБ) уже подключены через `await import(...)` в момент реального использования ([use-messages.ts:104](../src/features/messaging/model/use-messages.ts#L104), [emoji-kitchen.ts:51](../src/shared/lib/emoji-kitchen.ts#L51)) — не в критическом пути.
+- `/download` роут явно пропускает ожидание chat-scripts ([providers/index.ts:178-191](../src/app/providers/index.ts#L178-L191)) — лендинг рендерится мгновенно.
 - Legacy-скрипты минифицируются пост-билд шагом ([minify-public-js.mjs](../scripts/minify-public-js.mjs)): `satolist.js` 828 КБ → 292 КБ (-65%), `functions.js` 216 КБ → 112 КБ (-48%), `kit.js` 80 КБ → 48 КБ.
 
 ---
@@ -68,7 +70,7 @@ async function ensureMatrixReady() {
 }
 ```
 
-Типы (`import type { UserWithPrivateKeys } from ...`) можно оставить статическими — они не попадают в рантайм-бандл. Это уже частично применяется в `providers/index.ts:147` для Tor-прокси — паттерн в кодовой базе уже есть, нужно распространить его на auth store.
+Типы (`import type { UserWithPrivateKeys } from ...`) можно оставить статическими — они не попадают в рантайм-бандл. Это уже частично применяется в `providers/index.ts:131` для Tor-прокси — паттерн в кодовой базе уже есть, нужно распространить его на auth store.
 
 **Ожидаемый эффект:** для `/welcome`, `/login`, `/register`, `/download` — минус ~3.46 МБ gzip и ~9.4 МБ парсинга из критического пути. Для тех, кто уже залогинен и идёт сразу в `/chat`, чанк всё равно догрузится (просто явным `import()` вместо `modulepreload`), но не будет тормозить рендер логин-экрана для остальных.
 
@@ -146,7 +148,7 @@ plugins: [
 
 ### 4. Не-критичные legacy-вендор скрипты всё равно грузятся на старте
 
-`scriptsToLoad.async` (fire-and-forget, не блокирует — это уже хорошо) включает `joypixels.js` (844 КБ raw), `gif-frames.min.js` (384 КБ), `emojionearea*` (~140 КБ), `hammer.min.js` (24 КБ). Они не блокируют рендер, но всё равно скачиваются и парсятся при **каждом** холодном старте, даже если пользователь ни разу не откроет эмодзи-пикер или не запишет GIF за сессию.
+`scriptsToLoad.async` (fire-and-forget, не блокирует — это уже хорошо) включает `joypixels.js` (~840 КБ raw), `hammer.min.js` (~20 КБ), `moment.min.js`, `linkify.min.js`, `unmute`, `xss.min.js`. Они не блокируют рендер, но всё равно скачиваются и парсятся при **каждом** холодном старте, даже если пользователь ни разу не откроет эмодзи-пикер или не запишет GIF за сессию. (С момента аудита `gif.js` / `gif-frames.min.js` переведены на ленивую загрузку через `loadlib()` в `functions.js`, а `emojionearea*` на старте больше не грузятся.)
 
 **Фикс (опционально, ниже приоритет):** отложить их загрузку до первого реального взаимодействия (открытие панели эмодзи / меню вложений), а не до `setupChatScripts()` на старте приложения.
 
@@ -191,7 +193,7 @@ build: {
 | 1 | Разорвать статический импорт Matrix SDK из `App.vue`/auth store | -3.46 МБ gzip, -9.4 МБ парсинга на welcome/login/register/download | Средний — нужно аккуратно протестировать все места, где `useAuthStore()`/matrix-сервис вызывается синхронно при старте | Точечный (1-2 файла) |
 | 2 | Параллельная загрузка legacy-скриптов (`async=false` трюк) | -(N-1)×RTT сетевой задержки на **каждом** заходе в чат (секунды на мобильной сети/Tor) | Низкий — порядок исполнения гарантирован спецификацией | Точечный (1 функция) |
 | 3 | Bundle visualizer за флагом | Видимость на будущее, не влияет на прод | Нулевой | Тривиальный |
-| 4 | Отложить non-critical vendor-скрипты (joypixels/gif-frames/emojionearea) | Снижает вес и парсинг на холодном старте для пользователей, не трогающих эмодзи/GIF в первую сессию | Низкий-средний — нужно перепроверить lazy-инициализацию виджетов | Средний |
+| 4 | Отложить non-critical vendor-скрипты (joypixels/hammer/moment/linkify и т.п.) | Снижает вес и парсинг на холодном старте для пользователей, не трогающих эмодзи/GIF в первую сессию | Низкий-средний — нужно перепроверить lazy-инициализацию виджетов | Средний |
 | 5 | `web.config` с компрессией + кэш-заголовками | Экономит трафик на каждом визите, ускоряет повторные заходы | Низкий, но нужен доступ к серверной конфигурации | Средний (вне репозитория фронтенда) |
 | 6 | Поднять `esbuild.target` — **только после проверки telemetry** | Потенциально -10-20% на самом тяжёлом (matrix) чанке | Средний-высокий без данных — можно сломать реально старые устройства | Тривиальный код, но нужна проверка данных сначала |
 | 7 | `preconnect` к homeserver | Экономит ~100-300мс handshake | Нулевой | Тривиальный |

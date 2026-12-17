@@ -7,7 +7,7 @@ Detail reference for [AGENTS.md](../../AGENTS.md).
 - Vue components: `PascalCase` (`Button.vue`, `MediaGrid.vue`, `ChatVirtualScroller.vue`)
 - Composables/hooks: `kebab-case` with `use-` prefix (`use-async-operation.ts`, `use-toast.ts`, `use-file-download.ts`)
 - Utilities: `kebab-case` files (`promise-pool.ts`, `message-format.ts`); exported functions and methods in `camelCase`
-- Tests: `kebab-case.test.ts` co-located with source (`use-messages.test.ts` next to `use-messages.ts`)
+- Tests: `kebab-case.test.ts`, next to the source (`use-messages.test.ts` next to `use-messages.ts`) or in an adjacent `__tests__/` folder (e.g. `matrix/model/__tests__/matrix-crypto-*.test.ts`); both patterns are in use, keep new tests where the module under test already puts them
 - Directories: `kebab-case`, organized by feature or domain (`shared/lib/`, `features/messaging/`, `entities/chat/`)
 - Booleans: prefixed with `is`, `has`, `should`, `can` (`isLoading`, `hasError`, `shouldSendOnEnter`, `canJoinRoom`)
 - Async functions: `async`/`await` (`refresh()`, `sendMessage()`, `toggleReaction()`)
@@ -51,7 +51,7 @@ Detail reference for [AGENTS.md](../../AGENTS.md).
 
 - Target 200-400 lines per file, split at 800
 - Composables typically 40-100 lines; store modules 100-300 lines
-- Tests co-located with implementation
+- Tests ship with the implementation (next to it or in `__tests__/`)
 
 ## Tests
 
@@ -76,4 +76,4 @@ Detail reference for [AGENTS.md](../../AGENTS.md).
 - [ ] No relative imports across modules
 - [ ] Immutable state updates (no direct mutations)
 - [ ] `console.error`/`warn` only for errors; ref state for UI feedback
-- [ ] Tests co-located with source files
+- [ ] Tests ship with the change (`*.test.ts` next to the source or in `__tests__/`)
