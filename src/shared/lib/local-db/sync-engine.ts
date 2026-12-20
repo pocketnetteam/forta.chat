@@ -110,7 +110,20 @@ const LEASE_RENEW_INTERVAL_MS = 60_000;
  *  hang vs. upload stall) instead of a generic "timed out" after 5 min. */
 const MEDIA_ENCRYPT_TIMEOUT_MS = 30_000;
 // Upload phase deadline scales with file size: see media-upload-deadline.ts.
-const MEDIA_SEND_EVENT_TIMEOUT_MS = 20_000;
+/** Cap on ONE send-event PUT through the SDK (text, edit, transfer and the
+ *  media path alike). The SDK's own fetch deadline (SEND_EVENT_NETWORK_TIMEOUT_MS,
+ *  15 s) only bounds the HTTP request — not scheduler queue waits, rate-limit
+ *  backoffs or SDK-side encryption — so a wedged sendEvent promise needs this
+ *  outer cap or the op sits in "syncing" forever. */
+const SEND_EVENT_TIMEOUT_MS = 20_000;
+/** Cap on text-message encryption (syncSendMessage / syncEditMessage /
+ *  syncSendTransfer). Mirrors MEDIA_ENCRYPT_TIMEOUT_MS: the crypto worker can
+ *  die silently on Android WebView and the bridge only rejects after its own
+ *  liveness timeout (WORKER_REQUEST_TIMEOUT_MS, 20 s) — without this cap a
+ *  hung `encryptEvent` would wedge the op in "syncing", the 6-minute lease
+ *  would just restart the same hang, and the room's FIFO would block every
+ *  later message behind an eternal "sending" spinner with no failed badge. */
+const MESSAGE_ENCRYPT_TIMEOUT_MS = 30_000;
 
 /** Throttle for upload-progress Dexie writes. A 20MB upload over a slow
  *  link produces hundreds of progress callbacks per second; unthrottled
@@ -983,7 +996,13 @@ export class SyncEngine {
 
     let serverEventId: string;
     if (roomCrypto?.canBeEncrypt()) {
-      const encrypted = await roomCrypto.encryptEvent(payload.content);
+      // Bounded: a silently dead crypto worker must surface as a retryable
+      // failure, not an eternal "sending" spinner (see MESSAGE_ENCRYPT_TIMEOUT_MS).
+      const encrypted = await withTimeout(
+        roomCrypto.encryptEvent(payload.content),
+        MESSAGE_ENCRYPT_TIMEOUT_MS,
+        "Message encrypt",
+      );
 
       // Add reply relation if present
       if (payload.replyToEventId) {
@@ -1003,7 +1022,11 @@ export class SyncEngine {
         (encrypted as Record<string, unknown>).no_preview = true;
       }
 
-      serverEventId = await matrixService.sendEncryptedText(op.roomId, encrypted, op.clientId);
+      serverEventId = await withTimeout(
+        matrixService.sendEncryptedText(op.roomId, encrypted, op.clientId),
+        SEND_EVENT_TIMEOUT_MS,
+        "Send event",
+      );
     } else {
       // Defense in depth: refuse to leak plaintext into a private room.
       // UI already blocks the compose via peerKeysOk, but a stale op in
@@ -1031,7 +1054,11 @@ export class SyncEngine {
       if (payload.noPreview) {
         content.no_preview = true;
       }
-      serverEventId = await matrixService.sendEncryptedText(op.roomId, content, op.clientId);
+      serverEventId = await withTimeout(
+        matrixService.sendEncryptedText(op.roomId, content, op.clientId),
+        SEND_EVENT_TIMEOUT_MS,
+        "Send event",
+      );
     }
 
     // Update local message: pending → synced
@@ -1143,7 +1170,7 @@ export class SyncEngine {
 
       const serverEventId = await withTimeout(
         matrixService.sendEncryptedText(op.roomId, content, op.clientId),
-        MEDIA_SEND_EVENT_TIMEOUT_MS,
+        SEND_EVENT_TIMEOUT_MS,
         "Media send event",
       );
 
@@ -1286,7 +1313,11 @@ export class SyncEngine {
 
     let content: Record<string, unknown>;
     if (roomCrypto?.canBeEncrypt()) {
-      const encrypted = (await roomCrypto.encryptEvent(payload.newContent)) as Record<string, unknown>;
+      const encrypted = (await withTimeout(
+        roomCrypto.encryptEvent(payload.newContent),
+        MESSAGE_ENCRYPT_TIMEOUT_MS,
+        "Message encrypt",
+      )) as Record<string, unknown>;
       content = buildEditContent(payload.eventId, payload.newContent, encrypted);
     } else {
       // Defense in depth: a plaintext edit would replace a ciphertext
@@ -1300,7 +1331,11 @@ export class SyncEngine {
 
     // Idempotent edit: use clientId as txnId so an edit is never applied twice
     // if the user has multiple tabs or a flaky connection causes a retry.
-    await matrixService.sendEncryptedText(op.roomId, content, op.clientId);
+    await withTimeout(
+      matrixService.sendEncryptedText(op.roomId, content, op.clientId),
+      SEND_EVENT_TIMEOUT_MS,
+      "Send event",
+    );
   }
 
   private async syncDeleteMessage(op: PendingOperation): Promise<void> {
@@ -1397,15 +1432,27 @@ export class SyncEngine {
     // txnId on both the encrypted and plaintext paths.
     let serverEventId: string;
     if (roomCrypto?.canBeEncrypt()) {
-      const encrypted = await roomCrypto.encryptEvent(transferBody);
-      serverEventId = await matrixService.sendEncryptedText(op.roomId, encrypted, op.clientId);
+      const encrypted = await withTimeout(
+        roomCrypto.encryptEvent(transferBody),
+        MESSAGE_ENCRYPT_TIMEOUT_MS,
+        "Message encrypt",
+      );
+      serverEventId = await withTimeout(
+        matrixService.sendEncryptedText(op.roomId, encrypted, op.clientId),
+        SEND_EVENT_TIMEOUT_MS,
+        "Send event",
+      );
     } else {
       // Defense in depth: transfer bodies carry a txId + recipient address
       // and must never land in the clear inside a private room.
       if (roomCrypto?.requiresEncryption()) {
         throw new Error(`${ENCRYPTION_REQUIRED_NO_KEYS} — syncSendTransfer`);
       }
-      serverEventId = await matrixService.sendText(op.roomId, transferBody, op.clientId);
+      serverEventId = await withTimeout(
+        matrixService.sendText(op.roomId, transferBody, op.clientId),
+        SEND_EVENT_TIMEOUT_MS,
+        "Send event",
+      );
     }
 
     await this.messageRepo.confirmSent(op.clientId, serverEventId, op.roomId);

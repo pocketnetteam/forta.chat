@@ -21,6 +21,27 @@ let worker: Worker | null = null;
 let nextId = 1;
 const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
 
+/** Liveness cap for text encrypt/decrypt requests. The bridge's `send()`
+ *  used to settle ONLY on a worker response, an `onerror`, or an explicit
+ *  terminate — a worker that dies silently (Android WebView: the OS reaps
+ *  the worker process, or a module-worker script never loads without firing
+ *  onerror) swallowed every later postMessage forever. Callers then hung
+ *  with no timeout of their own (the text-send path in SyncEngine had
+ *  none), so the message sat on "sending" for eternity and the room's FIFO
+ *  blocked every later message. On expiry the request rejects with the
+ *  infra prefix so the existing `isWorkerInfraError` main-thread fallbacks
+ *  in matrix-crypto (`_encrypt` / `_decrypt`) fire instead.
+ *  20 s is orders of magnitude above the legitimate cost (pbkdf2 ×1 +
+ *  secp256k1 + AES-SIV is milliseconds) and below SyncEngine's
+ *  MESSAGE_ENCRYPT_TIMEOUT_MS (30 s), so the fallback always wins the race. */
+export const WORKER_REQUEST_TIMEOUT_MS = 20_000;
+
+/** Longer cap for `decryptFile`: PBKDF2 + AES-CBC over a transferred buffer
+ *  can legitimately take a while on low-end devices for large attachments.
+ *  Still finite — a silent worker death must surface as an infra error
+ *  (main-thread fallback in `decryptFile`) instead of an eternal spinner. */
+export const WORKER_FILE_TIMEOUT_MS = 120_000;
+
 /** Set once the worker delivers ANY response — proof the script actually
  *  loaded and ran. Distinguishes a transient crash (keep using workers)
  *  from a script that can never load on this WebView (downgrade support,
@@ -85,8 +106,12 @@ function getWorker(): Worker {
   return worker;
 }
 
-function send<T>(msg: Omit<WorkerRequest, "id">, transfer?: Transferable[]): Promise<T> {
-  return new Promise((resolve, reject) => {
+function send<T>(
+  msg: Omit<WorkerRequest, "id">,
+  transfer?: Transferable[],
+  timeoutMs: number = WORKER_REQUEST_TIMEOUT_MS,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
     // Construct the worker BEFORE registering the pending entry: a throwing
     // constructor (e.g. re-creation after H1 teardown) must not leak a
     // never-settled entry in `pending`, and the rejection carries the infra
@@ -99,9 +124,48 @@ function send<T>(msg: Omit<WorkerRequest, "id">, transfer?: Transferable[]): Pro
       return;
     }
     const id = nextId++;
+    let settled = false;
+    // Liveness timer: a worker that dies silently never answers, so without
+    // this cap the entry below would sit in `pending` forever and every
+    // caller (message encrypt, decrypt, file decrypt) would hang — this is
+    // what pinned message sends on "sending" for eternity (the room FIFO
+    // included) before the caps existed. The rejection carries the
+    // "Worker error" infra prefix so the callers' isWorkerInfraError
+    // fallbacks (main-thread crypto) fire; for the send path this cap must
+    // stay below SyncEngine's MESSAGE_ENCRYPT_TIMEOUT_MS (30 s) so the
+    // fallback wins the race instead of the engine timing out the attempt.
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      pending.delete(id);
+      reject(
+        new Error(`Worker error: ${msg.type} request timed out after ${timeoutMs}ms`),
+      );
+      // A worker that NEVER responded is a load failure on this WebView
+      // (WEE-92 H1): drop it and downgrade the support verdict so later
+      // calls go straight to the main thread instead of each burning a
+      // full timeout. A worker that responded before may merely be busy
+      // with a long file operation — keep it alive; this request falls
+      // back on its own and later requests get their own caps.
+      if (!workerEverResponded) {
+        try { worker?.terminate(); } catch { /* already dead */ }
+        worker = null;
+        workerSupported = false;
+      }
+    }, timeoutMs);
     pending.set(id, {
-      resolve: resolve as (v: unknown) => void,
-      reject,
+      resolve: (v: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(v as T);
+      },
+      reject: (e: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(e);
+      },
     });
     // Transferables (large media buffers) move ownership instead of being
     // structured-cloned — the caller's buffer is detached after this call.
@@ -201,6 +265,7 @@ export function workerDecryptFile(
   return send<ArrayBuffer>(
     { type: "decryptFile", data, secret } as Omit<DecryptFileRequest, "id">,
     [data],
+    WORKER_FILE_TIMEOUT_MS,
   );
 }
 

@@ -90,6 +90,10 @@ export async function connectCdp(adbPath, socketName, localPort = 9333) {
   await send("Runtime.enable");
 
   return {
+    /** Raw CDP command — for domains the helpers don't wrap (Network
+     *  emulation, Console, Log, …). */
+    send,
+
     /** Evaluates `expression` in the page's main world and returns its
      *  value (must be JSON-serializable — `returnByValue: true`). Throws
      *  if the expression itself throws. */

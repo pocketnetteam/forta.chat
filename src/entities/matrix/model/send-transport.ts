@@ -18,7 +18,7 @@ export interface SchedulableEvent {
 }
 
 /** Deadline for one event-send request, until response headers. Shorter than
- *  SyncEngine's MEDIA_SEND_EVENT_TIMEOUT_MS (20 s), so the SDK has already
+ *  SyncEngine's SEND_EVENT_TIMEOUT_MS (20 s), so the SDK has already
  *  marked the event NOT_SENT when SyncEngine retries it. */
 export const SEND_EVENT_NETWORK_TIMEOUT_MS = 15_000;
 
@@ -38,6 +38,20 @@ type PendingEventType = (roomId: string, txnId: string) => string | undefined;
  *  counting a retry: the earlier attempt is bounded by the send deadline or
  *  a server rate limit, and may still succeed. */
 export const SEND_IN_FLIGHT_ERROR = "SendInFlightError";
+
+/** Age at which a SENDING/QUEUED/ENCRYPTING local echo can no longer be a
+ *  live in-flight attempt. The fetch deadline (SEND_EVENT_NETWORK_TIMEOUT_MS)
+ *  bounds the PUT itself, but an echo can still be orphaned in these states —
+ *  a wedged scheduler head behind a rate-limit backoff, an SDK-side
+ *  encryption hang, or an abandoned promise after a WebView sleep/kill.
+ *  Soft-polling such an echo (SendInFlightError) only burns the budget and
+ *  ends in the failed badge while the room FIFO stays blocked, so an echo
+ *  older than this is resent instead — the server dedupes by txnId, so a
+ *  send that did land returns the same event. 60 s is well past the 15 s
+ *  PUT deadline plus a rate-limit hop, and past SyncEngine's first retry
+ *  (≈20 s timeout + backoff), so a legitimately in-flight attempt is never
+ *  duplicated on the first retry. */
+export const STALE_LOCAL_ECHO_MS = 60_000;
 
 export function sendInFlightError(txnId: string, status: string | null): Error {
   const err = new Error(`[matrix] send ${txnId} not retried: earlier attempt is ${status ?? "unknown"}`);

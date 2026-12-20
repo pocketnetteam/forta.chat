@@ -21,8 +21,15 @@ vi.mock("matrix-js-sdk-bastyon/lib/browser-index.js", () => ({
 
 const ROOM_ID = "!room:example";
 
-function priorEvent(status: string | null, id: string) {
-  return { status, getId: () => id };
+function priorEvent(status: string | null, id: string, originTs?: number) {
+  return {
+    status,
+    getId: () => id,
+    // The stale-echo guard reads the raw origin_server_ts the SDK stamps on
+    // local echoes in sendEvent (Date.now() at creation). Omitted → the
+    // guard conservatively treats the attempt as live.
+    ...(originTs !== undefined ? { event: { origin_server_ts: originTs } } : {}),
+  };
 }
 
 function serviceWith(prior?: ReturnType<typeof priorEvent>) {
@@ -74,6 +81,29 @@ describe("MatrixClientService send retry by txnId", () => {
       message: expect.stringContaining("earlier attempt is sending"),
     });
     expect(client.sendEvent).not.toHaveBeenCalled();
+  });
+
+  it("resends an in-flight echo that has gone stale instead of soft-polling", async () => {
+    // The fetch deadline bounds the PUT itself, but an echo orphaned in
+    // SENDING (wedged scheduler head, WebView sleep/kill) must not soft-poll
+    // until the failed badge — it is resent after STALE_LOCAL_ECHO_MS; the
+    // server dedupes by txnId, so a send that did land is not duplicated.
+    const prior = priorEvent("sending", "~!room:example:cli_1", Date.now() - 61_000);
+    const { service, client } = serviceWith(prior);
+
+    await expect(service.sendEncryptedText(ROOM_ID, { body: "x" }, "cli_1")).resolves.toBe("$resent");
+    expect(client.resendEvent).toHaveBeenCalledTimes(1);
+    expect(client.sendEvent).not.toHaveBeenCalled();
+  });
+
+  it("keeps soft-polling an in-flight echo that is still fresh", async () => {
+    const prior = priorEvent("queued", "~!room:example:cli_1", Date.now() - 5_000);
+    const { service, client } = serviceWith(prior);
+
+    await expect(service.sendEncryptedText(ROOM_ID, { body: "x" }, "cli_1")).rejects.toMatchObject({
+      name: "SendInFlightError",
+    });
+    expect(client.resendEvent).not.toHaveBeenCalled();
   });
 
   it("fails as a plain error for a cancelled attempt, so retries still end", async () => {

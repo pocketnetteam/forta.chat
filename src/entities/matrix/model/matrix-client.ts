@@ -25,7 +25,7 @@ import {
   trackSyncStoreWorker,
 } from "./sync-store-worker";
 import { deleteIndexedDb, startSyncStoreWithReset } from "./sync-store-reset";
-import { createSendTimeoutFetch, queueMessagesPerRoom, retryRateLimitOnly, sendInFlightError } from "./send-transport";
+import { createSendTimeoutFetch, queueMessagesPerRoom, retryRateLimitOnly, sendInFlightError, STALE_LOCAL_ECHO_MS } from "./send-transport";
 import {
   pickLiveMatrixHost,
   nextMatrixHost,
@@ -1217,6 +1217,24 @@ export class MatrixClientService {
       || status === sdk.EventStatus.QUEUED
       || status === sdk.EventStatus.ENCRYPTING
     ) {
+      // Stale-echo guard: the fetch deadline bounds the PUT itself, but an
+      // echo can still be orphaned in these states (wedged scheduler head
+      // behind a rate-limit backoff, SDK-side encryption hang, promise
+      // abandoned by a WebView sleep/kill). Soft-polling such an echo would
+      // just burn the budget and end in the failed badge while the room FIFO
+      // stays blocked — so an echo older than STALE_LOCAL_ECHO_MS is resent
+      // instead. The server dedupes by txnId: a send that did land returns
+      // the same event, so a duplicate PUT is harmless. Without a readable
+      // timestamp the attempt is treated as live (conservative).
+      // Local echoes carry their creation time in `event.origin_server_ts`
+      // (the SDK sets it to Date.now() in sendEvent); the fork exposes it
+      // via getTs(), but read the raw field defensively.
+      const rawEvent = (prior as { event?: { origin_server_ts?: number } }).event;
+      const originTs = typeof rawEvent?.origin_server_ts === "number" ? rawEvent.origin_server_ts : 0;
+      if (originTs > 0 && Date.now() - originTs >= STALE_LOCAL_ECHO_MS) {
+        const res = await this.client.resendEvent(prior, this.client.getRoom(roomId));
+        return (res as { event_id: string }).event_id;
+      }
       throw sendInFlightError(txnId!, status);
     }
     // CANCELLED or an unexpected state: a plain failure, so SyncEngine's
