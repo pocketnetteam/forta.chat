@@ -66,7 +66,7 @@ Available on the web at [forta.chat](https://forta.chat), on desktop (Windows / 
 | Routing | Vue Router 4 |
 | Bundler | Vite 5 |
 | Types | TypeScript 5.5 (strict) + `vue-tsc` |
-| Tests | Vitest + `@vue/test-utils` + happy-dom + fake-indexeddb |
+| Tests | Vitest + `@vue/test-utils` + happy-dom + fake-indexeddb; Playwright for browser E2E |
 | Storage | Dexie 4 (IndexedDB) |
 | Chat protocol | `matrix-js-sdk-bastyon` (Matrix fork maintained by Bastyon) |
 | Calls | WebRTC |
@@ -109,7 +109,14 @@ npm run preview     # preview the built bundle
 ```bash
 npm run test        # one-shot
 npm run test:watch  # watch mode
+npm run test:e2e    # browser smoke tests at desktop and mobile Chromium sizes
 ```
+
+For browser E2E, install Chromium once with `npx playwright install chromium`,
+then run `npm run build` before `npm run test:e2e`. See
+[docs/agent/playwright.md](docs/agent/playwright.md) for debugging commands.
+For authenticated UI flows, `npm run test:e2e:auth` opens Chromium for manual
+sign-in and saves a local ignored browser state.
 
 ## Building per platform
 

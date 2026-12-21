@@ -1,5 +1,9 @@
 # Android E2E (Maestro)
 
+For browser UI checks with Playwright, see [docs/agent/playwright.md](../docs/agent/playwright.md).
+The Playwright suite is in `e2e/playwright/` and runs at desktop and mobile
+viewports; it complements the native Android flows below.
+
 Local regression run against a debug APK on an emulator or a real device. It
 covers what unit tests cannot: that the WebView actually boots, the chat opens
 and a message leaves the input.

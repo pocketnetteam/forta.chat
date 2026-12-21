@@ -6,8 +6,10 @@ import Components from "unplugin-vue-components/vite";
 import { defineConfig } from "vite";
 import { manualChunks } from "./scripts/lib/vite-manual-chunks.mjs";
 import { stubRustCrypto } from "./scripts/lib/vite-stub-rust-crypto.mjs";
+import { emitVersionJson, resolveBuildId } from "./scripts/lib/vite-emit-version.mjs";
 
 const VIDEO_JS_ELEMENTS = new Set(["media-i18n", "video-player", "forta-video-skin", "hls-video"]);
+const buildId = resolveBuildId();
 
 export default defineConfig({
   base: "./",
@@ -68,6 +70,8 @@ export default defineConfig({
     // The SDK's Rust crypto (~8.5 MB WASM) is never initialised — keep it out
     // of the build. See scripts/lib/vite-stub-rust-crypto.mjs.
     stubRustCrypto(),
+    // Web deploy fingerprint for the reload banner (see use-web-app-update).
+    emitVersionJson(buildId),
     // Strip `crossorigin` from HTML — breaks Electron's file:// protocol
     {
       name: "strip-crossorigin",
@@ -103,6 +107,7 @@ export default defineConfig({
     "process.env": {},
     "process.browser": true,
     "process.version": JSON.stringify(""),
+    "import.meta.env.VITE_BUILD_ID": JSON.stringify(buildId),
   },
   resolve: {
     alias: {

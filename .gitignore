@@ -3,6 +3,9 @@ node_modules/
 
 # Build output
 dist/
+playwright-report/
+test-results/
+playwright/.auth/
 
 # JoyPixels PNGs copied from emoji-assets on postinstall/build
 public/js/vendor/joypixels/png/
