@@ -1348,6 +1348,11 @@ export class MatrixClientService {
     return this.client.mxcUrlToHttp(mxcUrl) ?? null;
   }
 
+  /** Current homeserver base URL, including any active mirror failover. */
+  getHomeserverUrl(): string {
+    return this.client?.getHomeserverUrl?.() ?? this.baseUrl;
+  }
+
   /** Convert an mxc:// URI to a server-side thumbnail HTTP URL
    *  (`/_matrix/media/.../thumbnail`). The homeserver downscales and
    *  re-encodes, so the feed can show a light preview almost instantly

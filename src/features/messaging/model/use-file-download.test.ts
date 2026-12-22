@@ -78,8 +78,12 @@ vi.mock("@/shared/lib/matrix/functions", () => ({
 const mockMxcToHttp: Mock = vi.fn((mxc: string) =>
   mxc.startsWith("mxc://") ? `https://homeserver.example/_matrix/media/r0/download/${mxc.slice(6)}` : null,
 );
+let mockHomeserverUrl = "https://matrix.pocketnet.app";
 vi.mock("@/entities/matrix", () => ({
-  getMatrixClientService: vi.fn(() => ({ mxcToHttp: mockMxcToHttp })),
+  getMatrixClientService: vi.fn(() => ({
+    mxcToHttp: mockMxcToHttp,
+    getHomeserverUrl: () => mockHomeserverUrl,
+  })),
 }));
 
 // --- Bug report & i18n mocks (called on download errors) ---
@@ -137,6 +141,7 @@ describe("useFileDownload", () => {
     mockIsNative = false;
     mockIsElectron = false;
     mockIsAndroid = false;
+    mockHomeserverUrl = "https://matrix.pocketnet.app";
     vi.clearAllMocks();
     revokeAllFileUrls();
     // Reset window.electronAPI
@@ -967,6 +972,48 @@ describe("useFileDownload", () => {
       scope.stop();
     });
 
+    it("downloads primary media URLs from the active Matrix mirror first", async () => {
+      mockHomeserverUrl = "https://matrix.2.pocketnet.app";
+      mockMxcToHttp.mockReturnValue(
+        "https://matrix.pocketnet.app/_matrix/media/v3/download/matrix.pocketnet.app/bjgQBWvQaKWhvutFqVXHDeDi",
+      );
+      (global.fetch as Mock).mockResolvedValue({
+        ok: true,
+        status: 200,
+        blob: () => Promise.resolve(new Blob([new Uint8Array([1, 2, 3])])),
+      });
+
+      const scope = effectScope();
+      await scope.run(async () => {
+        const { download } = useFileDownload();
+        const message = {
+          id: "$evt_mirror_media",
+          _key: "client_mirror_media",
+          roomId: "!room:server",
+          senderId: "@u:server",
+          content: "photo.jpg",
+          timestamp: Date.now(),
+          status: "sent",
+          type: "image",
+          fileInfo: {
+            name: "photo.jpg",
+            type: "image/jpeg",
+            size: 1024,
+            url: "mxc://matrix.pocketnet.app/bjgQBWvQaKWhvutFqVXHDeDi",
+          },
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        } as any;
+
+        await download(message);
+
+        const [firstUrl] = (global.fetch as Mock).mock.calls[0];
+        expect(firstUrl).toBe(
+          "https://matrix.2.pocketnet.app/_matrix/media/v3/download/matrix.pocketnet.app/bjgQBWvQaKWhvutFqVXHDeDi",
+        );
+      });
+      scope.stop();
+    });
+
     it("does NOT call mxcToHttp for http/https URLs (already resolved)", async () => {
       (global.fetch as Mock).mockResolvedValue({
         ok: true,
@@ -1452,14 +1499,18 @@ describe("useFileDownload", () => {
   // URL. These cover the host-selection + URL-rewrite primitives that let the
   // download retry loop alternate primary↔mirror.
   describe("media-server mirror fallback (WEE-90 H2)", () => {
-    it("alternates primary↔mirror across retry attempts", () => {
-      // attempt 0 = primary; odd attempts hit the mirror; even attempts the
-      // primary — so a transient primary blip still recovers while a hard
-      // block is bypassed on the very next try.
+    it("starts with the active host and alternates to its peer across retries", () => {
+      // On primary sessions, a transient primary blip is retried against the
+      // mirror and then primary again.
       expect(mediaHostForAttempt(0)).toBe("matrix.pocketnet.app");
       expect(mediaHostForAttempt(1)).toBe("matrix.2.pocketnet.app");
       expect(mediaHostForAttempt(2)).toBe("matrix.pocketnet.app");
       expect(mediaHostForAttempt(3)).toBe("matrix.2.pocketnet.app");
+
+      // When Matrix sync is already using the mirror, downloads must start
+      // there instead of trying the known-unavailable primary first.
+      expect(mediaHostForAttempt(0, "matrix.2.pocketnet.app")).toBe("matrix.2.pocketnet.app");
+      expect(mediaHostForAttempt(1, "matrix.2.pocketnet.app")).toBe("matrix.pocketnet.app");
     });
 
     it("rewrites the primary homeserver host to the mirror", () => {
