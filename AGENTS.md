@@ -17,7 +17,7 @@ Constraints:
 
 ## Stack
 
-Vue 3 (Composition API) + Pinia + TypeScript (strict) + Vite + Vitest + Tailwind. Capacitor 8 for Android/iOS, Electron 40 for desktop. Matrix SDK `matrix-js-sdk-bastyon`; Dexie (IndexedDB) for local-first storage; WebRTC for calls. Node.js 22+, JDK 21 for Gradle, Xcode 16+ for iOS.
+Vue 3 (Composition API) + Pinia + TypeScript (strict) + Vite + Vitest + Playwright (web E2E) + Tailwind. Capacitor 8 for Android/iOS, Electron 40 for desktop. Matrix SDK `matrix-js-sdk-bastyon`; Dexie (IndexedDB) for local-first storage; WebRTC for calls. Node.js 22+, JDK 21 for Gradle, Xcode 16+ for iOS.
 
 Versions, plugins, config files, platform requirements: [docs/agent/stack.md](docs/agent/stack.md).
 
@@ -42,6 +42,7 @@ Layers, data flow, key abstractions, cross-cutting concerns: [docs/agent/archite
 
 ## Conventions
 
+- Do not use the Computer Use skill or tool (including CUA) to operate browsers, desktop apps, or mobile apps. Use repository tools, CLI, or service APIs/connectors instead. The documented Playwright and Maestro test suites remain available for automated E2E verification.
 - `<script setup lang="ts">` everywhere; composables are `use-*.ts` modules; no `any` in application code; `@/` aliases instead of cross-module relative imports.
 - Naming: components `PascalCase`, composables/files `kebab-case`, booleans `is/has/should/can`, handlers `handle*`/`on*`, constants `UPPER_SNAKE_CASE`.
 - Tailwind utilities and CSS design tokens; no ad-hoc CSS.
@@ -49,6 +50,7 @@ Layers, data flow, key abstractions, cross-cutting concerns: [docs/agent/archite
 - Tests: `*.test.ts`, placed next to the source or in an adjacent `__tests__/` folder (both patterns are in use). Target 200-400 lines per file, split at 800.
 - Mini-projects: create a roadmap in `docs/plans/` and a discoverable `next-step-<mini-project-name>` skill; keep the roadmap and plan index current as stages land.
 - Tests run in Node by default; a file that needs a DOM starts with `// @vitest-environment happy-dom`. While iterating run single files (`npx vitest run <file>`); run the full suite in the background or with a 10-minute timeout, never two at once (details in conventions.md, "Tests").
+- Browser UI E2E uses Playwright (`npm run test:e2e`) in desktop and mobile Chromium; setup, scope, and debugging: [docs/agent/playwright.md](docs/agent/playwright.md). Native Android E2E remains Maestro (`e2e/README.md`).
 - No ESLint/Prettier in the repo; `vue-tsc` is the type gate.
 
 Full list with examples and the quality checklist: [docs/agent/conventions.md](docs/agent/conventions.md).
@@ -84,5 +86,5 @@ Do not commit until all checks pass. There is no separate `lint` script.
 - Builds: [docs/android-local-build.md](docs/android-local-build.md), [docs/ios-local-build.md](docs/ios-local-build.md), [docs/vite-cold-start-optimization.md](docs/vite-cold-start-optimization.md)
 - Calls: [docs/webrtc-architecture.md](docs/webrtc-architecture.md), [docs/webrtc-calls-troubleshooting.md](docs/webrtc-calls-troubleshooting.md), [docs/webrtc-logs-analysis.md](docs/webrtc-logs-analysis.md), [docs/webrtc-solution-proposal.md](docs/webrtc-solution-proposal.md), [docs/call-bug-reproduction-matrix.md](docs/call-bug-reproduction-matrix.md), [docs/call-fix-checklist.md](docs/call-fix-checklist.md), [docs/call-bugs-needing-you.md](docs/call-bugs-needing-you.md)
 - Product and audits: [docs/ux-specification.md](docs/ux-specification.md), [docs/bastyon-chat-vs-forta-audit.md](docs/bastyon-chat-vs-forta-audit.md), [docs/emoji.md](docs/emoji.md), [docs/how-to-get-private-key.md](docs/how-to-get-private-key.md)
-- Verification: [docs/manual-verification.md](docs/manual-verification.md) (open checks, grouped by area; checked ones go to [docs/manual-verification-archive.md](docs/manual-verification-archive.md)); Android E2E (Maestro): [e2e/README.md](e2e/README.md)
+- Verification: [docs/manual-verification.md](docs/manual-verification.md) (open checks, grouped by area; checked ones go to [docs/manual-verification-archive.md](docs/manual-verification-archive.md)); browser UI E2E: [docs/agent/playwright.md](docs/agent/playwright.md); Android E2E (Maestro): [e2e/README.md](e2e/README.md)
 - Plans: `docs/plans/`, status of each in [docs/plans/README.md](docs/plans/README.md) — update it when a plan's stage lands

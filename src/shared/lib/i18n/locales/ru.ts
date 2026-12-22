@@ -1132,6 +1132,9 @@ export const ru: Record<TranslationKey, string> = {
   "appBanner.subtitle": "Скачайте приложение для лучшего опыта",
   "appBanner.download": "Скачать",
   "appBanner.close": "Закрыть",
+  "webUpdate.title": "Вышло обновление",
+  "webUpdate.hint": "Перезагрузите страницу, чтобы продолжить",
+  "webUpdate.reload": "Перезагрузить",
 
   // ── Language names ──
   "locale.en": "English",

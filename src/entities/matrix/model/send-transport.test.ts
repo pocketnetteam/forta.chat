@@ -72,6 +72,23 @@ describe("createSendTimeoutFetch", () => {
     expect(signal?.aborted).toBe(true);
   });
 
+  it("aborts a stalled group state response body after headers", async () => {
+    vi.useFakeTimers();
+    const url = SEND_URL.replace("/send/m.room.message/cli_1", "/state/m.room.encryption/pcrypto.sender.group");
+    const base = vi.fn(async (_resource: RequestInfo | URL, init?: RequestInit) =>
+      new Response(new ReadableStream({
+        start(controller) {
+          init?.signal?.addEventListener("abort", () => controller.error(new Error("aborted")));
+        },
+      })),
+    );
+    const request = createSendTimeoutFetch(base, 1000)(url, { method: "PUT" });
+    const check = expect(request).rejects.toThrow("timed out");
+    await vi.advanceTimersByTimeAsync(1000);
+    await check;
+    expect(base.mock.calls[0][1]?.signal?.aborted).toBe(true);
+  });
+
   it("does not time out an answered send", async () => {
     vi.useFakeTimers();
     const response = new Response("{}", { status: 200 });

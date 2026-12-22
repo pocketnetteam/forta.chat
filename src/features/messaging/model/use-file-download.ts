@@ -554,25 +554,34 @@ export function resolveMediaUrl(url: string): string | null {
  *  Mirrors bastyon-chat's `[].concat([baseUrl], mirrors)` in `pingServers`. */
 const MEDIA_HOSTS = [MATRIX_SERVER, ...MATRIX_MIRRORS];
 
-/** Pick the media host for a given retry attempt, alternating
- *  primary↔mirror(s) so a throttled/blocked primary media-repo gets bypassed
- *  on the next try while a transient primary blip can still recover (WEE-90 H2).
- *  attempt 0 → primary, 1 → mirror[0], 2 → primary, 3 → mirror[0]… */
-export function mediaHostForAttempt(attempt: number): string {
-  const idx = ((attempt % MEDIA_HOSTS.length) + MEDIA_HOSTS.length) % MEDIA_HOSTS.length;
-  return MEDIA_HOSTS[idx];
+/** Pick the current homeserver first, then alternate to its configured peer.
+ *  This matters when the Matrix client already failed over to a mirror: an
+ *  mxc URL may still resolve to the primary hostname, which could be blocked. */
+export function mediaHostForAttempt(attempt: number, activeHost = MATRIX_SERVER): string {
+  const activeIndex = MEDIA_HOSTS.indexOf(activeHost);
+  const startIndex = activeIndex < 0 ? 0 : activeIndex;
+  const offset = ((attempt % MEDIA_HOSTS.length) + MEDIA_HOSTS.length) % MEDIA_HOSTS.length;
+  return MEDIA_HOSTS[(startIndex + offset) % MEDIA_HOSTS.length];
 }
 
-/** Rewrite a resolved media URL's host to `host`. Only our own primary
- *  homeserver host is ever rewritten — external/CDN hosts and anything that
- *  isn't a parseable absolute URL (e.g. `blob:`/`data:` left untouched by
- *  resolveMediaUrl) pass through unchanged so we never point a foreign URL at
- *  a Pocketnet mirror. */
+/** Read the host currently serving the Matrix client; fall back to the default
+ *  primary before initialization or if a custom client URL is in use. */
+function activeMediaHost(): string {
+  try {
+    const host = new URL(getMatrixClientService().getHomeserverUrl()).hostname;
+    return MEDIA_HOSTS.includes(host) ? host : MATRIX_SERVER;
+  } catch {
+    return MATRIX_SERVER;
+  }
+}
+
+/** Alternate between configured media hosts without redirecting foreign URLs. */
 export function rewriteMediaHost(url: string, host: string): string {
-  if (host === MATRIX_SERVER) return url;
+  if (!MEDIA_HOSTS.includes(host)) return url;
   try {
     const u = new URL(url);
-    if (u.hostname !== MATRIX_SERVER) return url;
+    if (u.protocol !== "https:" && u.protocol !== "http:") return url;
+    if (u.hostname === host || !MEDIA_HOSTS.includes(u.hostname)) return url;
     u.hostname = host;
     return u.toString();
   } catch {
@@ -678,10 +687,9 @@ async function downloadAndDecrypt(
         // This is terminal: the retry budget will hit the same null every time.
         throw new MediaUnavailableError(fileInfo.url);
       }
-      // Alternate primary↔mirror across attempts so a blocked/throttled primary
-      // media-repo is bypassed on retry (WEE-90 H2). No-op for the first attempt
-      // and for non-primary hosts.
-      const hostUrl = rewriteMediaHost(resolvedUrl, mediaHostForAttempt(attempt));
+      // Start on the active Matrix homeserver, even if mxcToHttp returned the
+      // primary hostname. Then alternate hosts on retries for recovery.
+      const hostUrl = rewriteMediaHost(resolvedUrl, mediaHostForAttempt(attempt, activeMediaHost()));
       const fetchUrl = appendCacheBust(hostUrl, attempt);
       const reportDownload = (p: TransferProgress) => onProgress?.("download", p);
       onProgress?.("download", null);
