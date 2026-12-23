@@ -239,6 +239,68 @@
        либо доходит, либо красный retry — очередь комнаты не клинит навсегда.
 - Статус: ☐ не проверено
 
+### Отправка текста не зависает навсегда: мёртвый crypto-воркер, лимиты фаз, stale-echo
+- Коммит: (коммит с liveness-таймаутами в `src/shared/lib/crypto-worker/bridge.ts`,
+  `MESSAGE_ENCRYPT_TIMEOUT_MS`/`SEND_EVENT_TIMEOUT_MS` в `sync-engine.ts`,
+  `STALE_LOCAL_ECHO_MS` в `send-transport.ts`/`matrix-client.ts`)
+- Почему нужен человек: unit-тесты мокают hung `encryptEvent`/`sendEncryptedText` и проверяют,
+  что зависимость ограничена и заканчивается failed badge с разблокировкой очереди комнаты;
+  но молчаливая смерть воркера в реальном WebView (ОС отбирает процесс воркера под
+  нехваткой памяти, module-worker скрипт не грузится без onerror) и переживание убийства
+  процесса на воспроизводятся только на аппарате.
+- На чём: реальный Android-аппарат (особенно Android 7–9 со старым WebView), Electron.
+- Шаги:
+  1. Холодный старт, открыть 1:1 чат, отправить несколько текстов подряд.
+     - **Ожидается:** все сообщения уходят (✓); в console нет `Worker error: ... timed out`
+       (воркер жив — fallback не срабатывает без причины, лишней задержки от таймаута нет).
+  2. Во время отправки включить режим полёта на ~40 с и выключить.
+     - **Ожидается:** сообщение не висит «отправляется» дольше ~2–3 мин: либо доходит, либо
+       появляется красный retry; следующее сообщение в этом же чате после возврата сети
+       не клинит за первым (FIFO комнаты разблокирован failed badge'ем).
+  3. Отправить сообщение и сразу свернуть приложение на 10+ мин (или разорвать
+    «Не сохранять действия» в параметрах разработчика), вернуться, отправить сообщение.
+     - **Ожидается:** сообщение уходит; если WebView убил crypto-воркер — отправка всё равно
+       работает (main-thread fallback в `_encrypt`), вечного спиннера нет.
+  4. Отправить сообщение и сразу убить процесс приложения (force stop), открыть заново.
+     - **Ожидается:** зависшее сообщение подхватывается очередью: уходит (stale-echo
+       persend по txnId, дубликат сервер отклонит) либо показывает retry; очередь комнаты
+       не блокируется эхом прошлой сессии в статусе SENDING/QUEUED.
+- Автопроверка (20.12.2026, P80 / Android 13, WebView 159; CDP-скрипты
+  `scripts/device-e2e/verify-send-device.mjs`, `verify-send-network-hang.mjs`,
+  `verify-send-process-kill.mjs`): шаг 1 ✓ (synced за 1.2 с, без worker-fallback);
+  шаг 2 ✓ через CDP-эмуляцию задержки 20 с — дедлайн 15 с сработал на устройстве,
+  SyncEngine ретраил, после восстановления сети оба сообщения доставлены, FIFO
+  сохранён;
+  шаг 4 ✓ (force-stop во время отправки → сообщение восстановлено в synced
+  с настоящим eventId). Шаг 3 — только вручную.
+- Реальный обрыв радио (20.12.2026, P80; скрипт
+  `scripts/device-e2e/verify-send-radio-drop.mjs`): вместо CDP-эмуляции настоящее
+  отключение Wi-Fi-радиомодуля `svc wifi disable` через 5 с после отправки
+  (реальный обрыв TCP, ~40 с офлайна). VERDICT: pass, два запуска совпали —
+  сообщение доставлено через ~8 с после возврата Wi-Fi с настоящим eventId,
+  следующее сообщение за 11.3 с (FIFO не клинил), в logcat 5 backoff-ретраев
+  во время офлайна. Дедлайн 15 с при реальном обрыве не срабатывает и не нужен:
+  fetch падает быстро, а не висит (виснет half-open socket — это проверяет
+  verify-send-network-hang.mjs). Полный Wi‑Fi↔LTE handover на P80 невыполним —
+  SIM отсутствует (`gsm.sim.state=ABSENT`); этот частный случай остаётся за
+  человеком (нужен аппарат с SIM).
+- Автопроверка шага 3 (20.12.2026, P80 / Android 13, WebView 159; скрипт
+  `scripts/device-e2e/verify-send-worker-death.mjs`): молчаливая смерть воркера
+  смоделирована точно в той точке, где её видит bridge — CDP-стаб подменяет
+  только `crypto.worker` на объект, который принимает `postMessage`, но никогда
+  не отвечает и не стреляет `onerror` (как при отъеме процесса воркера ОС);
+  kill-switch включается после первой успешной отправки. Результат: A (воркер
+  жив) — synced за 2.5 с; B (воркер молчит) — 20-секундный liveness-таймаут
+  сработал на устройстве, `[pcrypto] crypto worker unavailable, encrypting on
+  main thread`, сообщение доставлено за 58.8 с с настоящим eventId (`$PTcJ0B0I…`
+  — сервер принял main-thread шифрование); C (второе сообщение при мёртвом
+  воркере) — synced за 24.4 с, FIFO комнаты не клинил. Вечного спиннера нет,
+  все 3 таймаута и 3 fallback'а зафиксированы в logcat.
+- Статус: ◐ частично (шаги 1, 2, 3, 4 и реальный обрыв радиомодуля во время
+  отправки — автопроверка на устройстве, 20.12.2026; остаются за человеком:
+  полный Wi‑Fi↔LTE handover (в тестовом P80 нет SIM), старые WebView
+  (Android 7–9 — нет устройства), Electron (на десктопе не залогинен))
+
 ### Каналы из кэша появляются вместе с чатами, а не после подключения Matrix
 - Коммит: (коммит с `hydrateFromCachedDb` в `src/entities/channel/model/channel-store.ts`
   и `src/app/model/reveal-app.ts`)
@@ -1359,6 +1421,22 @@
 есть и не-звонковые фиксы той же ветки (iOS Tor-загрузки, пуши iOS, баннер «Непрочитанные») —
 их проверяет тот же разработчик вместе со своей веткой.
 
+### Android focus denial and microphone handoff after an uncertain close
+
+- Change: see `git log -1 -- android/app/src/main/java/com/forta/chat/plugins/calls/FocusRequestRetry.kt`.
+- On two QA devices, interrupt a native call and deny audio focus. Check bounded retries and the failure message. Mute before a delayed grant. Verify silence at the receiver until explicit unmute.
+- With a debug build simulating failure of both peer close and sender detachment, redial immediately. Check that the old peer hears nothing and only the active peer receives speech. Repeat while muted and during focus loss.
+- On WebView, interrupt the active input during a network change and verify recovery once connected. Repeat while muted.
+- Status: ☐ Real interruptions, OS focus denial and two-device speech still need verification.
+
+### Ended microphone and manual mute during recapture
+
+- Change: see `git log -1 -- src/features/video-calls/model/microphone-recapture.ts`.
+- Devices: two QA peers, real Safari, Android WebView and iOS WKWebView with removable audio input.
+- Interrupt an active microphone so its track ends. Verify speech returns from the same device, or mute is shown if capture fails. Retry explicitly after granting permission.
+- Mute before interruption and while permission is pending. Switch cameras and return from background. Verify silence at the receiver until explicit unmute. Hang up during capture and verify the input indicator closes.
+- Status: ☐ Hardware interruptions, real permissions, system controls and speech need verification.
+
 ### Microphone recovery with a physical headset during a video upgrade
 
 - Change: the microphone recovery fix in this commit.
@@ -1374,6 +1452,17 @@
 - Mute from the Android call screen, return to Forta and verify the microphone button still shows muted. Unmute in Forta, reopen the Android call screen, and check its button and the audio at the receiver. Repeat in the opposite order.
 - While explicitly muted, interrupt and restore Android audio focus. The receiver should stay silent until the user unmutes. End the call and reconnect to verify the new call owns its microphone.
 - Status: ☐ Device-specific audio-focus interruption and recovery need manual verification.
+
+### Android возвращает звук после смены сети и прерывания звонка
+- Коммит: правка восстановления микрофона Android в этом изменении.
+- Почему нужен человек: только на реальном аппарате можно проверить возврат аудиофокуса конкретной прошивкой и слышимость у собеседника.
+- На чём: Android с Wi-Fi и мобильным интернетом, второй аппарат с тестовой учётной записью.
+- Шаги:
+  1. Начать голосовой звонок с нативным WebRTC. Переключиться с Wi-Fi на мобильную сеть, дождаться восстановления соединения, продолжая говорить. Собеседник снова слышит голос без нажатия кнопки микрофона, таймер продолжается.
+  2. Повторить с приложением в фоне. Во время разговора прервать звук будильником и вернуться на экран звонка. После возврата аудиофокуса проверить звук в обе стороны.
+  3. Повторить с микрофоном, выключенным вручную. До явного включения собеседник слышит тишину. Если включить микрофон во время прерывания, голос должен появиться только после возврата аудиофокуса. Проверить обе кнопки микрофона в приложении и на экране Android.
+  4. Завершить звонок и сразу перезвонить. Проверить слышимость и управление микрофоном. Повторить смену сети с движком WebView, в том числе при демонстрации экрана со звуком, если она доступна.
+- Статус: ☐ не проверено на двух устройствах.
 
 ### VoIP-pusher iOS регистрируется под app_id своей среды APNs
 - Коммит: (коммит с `ApsEnvironment` в `VoIPPushCoordinator.swift`)

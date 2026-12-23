@@ -21,7 +21,7 @@ import { cleanupRemoteFeedListener, mapSDKState, updateFeeds } from "./call-feed
 import { DIAGNOSTICS_WARNING_KEYS } from "./call-tor-facts";
 import { bindWebMicrophone } from "./android-web-microphone";
 import { syncAndroidMicrophone } from "./android-microphone";
-import { applySavedDevicesExact, getClient } from "./call-media";
+import { applySavedDevicesExact, getClient, watchMicrophone, unwatchMicrophone } from "./call-media";
 import { clearConnectingWatchdog, clearIncomingTimeout } from "./call-timers";
 
 /** Stored handler refs so we can remove them with call.off() */
@@ -65,6 +65,7 @@ export function unwireCallEvents() {
   }
   cleanupRemoteFeedListener();
   if (!boundHandlers) return;
+  unwatchMicrophone(boundHandlers.call);
   // Session 31: release the dedup slot so a future invite with the same
   // callId (e.g. caller re-invited after the original was rejected) is
   // routed normally instead of being silently dropped.
@@ -113,6 +114,7 @@ export function unwireCallEvents() {
  * hangup) is safe.
  */
 export function releaseLocalMedia(call: MatrixCall): void {
+  unwatchMicrophone(call);
   for (const stream of [call.localUsermediaStream, call.localScreensharingStream]) {
     try {
       stream?.getTracks().forEach((track) => track.stop());
@@ -229,16 +231,20 @@ export function wireCallEvents(call: MatrixCall, direction: "outgoing" | "incomi
       clearConnectingWatchdog();
     }
 
-    if (status === CallStatus.connected && connectedOnce) {
+    if (status === CallStatus.connected) {
+      watchMicrophone(call);
       stopAllSounds();
-      updateFeeds(call);
-    } else if (status === CallStatus.connected) {
-      connectedOnce = true;
-      stopAllSounds();
-      clearIncomingTimeout();
-      callStore.startTimer();
+      // ICE can recover on the same peer without a new feed or an app resume.
+      // A native read retries a pending focus change. WebView may now have a live sender.
       void syncAndroidMicrophone(call);
       bindWebMicrophone(call);
+      if (connectedOnce) {
+        updateFeeds(call);
+        return;
+      }
+      connectedOnce = true;
+      clearIncomingTimeout();
+      callStore.startTimer();
       if (callStore.activeCall) {
         callStore.setActiveCall({
           ...callStore.activeCall,
@@ -306,6 +312,7 @@ export function wireCallEvents(call: MatrixCall, direction: "outgoing" | "incomi
       if (owner === call) noteOutgoingMicrophone(call, stream);
     } : undefined;
   const onFeeds = (() => {
+    watchMicrophone(call);
     updateFeeds(call);
     bindWebMicrophone(call);
   }) as CallEventHandlerMap[CallEvent.FeedsChanged];

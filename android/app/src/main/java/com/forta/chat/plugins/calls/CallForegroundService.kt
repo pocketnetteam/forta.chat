@@ -13,9 +13,12 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Binder
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.forta.chat.R
 import com.forta.chat.plugins.locale.LocaleHelper
@@ -195,6 +198,14 @@ class CallForegroundService : Service() {
         fun reRequestAudioFocus(context: Context) {
             instance?.requestAudioFocus()
                 ?: Log.w("WebRTCAudio", "reRequestAudioFocus: service not running")
+        }
+
+        /** Main thread. The user may already have muted again while the command was in flight. */
+        fun retryMicrophoneFocus(owner: String) {
+            val service = instance ?: return
+            if (!service.ownsAudioFocusRequest(owner) || WebRTCPlugin.manager?.microphone?.needsFocus(owner) != true) return
+            runCatching { service.requestAudioFocus() }
+                .onFailure { Log.w(TAG, "Could not regain audio focus for microphone", it) }
         }
 
         /**
@@ -710,9 +721,24 @@ class CallForegroundService : Service() {
     // -----------------------------------------------------------------------
 
     // D-09: Full audio focus change listener with duck/mute/restore
+    private val focusHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val focusRetry = FocusRequestRetry(
+        schedule = { task, delay -> focusHandler.postDelayed(task, delay) },
+        needed = { owner ->
+            ownsAudioFocusRequest(owner) && WebRTCPlugin.manager?.microphone?.needsFocus(owner) == true
+        },
+        onException = { Log.w(TAG, "Audio focus request failed", it) },
+        exhausted = {
+            Log.e(TAG, "Microphone still interrupted after audio focus retries")
+            Toast.makeText(this, R.string.call_microphone_control_failed, Toast.LENGTH_SHORT).show()
+        },
+    )
     private var audioFocusChangeListener = focusListenerFor("")
+    private fun ownsAudioFocusRequest(owner: String) =
+        hasStarted && instance === this && callId == owner && !isStartStale(owner)
+
     private fun focusListenerFor(owner: String) = AudioManager.OnAudioFocusChangeListener { focusChange ->
-        if (!hasStarted || instance !== this || callId != owner || isStartStale(owner)) return@OnAudioFocusChangeListener
+        if (!ownsAudioFocusRequest(owner)) return@OnAudioFocusChangeListener
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                 // D-09: Lower volume to ~30%
@@ -767,6 +793,7 @@ class CallForegroundService : Service() {
      * mute the user chose survives focus coming back.
      */
     private fun releaseFocusLossMute(reason: String) {
+        focusRetry.cancel()
         if (!focusLossMute.release()) return
         Log.d("WebRTCAudio", "Unmuting the mic a focus loss muted: $reason")
         WebRTCPlugin.manager?.setMicrophoneFocus(callId, false)
@@ -774,6 +801,19 @@ class CallForegroundService : Service() {
 
     private fun requestAudioFocus() {
         val am = audioManager ?: return
+        val owner = callId
+        focusRetry.start(owner) {
+            val result = requestCallAudioFocus(am)
+            Log.d("WebRTCAudio", "Audio focus requested (GAIN), result=$result")
+            // An immediate grant can replace the old request without a GAIN callback.
+            if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED && ownsAudioFocusRequest(owner)) {
+                releaseFocusLossMute("audio focus granted immediately")
+            }
+            result
+        }
+    }
+
+    private fun requestCallAudioFocus(am: AudioManager): Int {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             // AudioFocusRequest is Android 8+; Android 7 takes the stream form.
             @Suppress("DEPRECATION")
@@ -785,8 +825,7 @@ class CallForegroundService : Service() {
                 AudioManager.AUDIOFOCUS_GAIN,
             )
             legacyFocusHeld = true
-            Log.d("WebRTCAudio", "Audio focus requested (GAIN, legacy), result=$result")
-            return
+            return result
         }
 
         // Release the previous request before building another one. This is not
@@ -814,11 +853,11 @@ class CallForegroundService : Service() {
             .setOnAudioFocusChangeListener(audioFocusChangeListener)
             .build()
 
-        val result = am.requestAudioFocus(audioFocusRequest!!)
-        Log.d("WebRTCAudio", "Audio focus requested (GAIN), result=$result")
+        return am.requestAudioFocus(audioFocusRequest!!)
     }
 
     private fun abandonAudioFocus() {
+        focusRetry.cancel()
         // Reached from onDestroy and onTaskRemoved, where a throw propagates
         // into the Service lifecycle callback and takes the process with it —
         // and both of those run precisely when the call is already going wrong.

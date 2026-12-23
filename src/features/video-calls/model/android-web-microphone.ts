@@ -2,6 +2,7 @@ import { CallEvent, type MatrixCall } from "matrix-js-sdk-bastyon/lib/webrtc/cal
 import { CallFeedEvent } from "matrix-js-sdk-bastyon/lib/webrtc/callFeed";
 import { useCallStore } from "@/entities/call";
 import { NativeWebRTC } from "@/shared/lib/native-webrtc";
+import { confirmedEndedMute, confirmUnmute, muteRequest, recordMute } from "./microphone-recapture";
 import { isAndroid } from "@/shared/lib/platform";
 
 interface Binding {
@@ -22,8 +23,7 @@ function liveSenderTrack(call: MatrixCall) {
   return sender?.track?.readyState === "live" ? sender.track : undefined;
 }
 
-function readMute(call: MatrixCall): boolean | null {
-  const track = liveSenderTrack(call);
+function readMute(call: MatrixCall, track = liveSenderTrack(call)): boolean | null {
   if (!track) return null;
   const muted = !track.enabled;
   return call.isMicrophoneMuted() === muted ? muted : null;
@@ -33,8 +33,13 @@ export function bindWebMicrophone(call: MatrixCall) {
   const peer = call.peerConn;
   if (!isAndroid || !peer || "getUserMediaForCall" in peer || !owns(call, peer)) return;
   if (bindings.get(call)?.peer === peer || !call.localUsermediaFeed) return;
-  const muted = readMute(call);
-  if (muted === null) return;
+  const track = liveSenderTrack(call);
+  const muted = track ? readMute(call, track) : null;
+  if (muted === null) {
+    console.warn("[call-service] WebView microphone binding deferred:", track
+      ? "SDK mute differs from the outgoing track" : "no live microphone sender");
+    return;
+  }
   const binding: Binding = {
     peer,
     ready: NativeWebRTC.bindWebMicrophoneCall({ callId: call.callId, muted }).then(() => true).catch(error => {
@@ -93,7 +98,18 @@ export async function changeWebMicrophone(
 ) {
   const binding = bindings.get(call);
   if (!binding || !owns(call, binding.peer)) {
-    if (requestId === 0) await apply(call, muted);
+    if (requestId !== 0) return;
+    const peer = call.peerConn;
+    // As on a bound peer, a stale SDK mute bit must not turn a tap on a
+    // transmitting microphone into an unmute. A missing sender can still be
+    // reacquired by the SDK on an explicit unmute.
+    const target = isAndroid && liveSenderTrack(call)?.enabled ? true : muted;
+    if (target) recordMute(call);
+    const request = muteRequest(call);
+    if (await apply(call, target) === false && !target) confirmUnmute(call, request);
+    // A local toggle can restore the sender or resolve an SDK/track mismatch
+    // without producing another FeedsChanged event.
+    if (isAndroid && peer && owns(call, peer)) bindWebMicrophone(call);
     return;
   }
   const afterRequestId = lastRequest.get(call) ?? 0;
@@ -101,16 +117,24 @@ export async function changeWebMicrophone(
     if (requestId <= afterRequestId) return;
     lastRequest.set(call, requestId);
   }
+  if (muted) recordMute(call);
+  const request = muteRequest(call);
   const run = async () => {
     if (requestId > 0 && (!await startRequest(call, binding, requestId) || lastRequest.get(call) !== requestId)) return;
     if (!owns(call, binding.peer)) return;
+    if (!muted && request !== muteRequest(call)) return;
     const before = readMute(call);
-    const target = requestId === 0 && before === null ? true : muted;
+    const retry = before === null && confirmedEndedMute(call);
+    const target = requestId === 0 && before === null && !retry ? true : muted;
     let result: boolean | undefined;
+    if (target && !muted) recordMute(call);
     if (before === target) result = before;
-    else if (target || before !== null) result = await applyUntilLocalChange(call, binding, target, apply);
+    else if (target || before !== null || retry) result = await applyUntilLocalChange(call, binding, target, apply);
     if (!owns(call, binding.peer)) return;
-    const actual = readMute(call);
+    // Only the sole, disabled, definitively ended sender can attest to
+    // privacy without a live track. Unknown/mismatched senders stay null.
+    const actual = confirmedEndedMute(call) ? true : readMute(call);
+    if (!target && actual === false && result === false) confirmUnmute(call, request);
     // With no verified privacy the Vue button must still offer mute, just
     // like the native screen. A stale SDK mute bit must never offer unmute.
     useCallStore().audioMuted = actual === true;

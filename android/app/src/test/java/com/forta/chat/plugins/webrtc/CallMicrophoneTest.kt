@@ -5,7 +5,12 @@ import org.junit.Test
 
 class CallMicrophoneTest {
     private class Fixture {
-        val mic = CallMicrophone()
+        val retries = ArrayDeque<Runnable>()
+        val focusRequests = mutableListOf<String>()
+        val mic = CallMicrophone(
+            scheduleRetry = { retries.addLast(it) },
+            requestFocus = { focusRequests += it },
+        )
         var enabled = true
         var refuse = false
         var lie = false
@@ -17,8 +22,10 @@ class CallMicrophoneTest {
         })
         fun attach(call: String, peer: String) {
             mic.addPeer(peer)
-            mic.bind(call, peer)
+            // createPeerConnection attaches existing media before JS can bind the peer.
+            mic.prepareAttach(peer)
             mic.attach(peer)
+            mic.bind(call, peer)
         }
         init {
             mic.open("A")
@@ -51,6 +58,26 @@ class CallMicrophoneTest {
         f.mic.attach("one")
         assertFalse(f.enabled)
         assertTrue(f.mic.read("A").muted)
+    }
+
+    @Test fun explicitUnmuteRequestsMissingFocusButWaitsForConfirmation() {
+        val f = Fixture()
+        f.mic.focus("A", true)
+        f.mic.toggle("A")
+        assertTrue(f.focusRequests.isEmpty())
+        f.mic.toggle("A")
+        assertEquals(listOf("A"), f.focusRequests)
+        assertTrue(f.mic.needsFocus("A"))
+        assertFalse(f.mic.needsFocus("B"))
+        assertFalse(f.enabled)
+        f.mic.set("A", "one", true)
+        assertFalse(f.mic.needsFocus("A"))
+        f.mic.set("A", "one", false)
+        assertEquals(listOf("A", "A"), f.focusRequests)
+        assertFalse(f.enabled)
+        f.mic.focus("A", false)
+        assertTrue(f.enabled)
+        assertFalse(f.mic.needsFocus("A"))
     }
 
     @Test fun focusImmediatelySilencesSharedCaptureAndRestoresOnlyAfterTheOldSenderIsClosed() {
@@ -87,6 +114,81 @@ class CallMicrophoneTest {
         assertThrows(IllegalStateException::class.java) { f.mic.toggle("B") }
     }
 
+    @Test fun cancelledAttach_restoresFocusWithoutWaitingForAnotherRead() {
+        val f = Fixture()
+        f.mic.focus("A", true)
+        f.mic.addPeer("two")
+        f.mic.prepareAttach("two")
+        f.mic.focus("A", false)
+        assertFalse(f.enabled)
+        f.mic.cancelAttach("two")
+        assertTrue(f.enabled)
+        assertTrue(f.retries.isEmpty())
+    }
+
+    @Test fun rejectedFocusRestore_retriesOneWriteAtATimeWithoutAButtonOrResume() {
+        val f = Fixture()
+        f.mic.focus("A", true)
+        f.refuse = true
+        f.mic.focus("A", false)
+        f.mic.focus("A", false)
+        assertEquals(1, f.retries.size)
+        f.retries.removeFirst().run()
+        assertFalse(f.enabled)
+        assertEquals(1, f.retries.size)
+        f.refuse = false
+        f.retries.removeFirst().run()
+        assertTrue(f.enabled)
+        assertTrue(f.retries.isEmpty())
+    }
+
+    @Test fun pendingRestore_respectsANewerMuteOrLossOfOwnership() {
+        for (change in listOf("mute", "focus", "end", "replace", "overlap")) {
+            val f = Fixture()
+            f.mic.focus("A", true)
+            f.lie = true
+            f.mic.focus("A", false)
+            f.lie = false
+            when (change) {
+                "mute" -> f.mic.set("A", "one", true)
+                "focus" -> f.mic.focus("A", true)
+                "end" -> f.mic.end("A")
+                "replace" -> f.mic.open("B")
+                "overlap" -> f.attach("B", "two")
+            }
+            f.retries.removeFirst().run()
+            assertFalse(change, f.enabled)
+            assertTrue(change, f.retries.isEmpty())
+        }
+    }
+
+    @Test fun focusLossRetriesSilencingEvenDuringPeerTurnover() {
+        val f = Fixture()
+        f.attach("B", "two")
+        f.refuse = true
+        f.mic.focus("A", true)
+        f.refuse = false
+        f.retries.removeFirst().run()
+        assertFalse(f.enabled)
+        f.mic.focus("A", false)
+        assertFalse(f.enabled)
+    }
+
+    @Test fun uncertainClose_neverReopensTheSharedTrackButAllowsAFreshCapture() {
+        val f = Fixture()
+        f.attach("B", "two")
+        f.mic.open("B")
+        f.mic.retirePeer("one")
+        f.mic.removePeer("one", released = false)
+        assertFalse(f.enabled)
+        assertThrows(IllegalStateException::class.java) { f.mic.set("B", "two", false) }
+        f.mic.removeTrack()
+        f.track()
+        f.mic.attach("two")
+        assertTrue(f.enabled)
+        assertFalse(f.mic.read("B").muted)
+    }
+
     @Test fun nativeRefusalWrongReadbackAndMissingSenderNeverAcknowledgeMute() {
         val f = Fixture()
         f.refuse = true
@@ -97,5 +199,94 @@ class CallMicrophoneTest {
         assertFalse(f.mic.read("A").muted)
         f.mic.removeTrack()
         assertThrows(IllegalStateException::class.java) { f.mic.read("A") }
+    }
+
+    @Test fun muteWhileReplacingRetiredTrackCannotBeLost() {
+        val f = Fixture()
+        f.attach("A", "other")
+        f.mic.removePeer("other", released = false)
+        assertTrue(f.mic.toggle("A").muted)
+        assertFalse(f.enabled)
+        var fresh = true
+        f.mic.replaceRetired({ fresh }, { fresh = it; true }) { true }
+        assertFalse(fresh)
+    }
+
+    @Test fun replacementIsSilentUntilOwnedAndNeverRevivesTheOldTrack() {
+        for (mode in listOf("active", "muted", "focus", "ended", "lateMute")) {
+            val f = Fixture()
+            if (mode == "muted") f.mic.set("A", "one", true)
+            if (mode == "focus") f.mic.focus("A", true)
+            f.attach("B", "other")
+            f.mic.removePeer("other", released = false)
+            var fresh = true
+            f.mic.replaceRetired({ fresh }, { fresh = it; true }) { peer ->
+                assertEquals("one", peer)
+                assertFalse(f.enabled)
+                assertFalse(fresh)
+                if (mode == "ended") f.mic.end("A")
+                if (mode == "lateMute") f.mic.set("A", "one", true)
+                true
+            }
+            assertEquals(mode, mode == "active", fresh)
+            f.mic.focus("A", false)
+            assertEquals(mode, mode == "active" || mode == "focus", fresh)
+            assertFalse(f.enabled)
+            assertFalse(f.mic.isRetired())
+        }
+    }
+
+    @Test fun failedHandoffNeverEnablesAFreshOrUnconfirmedSender() {
+        for (failure in listOf("old", "new", "sender")) {
+            val f = Fixture()
+            f.attach("B", "other")
+            f.refuse = failure == "old"
+            f.mic.removePeer("other", released = false)
+            var fresh = true
+            var attempted = false
+            assertThrows(IllegalStateException::class.java) {
+                f.mic.replaceRetired({ fresh }, { fresh = it; failure != "new" }) {
+                    attempted = true
+                    false
+                }
+            }
+            assertEquals(failure == "sender", attempted)
+            assertTrue(f.mic.isRetired())
+            f.refuse = false
+            f.mic.replaceRetired({ fresh }, { fresh = it; true }) { true }
+            assertTrue(fresh)
+            assertFalse(f.enabled)
+        }
+    }
+
+    @Test fun samePeerIdReplacementWaitsForBindingAndKeepsManualMute() {
+        for (muted in listOf(false, true)) {
+            val f = Fixture()
+            f.mic.set("A", "one", muted)
+            f.mic.removePeer("one", released = false)
+            var fresh = true
+            f.mic.replaceRetired({ fresh }, { fresh = it; true }) { error("no surviving sender") }
+            assertFalse(fresh)
+            f.mic.addPeer("one")
+            f.mic.attach("one")
+            assertFalse(fresh)
+            f.mic.bind("A", "one")
+            assertEquals(!muted, fresh)
+            assertFalse(f.enabled)
+        }
+    }
+
+    @Test fun interruptedCallCanRetryFocusWhileTheRetiredSenderIsBeingReplaced() {
+        val f = Fixture()
+        f.mic.focus("A", true)
+        f.attach("B", "other")
+        f.mic.removePeer("other", released = false)
+        assertTrue(f.mic.needsFocus("A"))
+        assertFalse(f.mic.needsFocus("B"))
+        f.mic.focus("A", false)
+        assertFalse(f.enabled)
+        var fresh = true
+        f.mic.replaceRetired({ fresh }, { fresh = it; true }) { true }
+        assertTrue(fresh)
     }
 }

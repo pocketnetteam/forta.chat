@@ -1131,6 +1131,9 @@ export const en = {
   "appBanner.subtitle": "Get the app for a better experience",
   "appBanner.download": "Download",
   "appBanner.close": "Close",
+  "webUpdate.title": "Update available",
+  "webUpdate.hint": "Reload the page to continue",
+  "webUpdate.reload": "Reload",
 
   // ── Language names ──
   "locale.en": "English",

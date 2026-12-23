@@ -47,6 +47,7 @@ const salt = "PR7srzZt4EfcNb3s27grgmiG8aB9vYNV82";
 const m = 12;
 /** Part of the group common-key hash (original `usershashVersion`). */
 const USERSHASH_VERSION = 13;
+const COMMON_KEY_PUT_TIMEOUT_MS = 15_000;
 /** Original getCommonKey: f.pretry(check, 50, 5000). */
 const COMMON_KEY_POLL_MS = 50;
 const COMMON_KEY_WAIT_MS = 5000;
@@ -373,6 +374,7 @@ export class Pcrypto {
     // getCommonKey: in-flight waits and recent misses, per state key.
     const commonKeyWaits: Record<string, Promise<void>> = {};
     const commonKeyMisses: Record<string, number> = {};
+    const publications = new Map<string, ReturnType<PcryptoRoomInstance["sendCommonKey"]>>();
 
     // ---- getusersbytime — EXACT match of original lines 294-307 ----
     function getusersbytime(time: number): { id: string; life: { start: number; end?: number }[] }[] {
@@ -863,6 +865,39 @@ export class Pcrypto {
     }
 
     // ---- Room interface ----
+    // A timed-out PUT can still commit. Retry its exact encrypted payload
+    // until the room confirms state, without retaining the plaintext secret.
+    const candidates = new Map<string, { version: number; hash: string; keys: string; block: number }>();
+    async function preparePublication(stateKey: string, me: string, hash: string) {
+      const prepared = candidates.get(stateKey);
+      if (prepared) return prepared;
+      const secret = await pcrypto.pcryptoFile.randomKey();
+      const encrypted = await room.encryptKey(secret);
+
+      const exportContent = {
+        version: version,
+        hash,
+        keys: encrypted.keys,
+        block: encrypted.block,
+      };
+
+      // Self-check before publishing: the key we are about to put into room
+      // state must decrypt back for us — otherwise nobody gets a key that
+      // cannot be read.
+      await room.decryptKey({
+        type: "m.room.encryption",
+        sender: me,
+        origin_server_ts: Date.now(),
+        content: { ...exportContent },
+      });
+
+      if (usershash() !== hash || pcrypto.user?.userinfo?.id !== me) {
+        throw new Error("Group participants changed during key preparation");
+      }
+      candidates.set(stateKey, exportContent);
+      return exportContent;
+    }
+
     const room: PcryptoRoomInstance = {
       requiresEncryption(): boolean {
         // Private (non-public) rooms mandate encryption. Public rooms are
@@ -1228,7 +1263,13 @@ export class Pcrypto {
 
       // ---- getOrCreateCommonKey — match of original lines 910-935 ----
       async getOrCreateCommonKey(): Promise<{ key: string; hash: string; block: number }> {
-        const ce = getCommonKeyEvent();
+        const sender = pcrypto.user?.userinfo?.id;
+        const hash = usershash();
+        const stateKey = "pcrypto." + sender + "." + hash;
+        const pending = publications.get(stateKey);
+        if (pending) return pending;
+        const ce = getCommonKeyEvent(sender, hash);
+        if (ce) candidates.delete(stateKey);
 
         if (ce) {
           const evt = ce.event;
@@ -1241,8 +1282,13 @@ export class Pcrypto {
           };
         }
 
-        // Need to create a new common key
-        return room.sendCommonKey();
+        // A send timeout stops the caller waiting, but the original state
+        // publication may still complete. Share it only for this membership.
+        const publication = room.sendCommonKey().finally(() => {
+          publications.delete(stateKey);
+        });
+        publications.set(stateKey, publication);
+        return publication;
       },
 
       // ---- sendCommonKey — original createMyCommonKey + sendCommonKey
@@ -1257,31 +1303,20 @@ export class Pcrypto {
 
         const me = pcrypto.user!.userinfo!.id;
         const hash = usershash();
-        const secret = await pcrypto.pcryptoFile.randomKey();
-        const encrypted = await room.encryptKey(secret);
+        const stateKey = "pcrypto." + me + "." + hash;
+        const exportContent = await preparePublication(stateKey, me, hash);
 
-        const exportContent = {
-          version: version,
-          hash,
-          keys: encrypted.keys,
-          block: encrypted.block,
-        };
-
-        // Self-check before publishing: the key we are about to put into room
-        // state must decrypt back for us — otherwise nobody gets a key that
-        // cannot be read.
-        await room.decryptKey({
-          type: "m.room.encryption",
-          sender: me,
-          origin_server_ts: Date.now(),
-          content: { ...exportContent },
-        });
-
-        await matrixClient.sendStateEvent(roomId, "m.room.encryption", exportContent, "pcrypto." + me + "." + hash);
+        // Abort the SDK request itself so a stalled PUT releases the shared
+        // publication before SyncEngine retries the message.
+        await matrixClient.sendStateEvent(
+          roomId, "m.room.encryption", exportContent, stateKey,
+          { localTimeoutMs: COMMON_KEY_PUT_TIMEOUT_MS },
+        );
 
         // Like the original: read the key back from the state event once it
         // lands, rather than trusting the local secret.
         const evt = await getCommonKey(me, hash);
+        candidates.delete(stateKey);
         const key = await room.decryptKey(evt);
         const evtContent = evt.content as Record<string, unknown>;
 
@@ -1576,6 +1611,8 @@ export class Pcrypto {
       },
 
       destroy() {
+        publications.clear();
+        candidates.clear();
         room.clear();
       }
     // eslint-disable-next-line @typescript-eslint/no-explicit-any

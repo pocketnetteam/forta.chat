@@ -13,15 +13,16 @@ mockNativeWebRTCMethods.startWebMicrophoneRequest = web.start;
 mockNativeWebRTCMethods.confirmWebMicrophoneState = web.confirm;
 mockNativeEngineEnabled.mockReturnValue(false);
 
-function setup(native = false, callId = "current") {
-  const handlers = new Map<string, () => void>();
+function setup(native = false, callId = "current", hasSender = true) {
+  const handlers = new Map<string, (state?: string) => void>();
   const track = { kind: "audio", readyState: "live", enabled: true };
   const sender = { track };
+  const senders = hasSender ? [sender] : [];
   const stream = { getAudioTracks: () => [track] };
   const sdk = vi.fn(async (muted: boolean) => { track.enabled = !muted; return muted; });
   const call = {
     callId, state: "connected", on: (event: string, fn: () => void) => handlers.set(event, fn), off: vi.fn(),
-    peerConn: { __callServiceDiagAttached: true, getSenders: () => [sender], ...(native ? { getUserMediaForCall: vi.fn() } : {}) },
+    peerConn: { __callServiceDiagAttached: true, getSenders: () => senders, ...(native ? { getUserMediaForCall: vi.fn() } : {}) },
     localUsermediaStream: stream, localUsermediaFeed: { stream }, isMicrophoneMuted: () => !track.enabled,
     isRemoteOnHold: () => false, setMicrophoneMuted: sdk,
   };
@@ -29,7 +30,7 @@ function setup(native = false, callId = "current") {
   mockCallStore.audioMuted = false;
   wireCallEvents(call as unknown as MatrixCall, "incoming");
   handlers.get("FeedsChanged")?.();
-  return { track, call, sdk, feedsChanged: () => handlers.get("FeedsChanged")?.() };
+  return { track, call, sdk, handlers, attachSender: () => senders.push(sender), feedsChanged: () => handlers.get("FeedsChanged")?.() };
 }
 
 async function request() {
@@ -48,6 +49,54 @@ afterEach(() => {
 });
 
 describe("native-screen microphone commands for a confirmed Android WebView call", () => {
+  it("binds a recovered WebView microphone on reconnect without another feed event", async () => {
+    const { track, handlers, sdk, attachSender } = setup(false, "current", false);
+    const state = handlers.get("State")!;
+    state("connected");
+    expect(web.bind).not.toHaveBeenCalled();
+    state("connecting");
+    attachSender();
+    track.enabled = false;
+    state("connected");
+    state("connected");
+    expect(web.bind).toHaveBeenCalledExactlyOnceWith({ callId: "current", muted: true });
+    expect(sdk).not.toHaveBeenCalled();
+    const command = await request();
+    await command({ callId: "current", requestId: 1, muted: false });
+    expect(track.enabled).toBe(true);
+  });
+
+  it("restores native controls after a local toggle resolves a mute mismatch", async () => {
+    const { call, track, sdk, feedsChanged, attachSender } = setup(false, "current", false);
+    attachSender();
+    track.enabled = false;
+    call.isMicrophoneMuted = () => false;
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      feedsChanged();
+      expect(warning).toHaveBeenCalledWith(expect.stringContaining("binding deferred"), expect.stringContaining("SDK mute"));
+      expect(web.bind).not.toHaveBeenCalled();
+    } finally {
+      warning.mockRestore();
+    }
+    sdk.mockImplementationOnce(async muted => {
+      call.isMicrophoneMuted = () => muted;
+      return muted;
+    });
+    await toggleMute();
+    expect(web.bind).toHaveBeenCalledExactlyOnceWith({ callId: "current", muted: true });
+  });
+
+  it("only offers mute for an unbound live sender that the SDK claims is muted", async () => {
+    const { call, track, sdk, attachSender } = setup(false, "current", false);
+    attachSender();
+    call.isMicrophoneMuted = () => true;
+    await toggleMute();
+    expect(sdk).toHaveBeenCalledExactlyOnceWith(true);
+    expect(track.enabled).toBe(false);
+    expect(web.bind).toHaveBeenCalledExactlyOnceWith({ callId: "current", muted: true });
+  });
+
   it("binds a live browser sender and confirms the real state on both surfaces", async () => {
     const { sdk, track } = setup();
     await vi.waitFor(() => expect(web.bind).toHaveBeenCalledWith({ callId: "current", muted: false }));

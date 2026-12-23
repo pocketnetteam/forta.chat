@@ -1,5 +1,9 @@
 # Android E2E (Maestro)
 
+For browser UI checks with Playwright, see [docs/agent/playwright.md](../docs/agent/playwright.md).
+The Playwright suite is in `e2e/playwright/` and runs at desktop and mobile
+viewports; it complements the native Android flows below.
+
 Local regression run against a debug APK on an emulator or a real device. It
 covers what unit tests cannot: that the WebView actually boots, the chat opens
 and a message leaves the input.
@@ -19,6 +23,16 @@ scripts/e2e-android.sh              # smoke — no credentials needed
 scripts/e2e-android.sh --all        # every flow
 scripts/e2e-android.sh --build      # rebuild and reinstall the APK first
 ```
+
+## Android send fault probes
+
+The `scripts/device-e2e/verify-send-*.mjs` scripts send real messages. Use
+an isolated debug app and a dedicated test room. Set `ANDROID_SERIAL`,
+`FORTA_QA_PACKAGE` (a `com.forta.chat.qa*` package), `FORTA_QA_ACCOUNT`
+(the public address), and `FORTA_QA_ROOM` (the full Matrix room ID).
+Open that room with an empty composer and keep the device awake. The radio
+probe interrupts Wi-Fi, and the process probe stops the QA app. Verify
+the targeted fault actually occurred before counting a recovery.
 
 ## Flows
 

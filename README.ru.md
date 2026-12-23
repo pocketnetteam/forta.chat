@@ -66,7 +66,7 @@
 | Роутинг | Vue Router 4 |
 | Сборка | Vite 5 |
 | Типы | TypeScript 5.5 (strict) + `vue-tsc` |
-| Тесты | Vitest + `@vue/test-utils` + happy-dom + fake-indexeddb |
+| Тесты | Vitest + `@vue/test-utils` + happy-dom + fake-indexeddb; Playwright для браузерного E2E |
 | Хранилище | Dexie 4 (IndexedDB) |
 | Чат-протокол | `matrix-js-sdk-bastyon` (Matrix fork от Bastyon) |
 | Звонки | WebRTC |
@@ -109,7 +109,12 @@ npm run preview     # превью собранной версии
 ```bash
 npm run test        # one-shot
 npm run test:watch  # watch-режим
+npm run test:e2e    # Playwright: браузерный smoke для desktop и mobile Chromium
 ```
+
+Для первого запуска Playwright установите Chromium: `npx playwright install chromium`, затем выполните `npm run build` перед `npm run test:e2e`.
+Команды для интерактивной отладки и устройство E2E: [docs/agent/playwright.md](docs/agent/playwright.md).
+Для авторизованных сценариев `npm run test:e2e:auth` откроет Chromium для ручного входа и сохранит локальную сессию.
 
 ## Сборка для платформ
 

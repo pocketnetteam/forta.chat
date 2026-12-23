@@ -7,6 +7,12 @@
  * the attempt the SDK already holds.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { MatrixClient } from "matrix-js-sdk-bastyon/lib/client";
+import { Room } from "matrix-js-sdk-bastyon/lib/models/room";
+import { MatrixEvent } from "matrix-js-sdk-bastyon/lib/models/event";
+import { EventStatus } from "matrix-js-sdk-bastyon/lib/models/event-status";
+import { MatrixScheduler } from "matrix-js-sdk-bastyon/lib/scheduler";
+import { MemoryStore } from "matrix-js-sdk-bastyon/lib/store/memory";
 import { MatrixClientService } from "./matrix-client";
 
 vi.mock("matrix-js-sdk-bastyon/lib/browser-index.js", () => ({
@@ -21,8 +27,15 @@ vi.mock("matrix-js-sdk-bastyon/lib/browser-index.js", () => ({
 
 const ROOM_ID = "!room:example";
 
-function priorEvent(status: string | null, id: string) {
-  return { status, getId: () => id };
+function priorEvent(status: string | null, id: string, originTs?: number) {
+  return {
+    status,
+    getId: () => id,
+    // The stale-echo guard reads the raw origin_server_ts the SDK stamps on
+    // local echoes in sendEvent (Date.now() at creation). Omitted → the
+    // guard conservatively treats the attempt as live.
+    ...(originTs !== undefined ? { event: { origin_server_ts: originTs } } : {}),
+  };
 }
 
 function serviceWith(prior?: ReturnType<typeof priorEvent>) {
@@ -74,6 +87,59 @@ describe("MatrixClientService send retry by txnId", () => {
       message: expect.stringContaining("earlier attempt is sending"),
     });
     expect(client.sendEvent).not.toHaveBeenCalled();
+  });
+
+  it.each([EventStatus.SENDING, EventStatus.QUEUED])(
+    "recovers an orphaned %s echo through real SDK transitions and the same txnId",
+    async status => {
+      const fetchFn = vi.fn(async (_url: RequestInfo | URL) => Response.json({ event_id: "$resent" }));
+      const client = new MatrixClient({
+        baseUrl: "https://local.invalid", userId: "@user:local", store: new MemoryStore(),
+        scheduler: new MatrixScheduler(), fetchFn,
+      });
+      const room = new Room(ROOM_ID, client, "@user:local");
+      client.store.storeRoom(room);
+      const event = new MatrixEvent({
+        type: "m.room.message", content: { msgtype: "m.text", body: "x" },
+        event_id: "~!room:example:cli_1", origin_server_ts: Date.now() - 61_000,
+        sender: "@user:local", room_id: ROOM_ID,
+      });
+      event.setTxnId("cli_1");
+      event.setStatus(EventStatus.SENDING);
+      room.addPendingEvent(event, "cli_1");
+      if (status === EventStatus.QUEUED) room.updatePendingEvent(event, status);
+      const service = new MatrixClientService("matrix.example");
+      (service as unknown as { client: unknown }).client = client;
+
+      await expect(service.sendEncryptedText(ROOM_ID, { body: "x" }, "cli_1")).resolves.toBe("$resent");
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      expect(String(fetchFn.mock.calls[0][0])).toContain("/send/m.room.message/cli_1");
+      expect(event.status).toBe(EventStatus.SENT);
+    },
+  );
+
+  it.each(["sending", "queued", "encrypting"])("does not requeue a live %s echo based on age", async status => {
+    const prior = priorEvent(status, "~!room:example:cli_1", Date.now() - 61_000);
+    const { service, client } = serviceWith(prior);
+    Object.assign(client, { scheduler: {
+      queueAlgorithm: () => "message",
+      getQueueForEvent: () => status === "encrypting" ? null : [prior],
+    } });
+
+    await expect(service.sendEncryptedText(ROOM_ID, { body: "x" }, "cli_1")).rejects.toMatchObject({
+      name: "SendInFlightError",
+    });
+    expect(client.resendEvent).not.toHaveBeenCalled();
+  });
+
+  it("keeps soft-polling an in-flight echo that is still fresh", async () => {
+    const prior = priorEvent("queued", "~!room:example:cli_1", Date.now() - 5_000);
+    const { service, client } = serviceWith(prior);
+
+    await expect(service.sendEncryptedText(ROOM_ID, { body: "x" }, "cli_1")).rejects.toMatchObject({
+      name: "SendInFlightError",
+    });
+    expect(client.resendEvent).not.toHaveBeenCalled();
   });
 
   it("fails as a plain error for a cancelled attempt, so retries still end", async () => {

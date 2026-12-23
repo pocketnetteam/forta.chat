@@ -25,7 +25,7 @@ import {
   trackSyncStoreWorker,
 } from "./sync-store-worker";
 import { deleteIndexedDb, startSyncStoreWithReset } from "./sync-store-reset";
-import { createSendTimeoutFetch, queueMessagesPerRoom, retryRateLimitOnly, sendInFlightError } from "./send-transport";
+import { createSendTimeoutFetch, queueMessagesPerRoom, retryRateLimitOnly, sendInFlightError, STALE_LOCAL_ECHO_MS } from "./send-transport";
 import {
   pickLiveMatrixHost,
   nextMatrixHost,
@@ -1217,6 +1217,23 @@ export class MatrixClientService {
       || status === sdk.EventStatus.QUEUED
       || status === sdk.EventStatus.ENCRYPTING
     ) {
+      // A long rate-limit backoff or active encryption can outlive the age
+      // threshold. Only reclaim a scheduled message absent from its FIFO.
+      const scheduler = this.client.scheduler;
+      const originTs = prior.event?.origin_server_ts;
+      if (
+        status !== sdk.EventStatus.ENCRYPTING
+        && typeof originTs === "number" && originTs > 0
+        && Date.now() - originTs >= STALE_LOCAL_ECHO_MS
+        && scheduler?.queueAlgorithm(prior)
+        && !scheduler.getQueueForEvent(prior)?.length
+      ) {
+        // resendEvent sets SENDING itself. The SDK rejects SENDING → SENDING.
+        const room = this.client.getRoom(roomId);
+        room.updatePendingEvent(prior, sdk.EventStatus.NOT_SENT);
+        const res = await this.client.resendEvent(prior, room);
+        return (res as { event_id: string }).event_id;
+      }
       throw sendInFlightError(txnId!, status);
     }
     // CANCELLED or an unexpected state: a plain failure, so SyncEngine's
@@ -1328,6 +1345,11 @@ export class MatrixClientService {
   mxcToHttp(mxcUrl: string): string | null {
     if (!this.client) return null;
     return this.client.mxcUrlToHttp(mxcUrl) ?? null;
+  }
+
+  /** Current homeserver base URL, including any active mirror failover. */
+  getHomeserverUrl(): string {
+    return this.client?.getHomeserverUrl?.() ?? this.baseUrl;
   }
 
   /** Convert an mxc:// URI to a server-side thumbnail HTTP URL

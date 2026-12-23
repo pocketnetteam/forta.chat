@@ -18,13 +18,14 @@ export interface SchedulableEvent {
 }
 
 /** Deadline for one event-send request, until response headers. Shorter than
- *  SyncEngine's MEDIA_SEND_EVENT_TIMEOUT_MS (20 s), so the SDK has already
+ *  SyncEngine's SEND_EVENT_TIMEOUT_MS (20 s), so the SDK has already
  *  marked the event NOT_SENT when SyncEngine retries it. */
 export const SEND_EVENT_NETWORK_TIMEOUT_MS = 15_000;
 
 /** Event sends and redactions: both are small PUTs whose hang blocks the
  *  room's outbound queue in SyncEngine. */
 const SEND_EVENT_PATH = /\/_matrix\/client\/[^/]+\/rooms\/([^/]+)\/(send|redact)\/([^/]+)\/([^/]+)\/?$/;
+const GROUP_KEY_PATH = /\/_matrix\/client\/[^/]+\/rooms\/[^/]+\/state\/m\.room\.encryption\/pcrypto\.[^/]+$/;
 const ROOM_CALL_EVENTS = new Set([
   "m.call.invite", "m.call.answer", "m.call.candidates", "m.call.select_answer",
   "m.call.negotiate", "m.call.reject", "m.call.hangup", "m.call.replaces",
@@ -38,6 +39,11 @@ type PendingEventType = (roomId: string, txnId: string) => string | undefined;
  *  counting a retry: the earlier attempt is bounded by the send deadline or
  *  a server rate limit, and may still succeed. */
 export const SEND_IN_FLIGHT_ERROR = "SendInFlightError";
+
+/** Minimum age before reclaiming a local echo missing from its scheduler
+ *  queue. Age alone cannot distinguish a lost attempt from a rate-limit
+ *  backoff or active encryption. */
+export const STALE_LOCAL_ECHO_MS = 60_000;
 
 export function sendInFlightError(txnId: string, status: string | null): Error {
   const err = new Error(`[matrix] send ${txnId} not retried: earlier attempt is ${status ?? "unknown"}`);
@@ -96,7 +102,9 @@ export function createSendTimeoutFetch(
   pendingEventType?: PendingEventType,
 ): FetchFn {
   return (resource, init) => {
-    if (!isEventSendRequest(resource, init, pendingEventType)) return baseFetch(resource, init);
+    const isGroupKey = requestMethod(resource, init) === "PUT"
+      && GROUP_KEY_PATH.test(requestUrl(resource).split(/[?#]/, 1)[0]);
+    if (!isGroupKey && !isEventSendRequest(resource, init, pendingEventType)) return baseFetch(resource, init);
 
     const controller = new AbortController();
     const outer = init?.signal;
@@ -111,6 +119,12 @@ export function createSendTimeoutFetch(
     }, timeoutMs);
 
     return baseFetch(resource, { ...init, signal: controller.signal })
+      .then(async response => {
+        // The SDK removes its abort listener at headers. Keep the deadline
+        // through the small state acknowledgement while preserving its body.
+        if (isGroupKey) await response.clone().arrayBuffer();
+        return response;
+      })
       .catch((e: unknown) => {
         if (timedOut) throw new Error(`Send event timed out after ${timeoutMs}ms`);
         throw e;

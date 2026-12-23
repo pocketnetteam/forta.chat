@@ -19,7 +19,7 @@ Detail reference for [AGENTS.md](../../AGENTS.md). Versions are ranges from `pac
 ## Frameworks
 
 - Vue ^3.4.31 (Composition API), Vite ^5.3.4, Vue Router 4, Pinia ^2.2.0
-- Dexie ^4.3.0, TailwindCSS ^3.4.7, Vitest ^4.0.18, vue-tsc ^2.0.26
+- Dexie ^4.3.0, TailwindCSS ^3.4.7, Vitest ^4.0.18, Playwright (`@playwright/test`), vue-tsc ^2.0.26
 - Electron ^40.6.0, electron-builder ^26.17.0
 - TypeScript ^5.5.4, @vue/test-utils, happy-dom, fake-indexeddb
 - unplugin-vue-components, unplugin-auto-import, class-variance-authority, Terser

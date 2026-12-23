@@ -138,6 +138,53 @@ function useFakeIntervals() {
 }
 
 describe("group common key — sendCommonKey (original createMyCommonKey flow)", () => {
+  it("shares pending publication across retries and releases it after either outcome", async () => {
+    const { a } = await groupOf3();
+    const room = await roomOf(a);
+    const pending = Promise.withResolvers<{ key: string; hash: string; block: number }>();
+    const result = { key: "synthetic", hash: "test", block: 1 };
+    const publish = vi.spyOn(room, "sendCommonKey")
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValue(result);
+
+    const attempts = Promise.allSettled([room.getOrCreateCommonKey(), room.getOrCreateCommonKey()]);
+    pending.reject(new Error("state send failed"));
+    expect((await attempts).map(r => r.status)).toEqual(["rejected", "rejected"]);
+    expect(publish).toHaveBeenCalledTimes(1);
+
+    await expect(Promise.all([room.getOrCreateCommonKey(), room.getOrCreateCommonKey()]))
+      .resolves.toEqual([result, result]);
+    expect(publish).toHaveBeenCalledTimes(2);
+    // The synthetic publisher left room state empty. A new request must retry.
+    await room.getOrCreateCommonKey();
+    expect(publish).toHaveBeenCalledTimes(3);
+  });
+
+  it("bounds the state PUT and retries only after the timed-out publication settles", async () => {
+    const { a } = await groupOf3();
+    const room = await roomOf(a);
+    const started = Promise.withResolvers<void>();
+    const request = Promise.withResolvers<unknown>();
+    const send = vi.spyOn(a.chat.client as { sendStateEvent: (...args: unknown[]) => Promise<unknown> }, "sendStateEvent")
+      .mockImplementationOnce(() => {
+        started.resolve();
+        return request.promise;
+      });
+
+    const first = room.getOrCreateCommonKey();
+    await started.promise;
+    const retry = room.getOrCreateCommonKey();
+    const attempts = Promise.allSettled([first, retry]);
+    request.reject(new DOMException("request timed out", "AbortError"));
+    expect((await attempts).map(r => r.status)).toEqual(["rejected", "rejected"]);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][4]).toEqual({ localTimeoutMs: 15_000 });
+
+    await expect(room.getOrCreateCommonKey()).resolves.toMatchObject({ hash: expect.any(String) });
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(send.mock.calls[0][2]) === JSON.stringify(send.mock.calls[1][2])).toBe(true);
+  });
+
   it("publishes a key that every member can use", async () => {
     const { alice, a, b, c } = await groupOf3();
     const aRoom = await roomOf(a);

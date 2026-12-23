@@ -26,6 +26,7 @@ import { initAndroidBackListener, useAndroidBackHandler } from "@/shared/lib/com
 import { initShareTargetListener, consumeShareData, saveShareData, type ExternalShareData } from "@/shared/lib/share-target";
 import RegistrationStepper from "@/features/auth/ui/RegistrationStepper.vue";
 import { AppDownloadBanner } from "@/features/app-download-banner";
+import { WebUpdateBanner } from "@/features/web-update-banner";
 import { ProxyLocalOfferDialog } from "@/features/settings";
 import {
   BugReportStatusSheet,
@@ -500,6 +501,7 @@ onUnmounted(() => {
 
 <template>
   <div class="safe-top fixed inset-0 flex flex-col overflow-hidden bg-background-total-theme text-text-color">
+    <WebUpdateBanner />
     <AppDownloadBanner />
     <!-- Registration stepper overlay — shows progress during blockchain registration -->
     <RegistrationStepper
