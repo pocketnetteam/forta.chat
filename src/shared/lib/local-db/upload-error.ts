@@ -10,6 +10,7 @@
 
 /** Stable sendError stored on LocalMessage for nginx/Matrix size rejections. */
 export const SERVER_FILE_TOO_LARGE_ERROR = "HTTP 413 · File too large for the server";
+export const MISSING_ATTACHMENT_ERROR = "Attachment blob not found";
 
 export function isAbortError(err: unknown): boolean {
   return (
@@ -27,6 +28,7 @@ export function isAbortError(err: unknown): boolean {
 export function isNonRetryableUploadError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   return (
+    err.message === MISSING_ATTACHMENT_ERROR ||
     /(?:status\s*|^|\s)(?:413|415|401|403)\b/i.test(err.message) ||
     /too large|payload too large|entity too large|M_TOO_LARGE/i.test(err.message)
   );

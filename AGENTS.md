@@ -15,6 +15,10 @@ Constraints:
 - Approach: fixes and targeted improvements, no refactoring for its own sake.
 - Data: Dexie is the single source of truth; do not duplicate server state in Pinia as a second source of truth.
 
+## Support triage
+
+For a potentially serious delivery failure, especially repeated failures across clients, leave the reply to the maintainer. Summarize the affected message types, clients, time window and evidence already available. Distinguish a queued message from a confirmed delivery failure. Avoid attributing a media failure to an older text issue without matching evidence.
+
 ## Stack
 
 Vue 3 (Composition API) + Pinia + TypeScript (strict) + Vite + Vitest + Playwright (web E2E) + Tailwind. Capacitor 8 for Android/iOS, Electron 40 for desktop. Matrix SDK `matrix-js-sdk-bastyon`; Dexie (IndexedDB) for local-first storage; WebRTC for calls. Node.js 22+, JDK 21 for Gradle, Xcode 16+ for iOS.

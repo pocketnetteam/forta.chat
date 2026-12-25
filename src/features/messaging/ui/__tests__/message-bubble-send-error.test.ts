@@ -49,9 +49,18 @@ describe("MessageBubble — send error behind the red (!)", () => {
   });
 
   it("has the labels in both locales", () => {
+    expect(en["errors.send.attachmentMissing"]).toBeTruthy();
+    expect(ru["errors.send.attachmentMissing"]).toBeTruthy();
     for (const key of ["message.sendErrorShow", "message.sendErrorTitle", "message.sendErrorUnknown"] as const) {
       expect(en[key]).toBeTruthy();
       expect(ru[key]).toBeTruthy();
     }
+  });
+
+  it("keeps the voice retry button visible against the outgoing accent background", () => {
+    const audio = bubble.slice(bubble.indexOf("<VoiceMessage"), bubble.indexOf("<!-- File message -->"));
+    const retry = audio.match(/<button [^>]*emit\('retryMedia', message\)[^>]*>/)?.[0];
+    expect(retry).toContain("underline");
+    expect(retry).not.toContain("text-color-bg-ac");
   });
 });

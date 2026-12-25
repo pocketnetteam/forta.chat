@@ -1228,6 +1228,7 @@ export const en = {
   "errors.send.pickerCancelled": "No file selected.",
   "errors.send.fileTooLarge": "File too large (max 25 MB).",
   "errors.send.serverFileTooLarge": "This file is too large for the server.",
+  "errors.send.attachmentMissing": "The file to send could not be found on this device.",
   "errors.send.dbNotReady": "Local database is not ready yet. Wait and try again.",
   "errors.send.matrixNotReady": "Connection is not ready yet. Wait and try again.",
   "errors.send.cryptoNotReady": "Encryption keys are still loading. Please wait.",

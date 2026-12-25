@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, vi, type Mock } from "vitest";
 import { effectScope } from "vue";
+import { MessageStatus, MessageType } from "@/entities/chat/model/types";
 
 // --- Platform mock: default = web ---
 let mockIsNative = false;
@@ -580,7 +581,43 @@ describe("useFileDownload", () => {
       scope.stop();
     });
 
-    it("still fast-fails blob: URLs for non-sending status (WEE-28 dead-blob defense intact)", async () => {
+    it("restores a failed local voice from its attachment after reload without a corruption toast", async () => {
+      const localDb = await import("@/shared/lib/local-db");
+      const blob = new Blob(["voice"], { type: "audio/webm" });
+      const row = { localId: 7, roomId: "!room:server", eventId: null };
+      const equals = vi.fn(() => ({ first: async () => ({ localBlob: blob }) }));
+      const ready = vi.spyOn(localDb, "isChatDbReady").mockReturnValue(true);
+      const kit = vi.spyOn(localDb, "getChatDb").mockReturnValue({
+        messages: { getByClientId: async () => row },
+        db: { attachments: { where: () => ({ equals }) } },
+      } as unknown as ReturnType<typeof localDb.getChatDb>);
+      const revoke = vi.spyOn(URL, "revokeObjectURL");
+      const scope = effectScope();
+      try {
+        const { download, getState } = scope.run(() => useFileDownload())!;
+        const message = {
+          id: "local-voice", _key: "local-voice", roomId: row.roomId, senderId: "me",
+          timestamp: Date.now(), content: "Audio", type: MessageType.audio, status: MessageStatus.failed,
+          fileInfo: { name: "voice.webm", type: blob.type, size: blob.size, url: "blob:expired" },
+        };
+        const url = await download(message);
+        expect(equals).toHaveBeenCalledWith(7);
+        expect(url).toMatch(/^blob:/);
+        expect(url).not.toBe("blob:expired");
+        expect(getState(message.id)).toMatchObject({ error: null, objectUrl: url });
+        expect(global.fetch).not.toHaveBeenCalled();
+        expect(mockToast).not.toHaveBeenCalled();
+        scope.stop();
+        expect(revoke).toHaveBeenCalledWith(url);
+      } finally {
+        scope.stop();
+        ready.mockRestore();
+        kit.mockRestore();
+        revoke.mockRestore();
+      }
+    });
+
+    it("still fast-fails blob: URLs with a server event id (WEE-28 dead-blob defense intact)", async () => {
       // Guard parity: a row that survived a crashed upload comes back from
       // Dexie with status="failed" (or "sent" if echo confirmed it) and a
       // dead blob: URL. The short-circuit must NOT swallow that case —

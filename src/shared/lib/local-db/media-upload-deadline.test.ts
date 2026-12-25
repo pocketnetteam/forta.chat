@@ -4,6 +4,7 @@ import {
   MEDIA_UPLOAD_TIMEOUT_MIN_MS,
   mediaUploadTimeoutMs,
   runWithDeadline,
+  voiceUploadIdleMs,
 } from "./media-upload-deadline";
 
 const MB = 1024 * 1024;
@@ -43,6 +44,29 @@ describe("mediaUploadTimeoutMs", () => {
 describe("runWithDeadline", () => {
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("allows advancing bytes on a slow voice upload but repeated identical progress cannot keep it alive", async () => {
+    vi.useFakeTimers();
+    const idleMs = voiceUploadIdleMs(256 * 1024);
+    expect(idleMs).toBe(38_000);
+    const parent = new AbortController();
+    let progress!: (bytes: number) => void;
+    const result = runWithDeadline((_signal, report) => {
+      progress = report;
+      return new Promise<never>(() => {});
+    }, parent.signal, 240_000, "Media upload", idleMs);
+    const assertion = expect(result).rejects.toThrow("Media upload stalled for 38000ms");
+    await vi.advanceTimersByTimeAsync(30_000);
+    progress(100);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(vi.getTimerCount()).toBe(2);
+    progress(100);
+    await vi.advanceTimersByTimeAsync(8_000);
+    await assertion;
+    progress(200);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(parent.signal.aborted).toBe(false);
   });
 
   it("aborts the work and rejects with a timeout error when the deadline passes", async () => {

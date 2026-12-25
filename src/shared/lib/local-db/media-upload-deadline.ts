@@ -22,37 +22,49 @@ export function mediaUploadTimeoutMs(sizeBytes: number): number {
   return Math.min(MEDIA_UPLOAD_TIMEOUT_MAX_MS, Math.max(MEDIA_UPLOAD_TIMEOUT_MIN_MS, Math.ceil(needed)));
 }
 
-/**
- * Run `work` with a deadline that cancels it. `work` gets its own signal, which
- * aborts when the deadline passes or when `parent` aborts (the user's cancel).
- * On the deadline the call rejects with `"<label> timed out after <ms>ms"`, a
- * plain Error, so it is retried like any transport failure and never mistaken
- * for a cancel; a parent abort keeps whatever `work` rejects with.
- */
-export function runWithDeadline<T>(
-  work: (signal: AbortSignal) => Promise<T>,
+/** Allow for proxies reporting 100% as soon as they accept the local copy. */
+export function voiceUploadIdleMs(sizeBytes: number): number {
+  return 30_000 + Math.ceil(Math.max(0, sizeBytes) * 1000 / MIN_UPLOAD_BYTES_PER_SEC);
+}
+
+export class MediaUploadTimeoutError extends Error {}
+
+/** A deadline is a retryable transport failure. A parent abort is a user
+ *  cancellation and releases the room even if the transfer ignores abort.
+ *  Only advancing bytes reset the optional idle clock. */
+export async function runWithDeadline<T>(
+  work: (signal: AbortSignal, progress: (loaded: number) => void) => Promise<T>,
   parent: AbortSignal,
   ms: number,
   label: string,
+  idleMs?: number,
 ): Promise<T> {
+  if (parent.aborted) throw new DOMException("Upload cancelled", "AbortError");
   const controller = new AbortController();
-  const onParentAbort = (): void => controller.abort(parent.reason);
-  if (parent.aborted) controller.abort(parent.reason);
-  else parent.addEventListener("abort", onParentAbort, { once: true });
-
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      reject(new Error(`${label} timed out after ${ms}ms`));
-      controller.abort();
-    }, ms);
-  });
-
-  const running = work(controller.signal);
-  // The losing side of the race must not surface as an unhandled rejection.
-  running.catch(() => undefined);
-  return Promise.race([running, deadline]).finally(() => {
+  let rejectGuard!: (error: Error) => void;
+  const guard = new Promise<never>((_, reject) => { rejectGuard = reject; });
+  const stop = (error: Error) => {
+    rejectGuard(error);
+    controller.abort();
+  };
+  const onParentAbort = () => stop(new DOMException("Upload cancelled", "AbortError"));
+  parent.addEventListener("abort", onParentAbort, { once: true });
+  const timer = setTimeout(() => stop(new MediaUploadTimeoutError(`${label} timed out after ${ms}ms`)), ms);
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastLoaded = -1;
+  const progress = (loaded: number) => {
+    if (!idleMs || loaded <= lastLoaded || controller.signal.aborted) return;
+    lastLoaded = loaded;
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => stop(new MediaUploadTimeoutError(`${label} stalled for ${idleMs}ms`)), idleMs);
+  };
+  progress(0);
+  try {
+    return await Promise.race([work(controller.signal, progress), guard]);
+  } finally {
+    lastLoaded = Infinity;
     clearTimeout(timer);
+    clearTimeout(idleTimer);
     parent.removeEventListener("abort", onParentAbort);
-  });
+  }
 }

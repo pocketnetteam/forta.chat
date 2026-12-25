@@ -7,14 +7,17 @@ import { ENCRYPTION_REQUIRED_NO_KEYS, type PcryptoRoomInstance } from "@/entitie
 import { buildTransferMessageBody } from "@/shared/lib/bastyon-link";
 import { withTimeout } from "@/shared/lib/with-timeout";
 import { describeSendError } from "./describe-send-error";
-import { mediaUploadTimeoutMs, runWithDeadline } from "./media-upload-deadline";
-import { isAbortError, isNonRetryableUploadError, isUploadFatal } from "./upload-error";
+import { MediaUploadTimeoutError, mediaUploadTimeoutMs, runWithDeadline, voiceUploadIdleMs } from "./media-upload-deadline";
+import { isFileTooLargeError, isNonRetryableUploadError, isUploadFatal, MISSING_ATTACHMENT_ERROR } from "./upload-error";
 
 type GetRoomCryptoFn = (roomId: string) => Promise<PcryptoRoomInstance | undefined>;
 type OnChangeCallback = (roomId: string) => void;
 
 const MAX_BACKOFF_MS = 30_000;
 const MIN_BACKOFF_MS = 1_000;
+
+/** Give a stalled voice upload one fresh connection before releasing the room. */
+const VOICE_STALL_ATTEMPTS = 2;
 
 /** Max rooms processed concurrently (WEE-94). Outbound ops stay strictly FIFO
  *  *within* a room (message order is a hard invariant), but a slow room —
@@ -797,18 +800,6 @@ export class SyncEngine {
           return;
         }
 
-        // User cancelled a media upload: cancelMediaUpload owns message + op
-        // deletion. Do not schedule retries or flip the bubble to "failed".
-        // Scope to send_file only — AbortError on send_message (dead socket /
-        // client abort mid-PUT) must still go through the normal retry path.
-        if (isAbortError(e) && op.type === "send_file") {
-          if (op.id != null) {
-            this.keysNotReadySoftCounts.delete(op.id);
-            this.sendInFlightSoftCounts.delete(op.id);
-          }
-          return;
-        }
-
         const retries = op.retries + 1;
         const errorText = describeSendError(e);
         const logCtx = {
@@ -822,7 +813,9 @@ export class SyncEngine {
         // 413 / auth / quota: retrying the same bytes against the same
         // nginx limit only prolongs the upload spinner. Fail the op and
         // the bubble on the first hit.
-        const giveUp = retries >= op.maxRetries || isNonRetryableUploadError(e);
+        const voiceStalled = op.type === "send_file" && op.payload.msgtype === "m.audio"
+          && e instanceof MediaUploadTimeoutError && retries >= VOICE_STALL_ATTEMPTS;
+        const giveUp = retries >= op.maxRetries || isNonRetryableUploadError(e) || voiceStalled;
         if (giveUp) {
           console.error("[SyncEngine] op failed, giving up:", logCtx, e);
           if (op.id != null) {
@@ -936,9 +929,11 @@ export class SyncEngine {
    * this cannot spin.
    */
   private async findNextRetryDelay(since: number): Promise<number | null> {
+    // An unbounded .above() also finds ["syncing", 0]. A long upload
+    // would then schedule a zero-delay DB scan on every tick until done.
     const soonest = await this.db.pendingOps
       .where("[status+nextAttemptAt]")
-      .above(["pending", since])
+      .between(["pending", since], ["pending", Number.MAX_SAFE_INTEGER], false, true)
       .first();
     if (!soonest) return null;
     return Math.max(0, (soonest.nextAttemptAt ?? 0) - Date.now());
@@ -1097,36 +1092,23 @@ export class SyncEngine {
     };
     const matrixService = getMatrixClientService();
 
-    // --- Acquire blob -------------------------------------------------------
-    const attachment = await this.db.attachments.get(payload.attachmentId);
-    if (!attachment) {
-      throw new Error("Attachment blob not found");
-    }
-    // A previous attempt may have uploaded the file and failed only on the
-    // send-event step: reuse that upload instead of encrypting and uploading
-    // the whole file again on every retry.
-    const previousUpload = reusableUpload(attachment);
-    if (!previousUpload && !attachment.localBlob) {
-      throw new Error("Attachment blob not found");
-    }
-
-    // Register an AbortController for this upload so cancelMediaUpload(clientId)
-    // can interrupt the in-flight fetch.
+    // Register before the first await so Cancel also covers the attachment read.
     const controller = new AbortController();
     this.activeUploads.set(op.clientId, controller);
 
     try {
-      if (controller.signal.aborted) {
-        throw new DOMException("Upload cancelled", "AbortError");
-      }
+      const attachment = await this.db.attachments.get(payload.attachmentId);
+      if (controller.signal.aborted) return;
+      if (!attachment) throw new Error(MISSING_ATTACHMENT_ERROR);
+      // Reuse a completed upload if only the event PUT failed.
+      const previousUpload = reusableUpload(attachment);
+      if (!previousUpload && !attachment.localBlob) throw new Error(MISSING_ATTACHMENT_ERROR);
 
       const { url, secrets } = previousUpload
         ?? (await this.encryptAndUpload(op, attachment, attachment.localBlob!, controller));
 
       // --- Phase 3: send event (short, just a Matrix PUT) --------------------
-      if (controller.signal.aborted) {
-        throw new DOMException("Upload cancelled", "AbortError");
-      }
+      if (controller.signal.aborted) return;
 
       // Prefer structured fileInfo body (matches sendFile's JSON shape) so
       // existing viewers keep rendering. Callers that need richer metadata
@@ -1220,6 +1202,11 @@ export class SyncEngine {
           }
         }, 5_000);
       }
+    } catch (e) {
+      // Only cancelMediaUpload aborts THIS controller. An XHR/SDK AbortError
+      // without it is a transport failure. Silently swallowing that error in
+      // processClaimedOp left the op "syncing" and blocked the room for 6 min.
+      if (!controller.signal.aborted) throw e;
     } finally {
       // Release the controller slot regardless of outcome so a retry can
       // register a fresh one.
@@ -1284,14 +1271,19 @@ export class SyncEngine {
     let url: string;
     try {
       url = await runWithDeadline(
-        (signal) =>
+        (signal, progress) =>
           uploadWithRetry(
-            () => matrixService.uploadContent(fileToUpload, onProgress, signal),
+            () => matrixService.uploadContent(fileToUpload, (event) => {
+              if (signal.aborted) return;
+              progress(event.loaded);
+              onProgress(event);
+            }, signal),
             signal,
           ),
         controller.signal,
         mediaUploadTimeoutMs(fileToUpload.size),
         "Media upload",
+        op.payload.msgtype === "m.audio" ? voiceUploadIdleMs(fileToUpload.size) : undefined,
       );
     } finally {
       clearInterval(renewLease);
@@ -1547,45 +1539,48 @@ export class SyncEngine {
     return id as number;
   }
 
-  /** Retry a specific failed operation */
+  /** Re-arm the original op (including its txnId and persisted attachment).
+   *  A double tap or a concurrent reconnect must never reset a live claim. */
   async retryOperation(opId: number): Promise<void> {
-    await this.db.pendingOps.update(opId, {
-      status: "pending",
-      retries: 0,
-      errorMessage: undefined,
-      nextAttemptAt: 0,
-    });
-    // Also reset the associated message status
-    const op = await this.db.pendingOps.get(opId);
-    if (op?.clientId) {
-      await this.messageRepo.updateStatus({ clientId: op.clientId }, "pending");
-    }
+    await this.resetFailedOps(opId);
     this.processQueue();
   }
 
-  /** Retry all failed operations */
   async retryAllFailed(): Promise<void> {
-    // Snapshot the failed ops BEFORE resetting them so we can mirror the
-    // reset onto each room's preview status (WEE-64).
-    const failedOps = await this.db.pendingOps.where("status").equals("failed").toArray();
-    await this.db.pendingOps
-      .where("status")
-      .equals("failed")
-      .modify({ status: "pending", retries: 0, errorMessage: undefined, nextAttemptAt: 0 });
-
-    // WEE-64: a failed send returning to the queue must reset its chat-list
-    // preview from "failed" back to "pending" (отправляется), symmetric to
-    // markMessageFailed — otherwise the sidebar shows a stale error while the
-    // retry is in flight. Same send-op + still-last-message guards apply.
-    for (const op of failedOps) {
-      if (!op.clientId || !SEND_OPS.has(op.type)) continue;
-      const msg = await this.messageRepo.getByClientId(op.clientId);
-      if (msg) {
-        await this.roomRepo.syncLastMessageLocalStatus(op.roomId, msg.timestamp, "pending");
-      }
-    }
-
+    await this.resetFailedOps();
     this.processQueue();
+  }
+
+  private async resetFailedOps(opId?: number): Promise<void> {
+    await this.db.transaction("rw", [this.db.pendingOps, this.db.messages, this.db.rooms], async () => {
+      const failed = await this.db.pendingOps.where("status").equals("failed")
+        .filter(op => opId === undefined || op.id === opId).toArray();
+      for (const op of failed) {
+        // A reconnect cannot recover a missing file or change a server limit.
+        if (opId === undefined && op.type === "send_file" &&
+            (op.errorMessage === MISSING_ATTACHMENT_ERROR || isFileTooLargeError(op.errorMessage))) continue;
+
+        if (op.clientId && SEND_OPS.has(op.type)) {
+          const msg = await this.messageRepo.getByClientId(op.clientId);
+          if (msg) {
+            if (msg.eventId || msg.status === "synced" || msg.status === "cancelled") {
+              await this.db.pendingOps.delete(op.id!);
+              continue;
+            }
+            // Keep the bubble, cancel control and room preview in step with
+            // the queue. Otherwise the UI still offers Retry mid-upload.
+            await this.db.messages.update(msg.localId!, {
+              status: "pending", sendError: undefined,
+              ...(op.type === "send_file" ? { uploadProgress: 0 } : {}),
+            });
+            await this.roomRepo.syncLastMessageLocalStatus(op.roomId, msg.timestamp, "pending");
+          }
+        }
+        await this.db.pendingOps.update(op.id!, {
+          status: "pending", retries: 0, errorMessage: undefined, nextAttemptAt: 0,
+        });
+      }
+    });
   }
 
   /** Get count of pending/failed operations */
@@ -1613,6 +1608,7 @@ export class SyncEngine {
       .equals(clientId)
       .filter((op) => op.type === "send_file")
       .delete();
+    this.kickScheduler(0);
   }
 
   /** Cancel a pending/failed operation and clean up */

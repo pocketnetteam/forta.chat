@@ -39,6 +39,39 @@ afterEach(async () => {
 });
 
 describe("MessageRepository.recoverStuckMedia", () => {
+  it("repairs a false failure from a previous version without reviving cancelled sends", async () => {
+    for (const status of ["failed", "cancelled"] as const) {
+      const msg = makeMsg({ type: MessageType.audio, clientId: status, status, uploadProgress: undefined });
+      await db.messages.add(msg);
+      await db.pendingOps.add({
+        type: "send_file", roomId: msg.roomId, clientId: msg.clientId, status: "syncing",
+        retries: 0, maxRetries: 5, createdAt: msg.timestamp, payload: {},
+      });
+    }
+    expect(await repo.recoverStuckMedia()).toBe(0);
+    expect(await repo.getByClientId("failed")).toMatchObject({ status: "pending", uploadProgress: 0 });
+    expect((await repo.getByClientId("cancelled"))?.status).toBe("cancelled");
+  });
+
+  it("only fails orphaned media, even if a queued voice is older than the cutoff", async () => {
+    for (const status of ["pending", "syncing"] as const) {
+      const msg = makeMsg({ type: MessageType.audio, clientId: status });
+      await db.messages.add(msg);
+      await db.pendingOps.add({
+        type: "send_file", roomId: msg.roomId, clientId: msg.clientId, status,
+        retries: 0, maxRetries: 5, createdAt: msg.timestamp, payload: {},
+      });
+    }
+    await db.messages.add(makeMsg({ clientId: "orphan" }));
+    await db.messages.add(makeMsg({ clientId: "confirmed", eventId: "$confirmed" }));
+
+    expect(await repo.recoverStuckMedia()).toBe(1);
+    for (const id of ["pending", "syncing", "confirmed"]) {
+      expect(await repo.getByClientId(id)).toMatchObject({ status: "pending", uploadProgress: 42 });
+    }
+    expect((await repo.getByClientId("orphan"))?.status).toBe("failed");
+  });
+
   it("marks old pending media messages as failed", async () => {
     const id = await db.messages.add(makeMsg());
 

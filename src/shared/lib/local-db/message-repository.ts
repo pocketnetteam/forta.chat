@@ -819,26 +819,42 @@ export class MessageRepository {
     );
   }
 
-  /** Recover media messages stuck in "pending" from a previous session.
-   *  Fire-and-forget upload IIFEs are lost on reload/crash — this marks
-   *  orphaned uploads as "failed" so the user sees a retry button instead
-   *  of an infinite spinner.
+  /** Only legacy uploads without a live queue entry are orphaned on reload.
+   *  The queue owns both retries and the final status of persisted sends.
    *  @param maxAgeMs — only recover messages older than this (default 2 min) */
   async recoverStuckMedia(maxAgeMs = 2 * 60 * 1000): Promise<number> {
     const cutoff = Date.now() - maxAgeMs;
-    let count = 0;
-    for (const key of await this.roomStatusKeys("pending")) {
-      count += await this.db.messages
-        .where("[roomId+status]")
-        .equals(key)
-        .filter((m) => m.uploadProgress !== undefined && m.timestamp < cutoff)
-        .modify((msg) => {
-          msg.status = "failed";
-          delete msg.uploadProgress;
-          delete msg.uploadPhase;
-        });
-    }
-    return count;
+    const keys = await this.roomStatusKeys("pending");
+    return this.db.transaction("rw", [this.db.messages, this.db.pendingOps], async () => {
+      const queued = new Set<string>();
+      await this.db.pendingOps.where("status").anyOf("pending", "syncing").each(op => {
+        if (op.type === "send_file") queued.add(op.clientId);
+      });
+      // Older versions could already have marked a live upload failed and
+      // removed its progress (and thus the Cancel control) on a previous boot.
+      if (queued.size) {
+        await this.db.messages.where("clientId").anyOf([...queued])
+          .filter(m => !m.eventId && (m.status === "failed" || (m.status === "pending" && m.uploadProgress == null)))
+          .modify(m => {
+            m.status = "pending";
+            m.uploadProgress = 0;
+            delete m.sendError;
+          });
+      }
+      let count = 0;
+      for (const key of keys) {
+        count += await this.db.messages
+          .where("[roomId+status]")
+          .equals(key)
+          .filter(m => !m.eventId && m.uploadProgress !== undefined && m.timestamp < cutoff && !queued.has(m.clientId))
+          .modify((msg) => {
+            msg.status = "failed";
+            delete msg.uploadProgress;
+            delete msg.uploadPhase;
+          });
+      }
+      return count;
+    });
   }
 
   /** Remove cancelled upload messages older than the cutoff (cleanup from previous sessions) */
