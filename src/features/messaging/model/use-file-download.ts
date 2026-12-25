@@ -989,6 +989,10 @@ let liveConsumers = 0;
 
 export function useFileDownload() {
   const states = ref<Record<string, FileDownloadState>>({});
+  // Only URLs minted here belong to this scope. SyncEngine owns the original
+  // optimistic URLs and the shared download cache owns remote copies.
+  const localPreviews = new Map<string, string>();
+  let disposed = false;
 
   // Auto-cleanup blob URLs once the last consumer's effect scope is destroyed.
   // Skipped outside an effect scope: without a dispose hook the counter could
@@ -997,6 +1001,9 @@ export function useFileDownload() {
     liveConsumers++;
     liveStateMaps.add(states);
     onScopeDispose(() => {
+      disposed = true;
+      for (const url of localPreviews.values()) URL.revokeObjectURL(url);
+      localPreviews.clear();
       liveStateMaps.delete(states);
       liveConsumers = Math.max(0, liveConsumers - 1);
       if (liveConsumers === 0) revokeUnpinnedFileUrls();
@@ -1037,6 +1044,37 @@ export function useFileDownload() {
     // Use _key (stable clientId) if available, otherwise fall back to id.
     // This prevents cache misses when id flips from clientId to eventId after send confirmation.
     const cacheKey = message._key || message.id;
+    const fileUrl = message.fileInfo.url;
+    const unsent = message._key === message.id && message.status === MessageStatus.failed;
+    if (fileUrl?.startsWith("blob:") && (message.status === MessageStatus.sending || unsent)) {
+      // An unsent local echo has no server URL to download or heal. In
+      // particular, remounting a failed voice must not show MissingUrlError.
+      const state = getState(cacheKey);
+      state.objectUrl = localPreviews.get(cacheKey) ?? fileUrl;
+      state.loading = false;
+      state.error = null;
+      state.errorKind = null;
+      if (message.type === MessageType.audio && (unsent || opts.forceRefetch)
+        && !localPreviews.has(cacheKey) && isChatDbReady()) {
+        // A WebView restart invalidates blob URLs, but the queue keeps the
+        // original bytes. Do not overwrite a concurrent server confirmation.
+        try {
+          const { db, messages } = getChatDb();
+          const row = await messages.getByClientId(cacheKey);
+          if (row?.localId && !row.eventId && row.roomId === message.roomId) {
+            const attachment = await db.attachments.where("messageLocalId").equals(row.localId).first();
+            if (attachment?.localBlob && !disposed && !state.loading && state.objectUrl === fileUrl) {
+              const url = URL.createObjectURL(attachment.localBlob);
+              localPreviews.set(cacheKey, url);
+              state.objectUrl = url;
+            }
+          }
+        } catch (e) {
+          console.warn("[use-file-download] Could not restore local voice preview:", e);
+        }
+      }
+      return state.objectUrl;
+    }
 
     // forceRefetch — drop the prior cache entry and revoke the old blob URL
     // before re-running the pipeline. Without revoking, the previous
@@ -1068,30 +1106,6 @@ export function useFileDownload() {
       const state = getState(cacheKey);
       state.objectUrl = cache.get(cacheKey)!;
       return state.objectUrl;
-    }
-
-    // Optimistic-upload fast path: the message is still going through the
-    // outbound queue (status=sending), `localBlobUrl` is alive, and
-    // `mappers.ts` has surfaced it as fileInfo.url. Running the full
-    // server-fetch pipeline here would fast-fail in downloadAndDecrypt's
-    // blob:/data: guard (defence against WEE-28 dead blob remnants), which
-    // pops a misleading "Файл повреждён или не пришёл с источника" toast
-    // and a momentary red retry overlay while the sender's own upload is
-    // still in flight. Bypass the pipeline: use the blob URL as-is, do not
-    // pollute the long-lived `cache` (the blob is revoked ~5s after
-    // confirmMediaSent), and let the watch-on-id re-trigger download once
-    // the row flips to status=sent with a real mxc URL.
-    const fileUrl = message.fileInfo.url;
-    if (
-      fileUrl?.startsWith("blob:") &&
-      message.status === MessageStatus.sending
-    ) {
-      const state = getState(cacheKey);
-      state.objectUrl = fileUrl;
-      state.loading = false;
-      state.error = null;
-      state.errorKind = null;
-      return fileUrl;
     }
 
     const state = getState(cacheKey);

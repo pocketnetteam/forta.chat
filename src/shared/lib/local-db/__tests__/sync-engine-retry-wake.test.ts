@@ -47,6 +47,22 @@ afterEach(async () => {
 });
 
 describe("SyncEngine retry wake-up", () => {
+  it("does not spin while an upload owns the room and the text behind it is already due", async () => {
+    const db = new TestDb(`upload-wake-${Date.now()}-${Math.random()}`);
+    const engine = new SyncEngine(db as never, {} as never, {} as never, vi.fn() as never);
+    h = { db, engine };
+    const common = {
+      roomId: "!room:server", payload: {}, retries: 0, maxRetries: 5, createdAt: Date.now(), nextAttemptAt: 0,
+    };
+    await db.pendingOps.bulkAdd([
+      { ...common, type: "send_file", status: "syncing", clientId: "voice" },
+      { ...common, type: "send_message", status: "pending", clientId: "text" },
+    ]);
+    const internals = engine as unknown as EngineInternals;
+    await internals.processTick();
+    expect(internals.scheduled).toBe(false);
+  });
+
   it("schedules a wake for a retry that turns due right after the claim pass", async () => {
     const db = new TestDb(`retry-wake-${Date.now()}-${Math.random()}`);
     await db.open();

@@ -7,7 +7,7 @@ import { useFileDownload } from "../model/use-file-download";
 import { getMatrixClientService } from "@/entities/matrix";
 import { useLazyLoad } from "@/shared/lib/use-lazy-load";
 import { isMessageFailedForRetry } from "../model/message-failed-state";
-import { isFileTooLargeError } from "@/shared/lib/local-db/upload-error";
+import { isFileTooLargeError, MISSING_ATTACHMENT_ERROR } from "@/shared/lib/local-db/upload-error";
 import { useBugReport } from "@/features/bug-report";
 import { tRaw } from "@/shared/lib/i18n";
 import { useToast } from "@/shared/lib/use-toast";
@@ -550,11 +550,14 @@ const isFailed = computed(() => isMessageFailedForRetry(props.message));
 
 /** nginx/Matrix rejected the payload — retrying the same bytes is useless. */
 const isServerFileTooLarge = computed(() => isFileTooLargeError(props.message.sendError));
+const isAttachmentMissing = computed(() => props.message.sendError === MISSING_ATTACHMENT_ERROR);
 
 /** User-facing upload failure text on the media overlay (413 etc.). */
 const failedUploadLabel = computed(() => {
   if (isServerFileTooLarge.value) return t("errors.send.serverFileTooLarge");
+  if (isAttachmentMissing.value) return t("errors.send.attachmentMissing");
   const err = props.message.sendError;
+  if (err && /^(AbortError|Media upload (stalled|timed out))/.test(err)) return t("errors.send.uploadFailed");
   if (err) return err;
   return t("errors.send.uploadFailed");
 });
@@ -1567,19 +1570,19 @@ const replyPreviewSender = computed(() => {
           </button>
           <span class="text-xs opacity-60">{{ message.uploadProgress }}%</span>
         </div>
-        <!-- Failed audio: 413 → delete only; otherwise retry -->
+        <!-- Inherit the outgoing bubble's foreground so Retry stays visible. -->
         <div v-if="isFailed && hasFileInfo" class="mt-1 flex flex-col gap-1">
-          <p class="text-xs font-medium text-color-bad">{{ failedUploadLabel }}</p>
+          <p class="text-xs font-medium">{{ failedUploadLabel }}</p>
           <div class="flex items-center gap-2">
             <button
-              v-if="isServerFileTooLarge"
-              class="text-xs font-medium text-color-bad"
+              v-if="isServerFileTooLarge || isAttachmentMissing"
+              class="text-xs font-medium underline"
               data-testid="delete-failed-upload"
               @click.stop="emit('cancelUpload', message)"
             >{{ t('message.deleteFailedSend') }}</button>
             <template v-else>
-              <button class="text-xs font-medium text-color-bg-ac" @click.stop="emit('retryMedia', message)">{{ t('message.retry') }}</button>
-              <button class="text-xs opacity-60" @click.stop="emit('cancelUpload', message)">{{ t('messageList.cancel') }}</button>
+              <button class="text-xs font-medium underline" @click.stop="emit('retryMedia', message)">{{ t('message.retry') }}</button>
+              <button class="text-xs opacity-80" @click.stop="emit('cancelUpload', message)">{{ t('messageList.cancel') }}</button>
             </template>
           </div>
         </div>

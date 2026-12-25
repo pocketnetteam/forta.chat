@@ -1856,15 +1856,13 @@ export function useMessages() {
     }
   };
 
-  /** Retry a failed media upload. Only works if the blob URL is still valid (same session). */
+  /** Retry the persisted send. Only legacy uploads depend on a live blob URL. */
   const retryMediaUpload = async (message: Message) => {
     if (message.status !== MessageStatus.failed || !message.fileInfo) return;
     // nginx 413 / M_TOO_LARGE — retrying the same bytes cannot succeed.
     if (isFileTooLargeError(message.sendError)) return;
 
     const roomId = message.roomId;
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) return;
     if (!isChatDbReady()) return;
 
     const dbKit = getChatDb();
@@ -1874,7 +1872,19 @@ export function useMessages() {
     if (!mKey) return;
 
     const localMsg = await dbKit.messages.getByClientId(mKey);
-    if (!localMsg) return;
+    if (!localMsg || localMsg.eventId || localMsg.status !== "failed") return;
+
+    // Keep the original attachment, voice metadata and txnId. The SDK may
+    // already have uploaded the bytes before losing the response to the PUT.
+    const queued = await dbKit.db.pendingOps.where("clientId").equals(mKey)
+      .filter(op => op.type === "send_file" && op.roomId === roomId).first();
+    if (queued) {
+      if (queued.status === "failed") await dbKit.syncEngine.retryOperation(queued.id!);
+      return;
+    }
+
+    const matrixService = getMatrixClientService();
+    if (!matrixService.isReady()) return;
 
     // Try to recover the blob from the still-alive blob URL
     const blobUrl = localMsg.localBlobUrl || localMsg.fileInfo?.url;
@@ -2017,7 +2027,7 @@ export function useMessages() {
       const blobToRevoke = localMsg.localBlobUrl;
       if (blobToRevoke) setTimeout(() => URL.revokeObjectURL(blobToRevoke), 5000);
     } catch (e) {
-      if (e instanceof DOMException && e.name === "AbortError") {
+      if (signal.aborted) {
         const blobUrl = localMsg.localBlobUrl || localMsg.fileInfo?.url;
         await handleUploadCancelled(dbKit, localMsg.clientId, blobUrl);
       } else {

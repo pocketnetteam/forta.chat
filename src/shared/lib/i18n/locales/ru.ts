@@ -1229,6 +1229,7 @@ export const ru: Record<TranslationKey, string> = {
   "errors.send.pickerCancelled": "Файл не выбран.",
   "errors.send.fileTooLarge": "Файл слишком большой (максимум 25 МБ).",
   "errors.send.serverFileTooLarge": "Файл слишком большой для сервера.",
+  "errors.send.attachmentMissing": "Файл для отправки не найден на устройстве.",
   "errors.send.dbNotReady": "Локальная база ещё не готова. Подождите и попробуйте снова.",
   "errors.send.matrixNotReady": "Соединение ещё не установлено. Подождите и попробуйте снова.",
   "errors.send.cryptoNotReady": "Ключи шифрования ещё загружаются. Подождите.",
