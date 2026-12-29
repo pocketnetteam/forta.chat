@@ -38,6 +38,7 @@ Feature-Sliced Design (FSD):
 Key decisions:
 - **Dexie = single source of truth**: all data is read from IndexedDB through `useLiveQuery`.
 - **SyncEngine** (`shared/lib/local-db/sync-engine.ts`): offline-first outbound queue (FIFO, exponential backoff + jitter).
+- Text and voice sends persist their local row and queue entry together. Retries reuse the message UUID as the Matrix transaction ID. For own events without `unsigned.transaction_id`, match `chat.forta.send_id` within the same room and full Matrix sender identity.
 - **EventWriter** (`shared/lib/local-db/event-writer.ts`): transactional writes of Matrix events into Dexie.
 - **ChatVirtualScroller** (`shared/ui/ChatVirtualScroller.vue`): custom virtual scroll (column-reverse).
 - **Calls**: `useCallService()` is a facade over `features/video-calls/model/call-*.ts`; every call resource has one owner keyed by `callId`. Android camera acknowledgements also carry a request ID (details in architecture.md, "Calls").

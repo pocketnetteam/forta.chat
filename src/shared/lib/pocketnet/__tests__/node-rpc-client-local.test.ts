@@ -5,6 +5,7 @@ import {
   setPocketnetRpcRouter,
   unwrapRpcPayload,
 } from "../node-rpc-client";
+import { useConnectivity } from "@/shared/lib/connectivity";
 import { resetNodeFailover } from "../node-failover";
 
 const localRpc = vi.fn(async (method: string) => {
@@ -42,6 +43,27 @@ describe("callPocketnetRpc local routing", () => {
     });
     expect(unwrapRpcPayload(envelope)).toEqual({ height: 42 });
     expect(localRpc).toHaveBeenCalled();
+  });
+
+  it("does not fan out to gateways when local requests are interrupted offline", async () => {
+    localRpc.mockRejectedValue({ code: -1, message: "cancelled" });
+    setPocketnetRpcRouter({
+      shouldUseLocal: () => true,
+      allowLocalFallback: () => false,
+      gatewayBaseUrls: () => ["https://1.pocketnet.app:8899"],
+    });
+    const fetchImpl = vi.fn();
+    vi.stubGlobal("fetch", fetchImpl);
+    const { isOnline } = useConnectivity();
+    const previous = isOnline.value;
+    try {
+      isOnline.value = false;
+      await expect(callPocketnetRpc({ method: "getnodeinfo" })).rejects.toMatchObject({ code: -1 });
+      expect(fetchImpl).not.toHaveBeenCalled();
+    } finally {
+      isOnline.value = previous;
+      vi.unstubAllGlobals();
+    }
   });
 
   it("falls back to gateways when Local mode fails", async () => {

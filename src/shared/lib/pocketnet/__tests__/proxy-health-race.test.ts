@@ -21,6 +21,24 @@ describe("pingGateway", () => {
     );
   });
 
+  it("shares slow pings across overlapping checks, times out the body and permits a fresh ping", async () => {
+    vi.useFakeTimers();
+    try {
+      const stalled = { ...okResponse(), json: () => new Promise(() => undefined) } as Response;
+      const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(stalled).mockResolvedValue(okResponse());
+      const run = () => pingGateway("https://gateway", { fetchImpl, timeoutMs: 200 });
+      const pending = Promise.all([run(), run(), run()]);
+      await vi.advanceTimersByTimeAsync(200);
+      expect((await pending).every((p) => !p.ok)).toBe(true);
+      expect(fetchImpl).toHaveBeenCalledOnce();
+      await expect(run()).resolves.toMatchObject({ ok: true });
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("returns not ok on network error", async () => {
     const fetchImpl = vi.fn(async () => {
       throw new Error("down");

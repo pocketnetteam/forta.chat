@@ -15,6 +15,8 @@
  * this helper covers the app's *direct* fetches, which had no failover.
  */
 
+import { discardResponse, withRequestDeadline } from "./request-deadline";
+
 export interface ProxyNode {
   host: string;
   port: number;
@@ -78,37 +80,6 @@ export const NODE_REQUEST_TIMEOUT_MS = 10_000;
  *  at 11 s used to be aborted and the whole request restarted elsewhere). It is
  *  only aborted at this multiple, so a blackholed host still frees its socket. */
 export const NODE_HARD_TIMEOUT_FACTOR = 3;
-
-/** fetch with a hard deadline. The deadline is enforced by Promise.race, so it
- *  holds even on ancient WebViews without AbortController and with fetch
- *  implementations that ignore `init.signal`; when AbortController IS available
- *  the request is also aborted so the underlying socket is actually freed.
- *  Note: any caller-provided `init.signal` is replaced (no current caller sets
- *  one; `AbortSignal.any` is unavailable on the old WebViews we support). */
-async function fetchWithDeadline(
-  doFetch: typeof fetch,
-  url: string,
-  init: RequestInit,
-  timeoutMs: number,
-  controller: AbortController | null
-): Promise<Response> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      controller?.abort();
-      reject(new Error(`timeout after ${timeoutMs}ms`));
-    }, timeoutMs);
-  });
-  const request = doFetch(url, controller ? { ...init, signal: controller.signal } : init);
-  // If the deadline wins, the late abort/network rejection of the losing fetch
-  // must not surface as an unhandled rejection.
-  request.catch(() => undefined);
-  try {
-    return await Promise.race([request, deadline]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 /** How long a node that returned 502/network-error stays "cut off" before retry. */
 export const NODE_COOLDOWN_MS = 30_000;
@@ -198,7 +169,9 @@ export async function rpcFetchWithFailover(
     body: JSON.stringify(body),
   };
 
-  type Outcome = { base: string; response?: Response; error?: unknown };
+  type Outcome =
+    | { base: string; response: Response; readBody: () => Promise<unknown> }
+    | { base: string; error: unknown };
   const inFlight = new Map<string, { outcome: Promise<Outcome>; abort: () => void }>();
   let nextIndex = 0;
   // A client error ends the failover, but a node already asked alongside may
@@ -209,14 +182,33 @@ export async function rpcFetchWithFailover(
     if (nextIndex >= candidates.length) return;
     const base = candidates[nextIndex++];
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-    const outcome = fetchWithDeadline(doFetch, `${base}${path}`, init, hardMs, controller).then(
-      (response): Outcome => ({ base, response }),
+    const expiresAt = Date.now() + hardMs;
+    const outcome = withRequestDeadline(hardMs, async (request) => {
+      const response = await doFetch(`${base}${path}`, { ...init, signal: request?.signal });
+      if (!response.ok) discardResponse(response, request);
+      // Commit to the first successful headers as before. Bound the body by the
+      // remaining budget without replaying a successful POST on another node.
+      const readBody = (): Promise<unknown> => withRequestDeadline(
+        Math.max(0, expiresAt - Date.now()),
+        () => response.json(),
+      ).catch((err) => {
+        request?.abort();
+        throw err;
+      });
+      return { base, response, readBody };
+    }, controller?.signal).then(
+      (result): Outcome => result,
       (error: unknown): Outcome => ({ base, error }),
     );
     inFlight.set(base, { outcome, abort: () => controller?.abort() });
   };
   const abortRest = (): void => {
-    for (const attempt of inFlight.values()) attempt.abort();
+    for (const attempt of inFlight.values()) {
+      attempt.abort();
+      void attempt.outcome.then((other) => {
+        if ("response" in other && other.response.ok) discardResponse(other.response);
+      });
+    }
     inFlight.clear();
   };
 
@@ -237,10 +229,11 @@ export async function rpcFetchWithFailover(
       launchNext();
       continue;
     }
-    const { base, response, error } = settled;
+    const { base } = settled;
     inFlight.delete(base);
 
-    if (!response) {
+    if ("error" in settled) {
+      const { error } = settled;
       // Network error / hard timeout → cut the node off and try the next one.
       errors.push(`${base}: ${error instanceof Error ? error.message : String(error)}`);
       disableNode(base, nowMs, cooldownMs);
@@ -248,15 +241,17 @@ export async function rpcFetchWithFailover(
       continue;
     }
 
+    const { response } = settled;
     if (response.ok) {
       // Note: an HTTP-200 body carrying an RPC-level `{ error }` is returned as-is
       // (no failover) — the gateway answered, so the caller decides. This matches
       // the prior single-node behaviour; widening failover to RPC-level errors
       // risks masking genuine bad-param/not-found errors.
       abortRest();
+      const data = await settled.readBody();
       enableNode(base); // healthy again
       stickyIndex = nodes.indexOf(base); // remember it for next time
-      return await response.json();
+      return data;
     }
 
     errors.push(`${base}: HTTP ${response.status}`);

@@ -1,4 +1,5 @@
 import { pathForRpcMethod } from "./allowlist";
+import { LocalNodeCache } from "./cache";
 import { LocalNodeCatalogStore } from "./catalog-store";
 import { LOCAL_NODE_CONSTANTS } from "./constants";
 import { LocalNode } from "./node";
@@ -40,15 +41,23 @@ export class LocalNodeManager {
   nodes: LocalNode[] = [];
   nodesmap: Record<string, LocalNode> = {};
   bestnode = "";
-  private bestapplyTimer: ReturnType<typeof setInterval> | null = null;
-  private ready = false;
+  readonly cache: LocalNodeCache;
   private initPromise: Promise<void> | null = null;
+  private discovery: Promise<number> | null = null;
+  private nextDiscovery = 0;
+  private retryAfter = 0;
+  private cursor = 0;
+  private generation = 0;
+  private controller?: AbortController;
+  private readonly waiters = new Map<number, {
+    promise: Promise<boolean>;
+    finish: (ready: boolean) => void;
+  }>();
   private rpcId = 1;
   private readonly tls: boolean;
   private readonly store: LocalNodeCatalogStore;
   private readonly now: () => number;
   private lastTouch = 0;
-  private suspended = true;
 
   constructor(
     opts?: {
@@ -60,6 +69,7 @@ export class LocalNodeManager {
     this.tls = resolveDefaultTls(opts?.tls);
     this.store = opts?.store ?? new LocalNodeCatalogStore();
     this.now = opts?.now ?? Date.now;
+    this.cache = new LocalNodeCache({ now: this.now });
   }
 
   private addNode(meta: SeedMeta): LocalNode {
@@ -106,96 +116,82 @@ export class LocalNodeManager {
   }
 
   private async probeNode(node: LocalNode): Promise<boolean> {
+    const generation = this.generation;
     try {
       const info = (await this.requestRpc(node, "getnodeinfo", [], {
         timeout: LOCAL_NODE_CONSTANTS.HEALTH_TIMEOUT_MS,
-      })) as {
-        version?: string;
-        versioncode?: number;
-        chain?: string;
-        height?: number;
-        lastblock?: { height?: number };
-      };
+        probe: true,
+      })) as Parameters<LocalNode["markFromNodeInfo"]>[0] & { bchain?: string };
+      if (generation !== this.generation) return false;
+      const height = Number(info?.lastblock?.height ?? info?.height);
+      const chain = info?.chain ?? info?.bchain;
       if (
-        info?.version &&
-        LOCAL_NODE_CONSTANTS.BAD_NODE_VERSIONS.includes(info.version)
-      ) {
-        node.canuse = false;
-        return false;
-      }
-      node.markFromNodeInfo(info ?? {});
+        !height || !Number.isSafeInteger(height) || height < 0 ||
+        (chain && chain !== "main") ||
+        LOCAL_NODE_CONSTANTS.BAD_NODE_VERSIONS.includes(info.version ?? "")
+      ) return false;
+      node.markFromNodeInfo({ ...info, height, chain });
+      const key = this.cache.cacheKey("getnodeinfo", [], node.key);
+      if (key) this.cache.set(key, info, "getnodeinfo");
       return true;
     } catch {
-      node.canuse = false;
       return false;
     }
   }
 
-  async init(): Promise<void> {
+  init(sample = false): Promise<void> {
     if (this.initPromise) return this.initPromise;
-    this.initPromise = this.doInit();
+    if (this.isReady() || this.now() < this.retryAfter) return Promise.resolve();
+    if (this.canuseNodes().length) this.suspend();
+    const generation = this.generation;
+    if (typeof AbortController !== "undefined") this.controller ??= new AbortController();
+    this.initPromise = this.scan(generation, sample).finally(() => {
+      if (generation !== this.generation) return;
+      this.initPromise = null;
+      const ready = this.selectbest() !== null;
+      const timedOutSample = sample && !this.waiters.size;
+      this.retryAfter = ready || timedOutSample ? 0 : this.now() + LOCAL_NODE_CONSTANTS.RETRY_COOLDOWN_MS;
+      this.finishWaiters(ready);
+    });
     return this.initPromise;
   }
 
-  private async doInit(): Promise<void> {
-    await this.store.open();
-    for (const seed of getTrustSeeds()) this.addNode(seed);
-
-    const catalog = await this.store.list(LOCAL_NODE_CONSTANTS.STORE_RELOAD_LIMIT);
-    for (const doc of catalog) {
-      if (LOCAL_NODE_CONSTANTS.BAD_NODE_VERSIONS.includes(doc.version ?? "")) continue;
-      this.addNode(doc);
-    }
-
-    const notInited = this.nodes.filter((n) => !n.inited);
-    const batch = notInited.slice(0, LOCAL_NODE_CONSTANTS.INI_NODE_COUNT);
-    await Promise.all(batch.map((n) => this.probeNode(n)));
-
-    // Ensure we have at least a few canuse nodes — probe more if needed.
-    let usable = this.canuseNodes().length;
-    let offset = LOCAL_NODE_CONSTANTS.INI_NODE_COUNT;
-    while (
-      usable < LOCAL_NODE_CONSTANTS.MIN_NODES_COUNT &&
-      offset < this.nodes.length
-    ) {
-      const next = this.nodes.slice(offset, offset + 3);
-      offset += 3;
-      await Promise.all(next.map((n) => this.probeNode(n)));
-      usable = this.canuseNodes().length;
-    }
-
-    await this.persistCatalog();
-    this.selectbest();
-    this.ready = true;
-    this.suspended = false;
-    this.lastTouch = this.now();
-    this.startBestapply();
-  }
-
-  private async persistCatalog(): Promise<void> {
-    const docs = this.nodes
-      .filter((n) => n.inited)
-      .map((n) => n.export() as { key: string } & SeedMeta);
-    await this.store.upsertMany(docs);
-  }
-
-  private startBestapply(): void {
-    this.stopBestapply();
-    this.bestapplyTimer = setInterval(() => {
-      if (this.suspended) return;
-      if (this.now() - this.lastTouch > LOCAL_NODE_CONSTANTS.IDLE_SUSPEND_MS) {
-        this.suspend();
-        return;
+  private async scan(generation: number, sample: boolean): Promise<void> {
+    if (!this.nodes.length) {
+      await this.store.open();
+      const catalog = await this.store.list(LOCAL_NODE_CONSTANTS.STORE_RELOAD_LIMIT);
+      if (generation !== this.generation) return;
+      for (const seed of getTrustSeeds()) this.addNode(seed);
+      for (const doc of catalog) {
+        if (doc.allowRpc !== false && !LOCAL_NODE_CONSTANTS.BAD_NODE_VERSIONS.includes(doc.version ?? "")) {
+          this.addNode(doc);
+        }
       }
-      this.selectbest();
-    }, LOCAL_NODE_CONSTANTS.BESTAPPLY_INTERVAL_MS);
-  }
-
-  private stopBestapply(): void {
-    if (this.bestapplyTimer) {
-      clearInterval(this.bestapplyTimer);
-      this.bestapplyTimer = null;
     }
+
+    // One worker per desired healthy seed. A slow seed doesn't block the others.
+    // On repeated outages rotate through a small sample instead of rescanning all.
+    let remaining = this.retryAfter
+      ? Math.min(this.nodes.length, LOCAL_NODE_CONSTANTS.INI_NODE_COUNT)
+      : this.nodes.length;
+    const worker = async (): Promise<void> => {
+      while (generation === this.generation && remaining > 0) {
+        remaining--;
+        const node = this.nodes[this.cursor];
+        this.cursor = (this.cursor + 1) % this.nodes.length;
+        const ok = await this.probeNode(node);
+        if (generation !== this.generation) return;
+        // A boot-offer sample may have already expired. Only a longer-lived
+        // caller (e.g. a real RPC) should keep searching past the first batch.
+        if (sample && !this.waiters.size && !ok) return;
+        if (ok) {
+          this.bestnode ||= node.key;
+          this.finishWaiters(true);
+          return;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: LOCAL_NODE_CONSTANTS.MIN_NODES_COUNT }, worker));
   }
 
   touch(): void {
@@ -203,37 +199,65 @@ export class LocalNodeManager {
   }
 
   suspend(): void {
-    this.suspended = true;
-    this.stopBestapply();
+    // Prefer a previously reachable route on the next handover. Preserve the
+    // rotating cursor when no route has succeeded.
+    const best = this.nodes.findIndex((node) => node.key === this.bestnode && node.canuse);
+    if (best >= 0) this.cursor = best;
+    this.generation++;
+    this.controller?.abort();
+    this.controller = undefined;
+    this.initPromise = null;
+    this.discovery = null;
+    this.retryAfter = 0;
+    this.bestnode = "";
+    this.cache.clear();
+    for (const node of this.nodes) node.canuse = false;
+    this.finishWaiters(false);
   }
 
-  async ensureActive(): Promise<void> {
-    this.touch();
-    if (!this.ready) await this.init();
-    if (this.suspended) {
-      this.suspended = false;
-      this.startBestapply();
+  async ensureActive(timeoutMs: number = LOCAL_NODE_CONSTANTS.WAIT_READY_MS): Promise<boolean> {
+    if (this.isReady()) return true;
+    if (!this.initPromise) {
+      void this.init(timeoutMs < LOCAL_NODE_CONSTANTS.HEALTH_TIMEOUT_MS).catch(() => undefined);
     }
+    return this.waitreadywithrating(timeoutMs);
   }
 
   isReady(): boolean {
-    return this.ready && this.canuseNodes().length > 0;
+    // Expire lazily without a periodic timer. Only network replies refresh the
+    // timestamp, so repeated UI pings cannot keep a stale route alive forever.
+    return this.now() - this.lastTouch < LOCAL_NODE_CONSTANTS.IDLE_SUSPEND_MS &&
+      this.canuseNodes().length > 0;
   }
 
-  async waitreadywithrating(timeoutMs: number = LOCAL_NODE_CONSTANTS.WAIT_READY_MS): Promise<boolean> {
-    const start = this.now();
-    while (this.now() - start < timeoutMs) {
-      if (this.canuseNodes().some((n) => n.rating() > 0 || n.canuse)) return true;
-      await new Promise((r) => setTimeout(r, LOCAL_NODE_CONSTANTS.WAIT_READY_INTERVAL_MS));
-    }
-    return this.canuseNodes().length > 0;
+  private finishWaiters(ready: boolean): void {
+    for (const waiter of this.waiters.values()) waiter.finish(ready);
+  }
+
+  waitreadywithrating(timeoutMs: number = LOCAL_NODE_CONSTANTS.WAIT_READY_MS): Promise<boolean> {
+    if (this.isReady()) return Promise.resolve(true);
+    if (!this.initPromise || timeoutMs <= 0) return Promise.resolve(false);
+    const pending = this.waiters.get(timeoutMs);
+    if (pending) return pending.promise;
+
+    let finish!: (ready: boolean) => void;
+    const promise = new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      finish = (ready) => {
+        clearTimeout(timer);
+        this.waiters.delete(timeoutMs);
+        resolve(ready);
+      };
+    });
+    this.waiters.set(timeoutMs, { promise, finish });
+    return promise;
   }
 
   async requestRpc(
     node: LocalNode,
     method: string,
     parameters: unknown[] = [],
-    rpcOpts?: { timeout?: number; path?: "/public/" | "/post/" },
+    rpcOpts?: { probe?: boolean; timeout?: number; path?: "/public/" | "/post/" },
   ): Promise<unknown> {
     const path =
       rpcOpts?.path ??
@@ -247,17 +271,29 @@ export class LocalNodeManager {
       path === "/post/"
         ? buildPostUrl(node.host, port, this.tls)
         : buildPublicUrl(node.host, port, this.tls);
+    const generation = this.generation;
+    const write = path === "/post/" || method === "sendcomment";
     const started = this.now();
     const params = Array.isArray(parameters) ? parameters : [parameters];
     const body = buildJsonRpcBody(method, params, this.rpcId++);
 
+    let received = false;
     try {
       const raw = await localNodeRequest({
         url,
         method: "POST",
         body,
+        probe: rpcOpts?.probe,
+        signal: write ? undefined : this.controller?.signal,
         timeout: rpcOpts?.timeout ?? LOCAL_NODE_CONSTANTS.DEFAULT_RPC_TIMEOUT_MS,
       });
+      if (generation !== this.generation) {
+        if (write) return unwrapJsonRpc(raw);
+        throw { code: -1, message: "cancelled" };
+      }
+      received = true;
+      this.touch();
+      node.recordTransport(true);
       const result = unwrapJsonRpc(raw);
       node.recordRpcResult({
         success: true,
@@ -267,7 +303,12 @@ export class LocalNodeManager {
       });
       return result;
     } catch (err) {
+      if (generation !== this.generation) throw { code: -1, message: "cancelled" };
       const mapped = mapTransportError(err);
+      if (!received && (mapped.code === 0 || mapped.code === 408 || mapped.code >= 500)) {
+        node.recordTransport(false);
+        if (!node.canuse && this.bestnode === node.key) this.bestnode = "";
+      }
       node.recordRpcResult({
         success: false,
         code: mapped.code || 408,
@@ -281,51 +322,63 @@ export class LocalNodeManager {
   /**
    * Lightweight peer discovery via getpeerinfo on one canuse node.
    */
-  async discoverPeers(): Promise<number> {
+  discoverPeers(): Promise<number> {
+    if (this.discovery) return this.discovery;
+    if (this.now() < this.nextDiscovery || !this.isReady()) return Promise.resolve(0);
     const source = this.selectbest();
-    if (!source) return 0;
-    let added = 0;
-    try {
-      const peers = (await this.requestRpc(source, "getpeerinfo", [])) as Array<{
-        addr?: string;
-      }>;
-      if (!Array.isArray(peers)) return 0;
-      const candidates = peers
-        .map((p) => p.addr)
-        .filter((a): a is string => typeof a === "string" && !a.includes(".i2p"))
-        .slice(0, LOCAL_NODE_CONSTANTS.DISCOVERY_PEER_ASK_BATCH);
+    if (!source) return Promise.resolve(0);
+    const generation = this.generation;
+    this.nextDiscovery = this.now() + LOCAL_NODE_CONSTANTS.PEERNODES_CHECK_MS;
+    this.discovery = this.discoverFrom(source, generation).catch(() => 0).finally(() => {
+      if (generation === this.generation) this.discovery = null;
+    });
+    return this.discovery;
+  }
 
-      for (const addr of candidates) {
-        const host = addr.split(":")[0];
-        if (!host || this.nodesmap[`${host}:${LOCAL_NODE_CONSTANTS.WEB_PORT}`]) continue;
-        const node = this.addNode({
-          host,
-          port: LOCAL_NODE_CONSTANTS.WEB_PORT,
-          sport: LOCAL_NODE_CONSTANTS.SECURE_WEB_PORT,
-          ws: LOCAL_NODE_CONSTANTS.WS_PORT,
-          sws: LOCAL_NODE_CONSTANTS.SECURE_WS_PORT,
-          name: host,
-          peer: true,
-          addedby: source.key,
-          allowRpc: true,
-        });
-        const ok = await this.probeNode(node);
-        if (ok) added += 1;
-        if (added >= LOCAL_NODE_CONSTANTS.DISCOVERY_ASK_SUCCESS_CAP) break;
+  private async discoverFrom(source: LocalNode, generation: number): Promise<number> {
+    const capacity = LOCAL_NODE_CONSTANTS.STORE_RELOAD_LIMIT - this.nodes.filter((n) => n.peer).length;
+    if (capacity <= 0) return 0;
+    const peers = await this.requestRpc(source, "getpeerinfo", []);
+    if (!Array.isArray(peers)) return 0;
+    const added: LocalNode[] = [];
+    const seen = new Set<string>();
+    for (const entry of peers) {
+      if (generation !== this.generation) return 0;
+      const addr: unknown = entry?.addr;
+      if (typeof addr !== "string" || !/^[\w.-]+(:\d+)?$/.test(addr)) continue;
+      const host = addr.split(":")[0];
+      const key = `${host}:${LOCAL_NODE_CONSTANTS.WEB_PORT}`;
+      if (host.endsWith(".i2p") || this.nodesmap[key] || seen.has(key)) continue;
+      seen.add(key);
+      const node = new LocalNode({
+        host,
+        port: LOCAL_NODE_CONSTANTS.WEB_PORT,
+        sport: LOCAL_NODE_CONSTANTS.SECURE_WEB_PORT,
+        ws: LOCAL_NODE_CONSTANTS.WS_PORT,
+        sws: LOCAL_NODE_CONSTANTS.SECURE_WS_PORT,
+        name: host,
+        peer: true,
+        addedby: source.key,
+      }, { now: this.now });
+      const ok = await this.probeNode(node);
+      if (generation !== this.generation) return 0;
+      if (ok) {
+        this.nodes.push(node);
+        this.nodesmap[key] = node;
+        added.push(node);
       }
-      await this.persistCatalog();
-    } catch {
-      /* discovery is best-effort */
+      if (added.length >= capacity || seen.size >= LOCAL_NODE_CONSTANTS.DISCOVERY_PEER_ASK_BATCH) break;
     }
-    return added;
+    if (added.length) await this.store.upsertMany(added.map((node) => node.export()));
+    return added.length;
   }
 
   async destroy(): Promise<void> {
     this.suspend();
-    await this.store.close();
     this.nodes = [];
     this.nodesmap = {};
-    this.ready = false;
-    this.initPromise = null;
+    this.cursor = 0;
+    this.nextDiscovery = 0;
+    await this.store.close();
   }
 }

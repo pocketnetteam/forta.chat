@@ -197,34 +197,20 @@ export function useMessages() {
 
     const trimmed = truncateMessage(content.trim());
 
-    // ── Dexie path: optimistic insert FIRST, then validate & enqueue ──
+    // Persist the optimistic row and its work together. Android can kill
+    // the WebView between two separate IndexedDB commits.
     if (isChatDbReady()) {
-      let localClientId: string | undefined;
       try {
         const dbKit = getChatDb();
-
-        // 1. Optimistic insert — message appears in UI immediately via liveQuery
-        const localMsg = await dbKit.messages.createLocal({
-          roomId,
-          senderId: authStore.address ?? "",
-          content: trimmed,
-          type: MessageType.text,
+        const { db } = dbKit;
+        const localMsg = await db.transaction("rw", [db.messages, db.rooms, db.pendingOps], async () => {
+          const local = await dbKit.messages.createLocal({
+            roomId, senderId: authStore.address ?? "", content: trimmed, type: MessageType.text,
+          });
+          await dbKit.syncEngine.enqueue("send_message", roomId,
+            { content: trimmed, ...(previewDismissed ? { noPreview: true } : {}) }, local.clientId);
+          return local;
         });
-        localClientId = localMsg.clientId;
-
-        // 2. Enqueue for background sync. If the Matrix client isn't ready yet
-        //    (boot / re-init window) the SyncEngine holds the op as "pending"
-        //    and flushes it once the client is ready, instead of an instant
-        //    failure (WEE-85). Real failures still surface after retry
-        //    exhaustion → "failed" (incl. chat-list preview, via markFailed).
-        //    (no linkPreview in payload — always async)
-        await dbKit.syncEngine.enqueue(
-          "send_message",
-          roomId,
-          { content: trimmed, ...(previewDismissed ? { noPreview: true } : {}) },
-          localMsg.clientId,
-        );
-
         // 4. Async preview fetch — fire-and-forget, skip if user dismissed preview
         if (!previewDismissed) {
           const url = detectUrl(trimmed);
@@ -242,22 +228,10 @@ export function useMessages() {
 
         return true;
       } catch (e) {
-        console.error("[sendMessage] Dexie path failed:", {
-          roomId, clientId: localClientId, error: (e as Error).message, stack: (e as Error).stack,
-        });
-        // If optimistic insert succeeded but enqueue failed — mark as failed so user sees error
-        if (localClientId) {
-          try {
-            const dbKit = getChatDb();
-            await dbKit.messages.markFailed(localClientId, describeSendError(e));
-          } catch { /* already logging above */ }
-          return true; // message IS visible (as failed)
-        }
-        // Optimistic insert itself failed — fall through to legacy path
-        console.warn("[sendMessage] Falling back to legacy path");
+        console.error("[sendMessage] Could not persist outgoing message:", e);
+        return false; // Transaction rolled back. Restore the draft.
       }
     }
-
     // ── Legacy path: optimistic addMessage + direct Matrix API call ──
     const matrixService = getMatrixClientService();
     const tempId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
@@ -584,13 +558,8 @@ export function useMessages() {
       return false;
     }
 
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) {
-      sendDiag("audio:matrix-not-ready");
-      reportSendError(new SendError("matrixNotReady", "Matrix client not ready", { fileName: file.name, kind: "audio" }));
-      return false;
-    }
-
+    // Keep recordings through a reconnect. SyncEngine gates actual network
+    // work on Matrix readiness and loads the room before encrypting.
     const audioMime = resolveMime(file);
     const localBlobUrl = URL.createObjectURL(file);
 
@@ -611,65 +580,76 @@ export function useMessages() {
     }
 
     const dbKit = getChatDb();
-    const localMsg = await dbKit.messages.createLocal({
-      roomId,
-      senderId: authStore.address ?? "",
-      content: "Audio",
-      type: MessageType.audio,
-      fileInfo: {
-        name: file.name,
-        type: audioMime,
-        size: file.size,
-        url: localBlobUrl,
-        duration: durationSec,
-        waveform: options.waveform,
-        // Voice recordings created via VoiceRecorder are always voice messages;
-        // recipients without an MSC3245 marker (older app versions) keep the
-        // waveform-presence heuristic as a fallback.
-        isVoice: true,
-      },
-      forwardedFrom: options.forwardedFrom,
-      localBlobUrl,
-      uploadProgress: 0,
-    });
+    const { db } = dbKit;
+    try {
+      const clientId = await db.transaction("rw", [db.messages, db.rooms, db.attachments, db.pendingOps], async () => {
+        const localMsg = await dbKit.messages.createLocal({
+          roomId,
+          senderId: authStore.address ?? "",
+          content: "Audio",
+          type: MessageType.audio,
+          fileInfo: {
+            name: file.name,
+            type: audioMime,
+            size: file.size,
+            url: localBlobUrl,
+            duration: durationSec,
+            waveform: options.waveform,
+            // Voice recordings created via VoiceRecorder are always voice messages;
+            // recipients without an MSC3245 marker (older app versions) keep the
+            // waveform-presence heuristic as a fallback.
+            isVoice: true,
+          },
+          forwardedFrom: options.forwardedFrom,
+          localBlobUrl,
+          uploadProgress: 0,
+        });
 
-    const attachmentId = await dbKit.db.attachments.add({
-      messageLocalId: localMsg.localId!,
-      fileName: file.name,
-      mimeType: audioMime,
-      size: file.size,
-      localBlob: file,
-      status: "local",
-    });
+        const attachmentId = await dbKit.db.attachments.add({
+          messageLocalId: localMsg.localId!,
+          fileName: file.name,
+          mimeType: audioMime,
+          size: file.size,
+          localBlob: file,
+          status: "local",
+        });
 
-    const intWaveform = options.waveform?.map((v: number) => Math.round(v * 1024));
+        const intWaveform = options.waveform?.map((v: number) => Math.round(v * 1024));
 
-    await dbKit.syncEngine.enqueue(
-      "send_file",
-      roomId,
-      {
-        fileName: file.name,
-        mimeType: audioMime,
-        msgtype: "m.audio",
-        attachmentId,
-        body: "Audio",
-        eventInfo: {
-          mimetype: audioMime,
-          size: Math.round(file.size),
-          duration: durationSec ? Math.round(durationSec * 1000) : undefined,
-          waveform: intWaveform,
-        },
-        // MSC3245 voice marker — canonical Matrix signal that this m.audio
-        // event is a voice recording, not a regular audio file. Lets Element /
-        // Cinny / future Forta builds tell the two apart without inspecting
-        // the waveform (forta-bugs#841 / WEE-50).
-        eventExtras: { "org.matrix.msc3245.voice": {} },
-        ...(options.forwardedFrom ? { forwardedFrom: options.forwardedFrom } : {}),
-      },
-      localMsg.clientId,
-    );
-    sendDiag("audio:enqueued", { clientId: localMsg.clientId });
-    return true;
+        await dbKit.syncEngine.enqueue(
+          "send_file",
+          roomId,
+          {
+            fileName: file.name,
+            mimeType: audioMime,
+            msgtype: "m.audio",
+            attachmentId,
+            body: "Audio",
+            eventInfo: {
+              mimetype: audioMime,
+              size: Math.round(file.size),
+              duration: durationSec ? Math.round(durationSec * 1000) : undefined,
+              waveform: intWaveform,
+            },
+            // MSC3245 voice marker — canonical Matrix signal that this m.audio
+            // event is a voice recording, not a regular audio file. Lets Element /
+            // Cinny / future Forta builds tell the two apart without inspecting
+            // the waveform (forta-bugs#841 / WEE-50).
+            eventExtras: { "org.matrix.msc3245.voice": {} },
+            ...(options.forwardedFrom ? { forwardedFrom: options.forwardedFrom } : {}),
+          },
+          localMsg.clientId,
+        );
+        return localMsg.clientId;
+      });
+      sendDiag("audio:enqueued", { clientId });
+      return true;
+    } catch (cause) {
+      URL.revokeObjectURL(localBlobUrl);
+      console.error("[sendAudio] Could not persist recording:", cause);
+      reportSendError(new SendError("dbNotReady", "Could not save recording", { kind: "audio", cause }));
+      return false;
+    }
   };
 
   /** Send a video circle (video note) message — circular video like Telegram.
@@ -2050,69 +2030,15 @@ export function useMessages() {
     }
   };
 
-  /** Retry a failed text message by re-enqueuing it in SyncEngine */
+  /** Retry by stable local identity. The queue checks the current DB state atomically. */
   const retryMessage = async (message: Message) => {
-    if (message.status !== MessageStatus.failed) return;
-    if (!isChatDbReady()) return;
-
-    const roomId = message.roomId;
-    const mKey = (message as Message & { _key?: string })._key;
-    if (!mKey) {
-      console.warn("[retryMessage] No _key (clientId) — legacy-path message, retry not supported", { messageId: message.id });
-      return;
-    }
-
-    const dbKit = getChatDb();
-    const localMsg = await dbKit.messages.getByClientId(mKey);
-    if (!localMsg) return;
-
-    // Reset status to pending
-    await dbKit.messages.updateStatus({ clientId: mKey }, "pending");
-    // WEE-64: mirror the reset onto the chat-list preview so the sidebar shows
-    // "отправляется" (not a stale error) while the retry is in flight. Guarded
-    // to the still-last-message case inside the repository.
-    await dbKit.rooms.syncLastMessageLocalStatus(roomId, localMsg.timestamp, "pending");
-
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) {
-      console.error("[retryMessage] Matrix client still not ready", { roomId, clientId: mKey });
-      await dbKit.messages.markFailed(mKey, "Matrix client not ready");
-      // WEE-64: this retry never reaches SyncEngine.markMessageFailed, so mirror
-      // the failed badge onto the preview here (still-last guard in the repo).
-      await dbKit.rooms.syncLastMessageLocalStatus(roomId, localMsg.timestamp, "failed");
-      return;
-    }
-
+    if (message.status !== MessageStatus.failed || !message._key || !isChatDbReady()) return;
     try {
-      await dbKit.syncEngine.enqueue(
-        "send_message",
-        roomId,
-        {
-          content: localMsg.content,
-          ...(localMsg.replyTo ? { replyToEventId: localMsg.replyTo.id } : {}),
-          ...(localMsg.linkPreview ? {
-            linkPreview: {
-              url: localMsg.linkPreview.url,
-              site_name: localMsg.linkPreview.siteName,
-              title: localMsg.linkPreview.title,
-              description: localMsg.linkPreview.description,
-              image_url: localMsg.linkPreview.imageUrl,
-              image_width: localMsg.linkPreview.imageWidth,
-              image_height: localMsg.linkPreview.imageHeight,
-            },
-          } : {}),
-        },
-        mKey,
-      );
+      await getChatDb().syncEngine.retryTextMessage(message.roomId, message._key);
     } catch (e) {
-      console.error("[retryMessage] Failed to enqueue:", e);
-      await dbKit.messages.markFailed(mKey, describeSendError(e));
-      // WEE-64: enqueue failed before SyncEngine took over — keep the preview
-      // consistent with the failed message (still-last guard in the repo).
-      await dbKit.rooms.syncLastMessageLocalStatus(roomId, localMsg.timestamp, "failed");
+      console.error("[retryMessage] Could not retry send:", e);
     }
   };
-
   /** Cancel a failed text send: the message leaves the chat and the queue. */
   const cancelFailedMessage = async (message: Message): Promise<void> => {
     if (message.status !== MessageStatus.failed) return;

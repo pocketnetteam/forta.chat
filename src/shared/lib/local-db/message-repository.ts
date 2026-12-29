@@ -340,10 +340,11 @@ export class MessageRepository {
     return content;
   }
 
-  /** A verified live echo can arrive before confirmSent. Keep pending media state until the send completes. */
+  /** A verified live echo can be the only acknowledgement if the PUT response is lost. */
   async rememberOwnEcho(echo: EchoIdentity): Promise<boolean> {
     if (!echo.eventId || !echo.senderMatrixId || !echo.clientId) return false;
-    return this.db.transaction("rw", this.db.messages, async () => {
+    const eventId = echo.eventId;
+    return this.db.transaction("rw", [this.db.messages, this.db.rooms, this.db.attachments], async () => {
       const rows = await this.db.messages.where("clientId").equals(echo.clientId)
         .filter(row => matchesEcho(row, echo)).limit(2).toArray();
       const row = rows[0];
@@ -351,8 +352,26 @@ export class MessageRepository {
       if (!row.eventId || !row.senderMatrixId) {
         await this.db.messages.update(row.localId, { eventId: echo.eventId, senderMatrixId: echo.senderMatrixId });
       }
+      if (row.status !== "synced" || row.localBlobUrl) await this.finishOwnEcho(row, eventId);
       return true;
     });
+  }
+
+  /** Restore the URL and the exact encryption metadata persisted before
+   *  the PUT. A WebView blob URL is valid only in the creating document. */
+  async finishOwnEcho(row: LocalMessage, eventId: string): Promise<void> {
+    if (row.fileInfo && row.localId && isOptimisticOnlyFileUrl(row.fileInfo.url)) {
+      const upload = await this.db.attachments.where("messageLocalId").equals(row.localId)
+        .filter(a => a.status === "uploaded" && isServerFileUrl(a.remoteUrl)).first();
+      if (upload?.remoteUrl) {
+        await this.confirmMediaSent(row.clientId, eventId, {
+          ...row.fileInfo, url: upload.remoteUrl,
+          ...(upload.encryptionSecrets ? { secrets: upload.encryptionSecrets as typeof row.fileInfo.secrets } : {}),
+        }, row.roomId);
+        return;
+      }
+    }
+    await this.confirmSent(row.clientId, eventId, row.roomId);
   }
 
   /** Insert or update a message from the server (incoming sync).
@@ -675,6 +694,8 @@ export class MessageRepository {
     // `uploadProgress: undefined` would leave a stale percent on the bubble
     // and a missing `sendError` arg would never clear a previous value.
     const apply = (msg: LocalMessage) => {
+      // A server echo may arrive between the queue's last check and this write.
+      if (identifier.clientId && status === "failed" && (msg.eventId || msg.status === "synced")) return;
       msg.status = status;
       if (status === "failed") {
         if (sendError) msg.sendError = sendError;
@@ -731,12 +752,21 @@ export class MessageRepository {
 
   /** Update the eventId on a pending message (after server confirms) */
   async confirmSent(clientId: string, eventId: string, roomId?: string): Promise<void> {
-    await this.db.transaction("rw", this.db.messages, async () => {
+    await this.db.transaction("rw", [this.db.messages, this.db.rooms], async () => {
       const local = await this.reconcileConfirmedRow(clientId, eventId, roomId);
-      if (local?.localId) await this.db.messages.update(local.localId, {
-        eventId, status: "synced", serverTs: Date.now(),
+      if (!local?.localId) return;
+      await this.db.messages.update(local.localId, {
+        eventId, status: "synced", serverTs: Date.now(), sendError: undefined,
+        uploadProgress: undefined, uploadPhase: undefined, localBlobUrl: undefined,
       });
+      await this.confirmPreview(local, eventId);
     });
+  }
+
+  private async confirmPreview(local: LocalMessage, eventId: string): Promise<void> {
+    const room = await this.db.rooms.get(local.roomId);
+    if (room?.lastMessageTimestamp !== local.timestamp) return;
+    await this.db.rooms.update(local.roomId, { lastMessageLocalStatus: "synced", lastMessageEventId: eventId });
   }
 
   /** Drop rows that already hold `eventId` under a different clientId.
@@ -796,13 +826,11 @@ export class MessageRepository {
         serverTs: Date.now(),
         fileInfo: serverFileInfo,
         uploadProgress: undefined,
+        uploadPhase: undefined,
+        sendError: undefined,
         localBlobUrl: undefined,
       });
-      // Update room list status — mirrors what syncSendMessage does in sync-engine.ts:228-231
-      await this.db.rooms.update(roomId, {
-        lastMessageLocalStatus: "synced" as LocalMessageStatus,
-        lastMessageEventId: eventId,
-      });
+      await this.confirmPreview(local, eventId);
     });
   }
 
@@ -819,16 +847,18 @@ export class MessageRepository {
     );
   }
 
-  /** Only legacy uploads without a live queue entry are orphaned on reload.
-   *  The queue owns both retries and the final status of persisted sends.
+  /** Recover legacy uploads and interrupted text inserts in the same startup
+   *  scan. The queue owns retries and the final status of persisted sends.
    *  @param maxAgeMs — only recover messages older than this (default 2 min) */
   async recoverStuckMedia(maxAgeMs = 2 * 60 * 1000): Promise<number> {
     const cutoff = Date.now() - maxAgeMs;
     const keys = await this.roomStatusKeys("pending");
-    return this.db.transaction("rw", [this.db.messages, this.db.pendingOps], async () => {
+    return this.db.transaction("rw", [this.db.messages, this.db.pendingOps, this.db.attachments, this.db.rooms], async () => {
       const queued = new Set<string>();
+      const queuedText = new Set<string>();
       await this.db.pendingOps.where("status").anyOf("pending", "syncing").each(op => {
         if (op.type === "send_file") queued.add(op.clientId);
+        if (op.type === "send_message") queuedText.add(op.clientId);
       });
       // Older versions could already have marked a live upload failed and
       // removed its progress (and thus the Cancel control) on a previous boot.
@@ -843,15 +873,25 @@ export class MessageRepository {
       }
       let count = 0;
       for (const key of keys) {
-        count += await this.db.messages
-          .where("[roomId+status]")
-          .equals(key)
-          .filter(m => !m.eventId && m.uploadProgress !== undefined && m.timestamp < cutoff && !queued.has(m.clientId))
-          .modify((msg) => {
-            msg.status = "failed";
-            delete msg.uploadProgress;
-            delete msg.uploadPhase;
-          });
+        // Previous builds dropped the op on a verified echo without
+        // finishing the message. There may be no work left for SyncEngine.
+        const stranded = await this.db.messages.where("[roomId+status]").equals(key)
+          .filter(m => m.timestamp < cutoff && !queued.has(m.clientId) && !queuedText.has(m.clientId)
+            && !m.softDeleted && !m.deleted).toArray();
+        for (const row of stranded) {
+          if (row.eventId) {
+            await this.finishOwnEcho(row, row.eventId);
+            continue;
+          }
+          // A pre-transaction build could die between createLocal and
+          // enqueue. Never guess delivery from the body or silently resend.
+          const ownText = row.type === MessageType.text && this.owner?.address === row.senderId
+            && !!row.clientId && !row.clientId.startsWith("srv_")
+            && (!row.senderMatrixId || row.senderMatrixId === this.owner.getMatrixId());
+          if (row.uploadProgress === undefined && !ownText) continue;
+          await this.markFailed(row.clientId);
+          count++;
+        }
       }
       return count;
     });

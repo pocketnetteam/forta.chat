@@ -2,6 +2,7 @@
 import { useProxyStore, type ProxyListItem } from "@/entities/proxy";
 import {
   getSharedLocalNodeProxy,
+  pingGateway,
   setNodeFailoverStickyIndex,
   configurePocketnetNodes,
 } from "@/shared/lib/pocketnet";
@@ -37,11 +38,15 @@ const healthColor = computed(() => {
   }
 });
 
+let healthCheck = 0;
+
 async function refreshHealth(): Promise<void> {
+  const check = ++healthCheck;
   proxyStore.setHealth("checking");
   try {
     if (proxyStore.shouldUseLocal()) {
       const ok = await getSharedLocalNodeProxy().ping();
+      if (check !== healthCheck) return;
       proxyStore.setHealth(ok ? "ok" : "error", ok ? t("proxy.localReady") : t("proxy.localEmpty"));
       return;
     }
@@ -51,17 +56,15 @@ async function refreshHealth(): Promise<void> {
       proxyStore.setHealth("error", t("proxy.healthError"));
       return;
     }
-    const res = await fetch(`${target}/rpc/getnodeinfo`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ method: "getnodeinfo", parameters: [] }),
-    });
+    const res = await pingGateway(target);
+    if (check !== healthCheck) return;
     if (!res.ok) {
-      proxyStore.setHealth("error", `HTTP ${res.status}`);
+      proxyStore.setHealth("error", t("proxy.healthError"));
       return;
     }
     proxyStore.setHealth("ok", target.replace(/^https?:\/\//, ""));
   } catch (e) {
+    if (check !== healthCheck) return;
     proxyStore.setHealth(
       "error",
       e instanceof Error ? e.message : t("proxy.healthError"),

@@ -1,3 +1,4 @@
+import { LOCAL_NODE_CONSTANTS } from "./constants";
 import type { SeedMeta } from "./types";
 
 const STORAGE_KEY = "forta-chat:localnode-catalog-v1";
@@ -21,7 +22,12 @@ export class LocalNodeCatalogStore {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return;
       const parsed = JSON.parse(raw) as CatalogDoc[];
-      if (Array.isArray(parsed)) this.memory = parsed.filter((d) => d?.key && d?.host);
+      if (!Array.isArray(parsed)) return;
+      // Seeds come from the bundled list. Drop legacy seed duplicates on upgrade.
+      this.memory = parsed
+        .filter((d) => d?.key && d?.host && d.peer)
+        .slice(-LOCAL_NODE_CONSTANTS.STORE_RELOAD_LIMIT);
+      if (this.memory.length !== parsed.length) this.flush();
     } catch {
       this.memory = [];
     }
@@ -48,7 +54,6 @@ export class LocalNodeCatalogStore {
   async list(limit?: number): Promise<CatalogDoc[]> {
     const all = [...this.memory];
     if (limit == null || limit >= all.length) return all;
-    // Shuffle-ish: take from end then start for variety on cold start.
     return all.slice(0, limit);
   }
 
@@ -59,6 +64,7 @@ export class LocalNodeCatalogStore {
       if (idx >= 0) this.memory[idx] = { ...this.memory[idx], ...doc };
       else this.memory.push(doc);
     }
+    this.memory = this.memory.slice(-LOCAL_NODE_CONSTANTS.STORE_RELOAD_LIMIT);
     this.flush();
   }
 

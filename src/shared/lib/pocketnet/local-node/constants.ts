@@ -4,7 +4,7 @@ export const LOCAL_NODE_CONSTANTS = {
   /** Per-seed health probe (dead seeds fail individually; offer decision is separate). */
   HEALTH_TIMEOUT_MS: 12_000,
   WAIT_READY_MS: 30_000,
-  WAIT_READY_INTERVAL_MS: 30,
+  RETRY_COOLDOWN_MS: 15_000,
   MIN_NODES_COUNT: 3,
   INI_NODE_COUNT: 5,
   STORE_RELOAD_LIMIT: 5,
@@ -23,6 +23,7 @@ export const LOCAL_NODE_CONSTANTS = {
   PEERTUBE_LIST_URL:
     "https://raw.githubusercontent.com/shpingalet007/bastyon-peertubes/master/list.json",
   PEERTUBE_VIDEO_HTTP_TIMEOUT_MS: 5500,
+  PEERTUBE_MAX_PARALLEL: 6,
   PEERTUBE_VIDEO_CACHE_TTL_MS: 600_000,
   BAD_NODE_VERSIONS: [
     "0.22.6",

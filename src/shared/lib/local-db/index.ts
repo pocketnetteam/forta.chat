@@ -143,6 +143,7 @@ export function initChatDb(
   fetchPreviewFn?: (url: string) => Promise<import("@/entities/chat/model/types").LinkPreview | null>,
   preloadKeysFn?: (addresses: string[]) => void,
   getMatrixUserId?: () => string | null,
+  getSendRoomCrypto = getRoomCrypto,
 ): ChatDbKit {
   // If same user, return existing kit
   if (currentKit && currentUserId === userId) {
@@ -167,7 +168,7 @@ export function initChatDb(
   const aiChats = new AiChatRepository(db, aiMessages);
   const listened = new ListenedRepository(db);
   const searchCache = new SearchCacheRepository(db);
-  const syncEngine = new SyncEngine(db, messages, rooms, getRoomCrypto, onChange);
+  const syncEngine = new SyncEngine(db, messages, rooms, getSendRoomCrypto, onChange);
   const eventWriter = new EventWriter(db, messages, rooms, users, onChange, fetchPreviewFn);
   const decryptionWorker = new DecryptionWorker(db, async (roomId: string) => {
     const crypto = await getRoomCrypto(roomId);
@@ -247,11 +248,11 @@ export function initChatDb(
       .then(() => syncEngine.processQueue())
       .catch(logCatch("[local-db] Stranded op recovery"));
 
-    // Recover media uploads stuck in "pending" from a previous session (fire-and-forget IIFEs lost on reload/crash)
+    // Recover orphaned sends left by earlier builds without atomic enqueue.
     messages.recoverStuckMedia().then((count) => {
-      if (count > 0) console.info(`[local-db] Recovered ${count} stuck media upload(s) → marked as failed`);
+      if (count > 0) console.info(`[local-db] Recovered ${count} orphaned send(s) → marked as failed`);
     }).catch((e) => {
-      console.warn("[local-db] Stuck media recovery failed:", e);
+      console.warn("[local-db] Outgoing message recovery failed:", e);
     });
 
     messages.cleanupCancelledUploads()

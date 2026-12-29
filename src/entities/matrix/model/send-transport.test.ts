@@ -89,12 +89,31 @@ describe("createSendTimeoutFetch", () => {
     expect(base.mock.calls[0][1]?.signal?.aborted).toBe(true);
   });
 
+  it.each(["no headers", "partial 200", "partial 502"])(
+    "releases the SDK even when the transport ignores abort (%s)", async phase => {
+      vi.useFakeTimers();
+      const base = vi.fn(async (_resource: RequestInfo | URL, _init?: RequestInit) => {
+        if (phase === "no headers") return new Promise<Response>(() => {});
+        return new Response(new ReadableStream({
+          start(controller) { controller.enqueue(new TextEncoder().encode("{")); },
+        }), { status: phase === "partial 200" ? 200 : 502 });
+      });
+      const result = createSendTimeoutFetch(base, 1000)(SEND_URL, { method: "PUT" });
+      const outcome = vi.fn();
+      void result.then(() => outcome("premature success"), error => outcome(error.message));
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(outcome).toHaveBeenCalledWith("Send event timed out after 1000ms");
+      expect(base.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    },
+  );
+
   it("does not time out an answered send", async () => {
     vi.useFakeTimers();
     const response = new Response("{}", { status: 200 });
     const timedFetch = createSendTimeoutFetch(vi.fn(async () => response), 1_000);
 
     await expect(timedFetch(SEND_URL, { method: "PUT" })).resolves.toBe(response);
+    expect(await response.json()).toEqual({});
     await vi.advanceTimersByTimeAsync(5_000);
   });
 

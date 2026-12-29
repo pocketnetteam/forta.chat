@@ -23,6 +23,28 @@ describe("LocalNodeCache", () => {
     expect(produce).toHaveBeenCalledTimes(2);
   });
 
+  it.each([true, false])("does not revive or steal a newer entry after clear (success %s)", async (success) => {
+    const cache = new LocalNodeCache();
+    const key = cache.cacheKey("getuserprofile", [])!;
+    let finish!: () => void;
+    const previous = cache.wrap(key, "getuserprofile", false, () => new Promise((resolve, reject) => {
+      finish = () => success ? resolve("old") : reject(new Error("stale"));
+    })).catch(() => undefined);
+    cache.clear();
+    let complete!: (value: string) => void;
+    const fresh = cache.wrap(key, "getuserprofile", false, () => new Promise<string>((resolve) => {
+      complete = resolve;
+    }));
+    finish();
+    await previous;
+    expect(cache.get(key)).toBeUndefined();
+    const duplicate = vi.fn(async () => "duplicate");
+    const joined = cache.wrap(key, "getuserprofile", false, duplicate);
+    complete("new");
+    await expect(Promise.all([fresh, joined])).resolves.toEqual(["new", "new"]);
+    expect(duplicate).not.toHaveBeenCalled();
+  });
+
   it("skips cache for unknown methods", () => {
     const cache = new LocalNodeCache();
     expect(cache.cacheKey("unknownmethod", [])).toBeNull();

@@ -1,4 +1,5 @@
 import { Capacitor, CapacitorHttp } from "@capacitor/core";
+import { discardResponse, withRequestDeadline } from "../request-deadline";
 import { applyBrowserRelay } from "./browser-relay";
 import { LOCAL_NODE_CONSTANTS } from "./constants";
 import type { TransportError, TransportRequest } from "./types";
@@ -31,28 +32,9 @@ function rejectTransport(code: number, message: string): Promise<never> {
   return Promise.reject(err);
 }
 
-async function fetchWithTimeout(
-  url: string,
-  init: RequestInit,
-  timeoutMs: number,
-  fetchImpl: typeof fetch = fetch,
-): Promise<Response> {
-  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      controller?.abort();
-      reject({ code: 408, message: `timeout after ${timeoutMs}ms` } satisfies TransportError);
-    }, timeoutMs);
-  });
-  const request = fetchImpl(url, controller ? { ...init, signal: controller.signal } : init);
-  request.catch(() => undefined);
-  try {
-    return await Promise.race([request, deadline]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
+// Native requests cannot be cancelled by AbortSignal. Hold a slot until the
+// bridge itself settles, including across rapid offline/online transitions.
+let nativeProbes = 0;
 
 export interface LocalNodeRequestOptions {
   fetchImpl?: typeof fetch;
@@ -92,15 +74,25 @@ export async function localNodeRequest(
 
   if (isNative) {
     try {
-      const response = await CapacitorHttp.request({
-        url: req.url,
-        method,
-        headers,
-        data: req.body ?? undefined,
-        connectTimeout: timeoutMs,
-        readTimeout: timeoutMs,
-        disableRedirects: false,
-      });
+      const response = await withRequestDeadline(timeoutMs, async () => {
+        if (req.probe && nativeProbes >= LOCAL_NODE_CONSTANTS.INI_NODE_COUNT) {
+          return rejectTransport(-1, "probesbusy");
+        }
+        if (req.probe) nativeProbes++;
+        try {
+          return await CapacitorHttp.request({
+            url: req.url,
+            method,
+            headers,
+            data: req.body ?? undefined,
+            connectTimeout: timeoutMs,
+            readTimeout: timeoutMs,
+            disableRedirects: false,
+          });
+        } finally {
+          if (req.probe) nativeProbes--;
+        }
+      }, req.signal);
       if (response.status < 200 || response.status >= 300) {
         return rejectTransport(response.status, `HTTP ${response.status}`);
       }
@@ -114,6 +106,7 @@ export async function localNodeRequest(
       }
       return data;
     } catch (e) {
+      if (e && typeof e === "object" && "code" in e && typeof e.code === "number") throw e;
       const message = e instanceof Error ? e.message : String(e);
       return rejectTransport(0, message);
     }
@@ -136,16 +129,14 @@ export async function localNodeRequest(
   headers = relay.headers;
 
   try {
-    const response = await fetchWithTimeout(
-      url,
-      { method, headers, body },
-      timeoutMs,
-      opts.fetchImpl ?? fetch,
-    );
-    if (!response.ok) {
-      return rejectTransport(response.status, `HTTP ${response.status}`);
-    }
-    return await response.json();
+    return await withRequestDeadline(timeoutMs, async (controller) => {
+      const response = await (opts.fetchImpl ?? fetch)(url, { method, headers, body, signal: controller?.signal });
+      if (!response.ok) {
+        discardResponse(response, controller);
+        return rejectTransport(response.status, `HTTP ${response.status}`);
+      }
+      return response.json();
+    }, req.signal);
   } catch (e) {
     if (e && typeof e === "object" && "code" in e) throw e;
     const message = e instanceof Error ? e.message : String(e);

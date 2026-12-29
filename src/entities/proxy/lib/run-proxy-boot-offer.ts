@@ -86,21 +86,37 @@ export async function runProxyBootOffer(
   store.setHealth("checking");
 
   try {
-    const [remote, localOk] = await Promise.all([
-      race(urls, decisionMs, {
-        timeoutMs: gatewayPingTimeoutMs,
-        onLateWinner: (url) => {
-          if (store.mode !== "auto") return;
-          if (store.offerLocalPending) {
-            store.dismissLocalOffer();
-          }
-          pinRemote(store, urls, url);
-          console.info("[proxy-boot-offer] late remote_ok", url);
-        },
+    const started = Date.now();
+    let lateWinner = false;
+    const remoteCheck = race(urls, decisionMs, {
+      timeoutMs: gatewayPingTimeoutMs,
+      onLateWinner: (url) => {
+        if (store.mode !== "auto") return;
+        lateWinner = true;
+        if (store.offerLocalPending) store.dismissLocalOffer();
+        pinRemote(store, urls, url);
+        console.info("[proxy-boot-offer] late remote_ok", url);
+      },
+    });
+
+    // Avoid probing seeds on a fast gateway startup. A silent gateway still
+    // leaves most of the same four-second decision window for Local.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const early = await Promise.race([
+      remoteCheck,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), Math.min(300, decisionMs / 4));
       }),
-      pingLocalFn({ timeoutMs: decisionMs }),
+    ]).finally(() => clearTimeout(timer));
+    if (store.mode !== "auto") return "skipped";
+    const remaining = Math.max(0, decisionMs - (Date.now() - started));
+    const [remote, localOk] = await Promise.all([
+      remoteCheck,
+      early?.winner || !remaining ? false : pingLocalFn({ timeoutMs: remaining }),
     ]);
 
+    if (store.mode !== "auto") return "skipped";
+    if (lateWinner) return "remote_ok";
     if (remote.winner) {
       pinRemote(store, urls, remote.winner);
       console.info(
@@ -162,6 +178,7 @@ async function watchReviveWhileOffered(
       const again = await race(urls, opts.pollMs, {
         timeoutMs: opts.pingTimeoutMs,
       });
+      if (!store.offerLocalPending || store.mode !== "auto") return;
       if (again.winner) {
         store.dismissLocalOffer();
         pinRemote(store, urls, again.winner);

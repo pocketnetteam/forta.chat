@@ -10,6 +10,7 @@
  * auto last-resort falls back to Local when all gateways fail.
  */
 
+import { useConnectivity } from "@/shared/lib/connectivity";
 import {
   rpcFetchWithFailover,
   buildNodeBaseUrls,
@@ -117,6 +118,9 @@ export async function callPocketnetRpc<T = unknown>(
     try {
       return await callViaLocalNode<T>(req);
     } catch (localErr) {
+      // An offline transition can release many local waiters at once. There is
+      // no route for their gateway fallback until the network comes back.
+      if (useConnectivity().isOnline.value === false) throw localErr;
       // Local mode used to fail closed: a bad seed left getuserprofile (and
       // every pcrypto key load) stranded with no gateway path. Fall back to
       // remotes so encryption keys can still resolve.

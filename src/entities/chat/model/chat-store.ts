@@ -7890,7 +7890,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
         if (chatDbKitRef.value) {
           // Check if this is an echo of a message sent from THIS device.
-          // Match by clientId (unsigned.transaction_id) against pending messages.
+          // Match by the SDK transaction or the original outgoing UUID.
           const transactionId = ownEventTransaction(raw, eventId, roomId, myUserId);
           if (transactionId) {
             const kit = chatDbKitRef.value;
@@ -7906,22 +7906,16 @@ export const useChatStore = defineStore(NAMESPACE, () => {
           const existing = await chatDbKitRef.value.messages.getByEventId(eventId);
           if (existing) return;
 
-          // Bastyon SDK doesn't set transaction_id — fall back to matching pending
-          // messages by checking if any ACTIVELY SENDING message in this room could be
-          // this echo. Only consider "pending"/"syncing" (not "failed") and only if
-          // created very recently (within 10s) to minimize false suppression of
-          // cross-device messages.
-          const pendingMsgs = await chatDbKitRef.value.messages.getPendingMessages(roomId);
-          const now = Date.now();
-          const eventTs = (raw.origin_server_ts as number) ?? now;
-          const recentSending = pendingMsgs.filter(m =>
-            m.senderId === matrixIdToAddress(myUserId) &&
-            (m.status === "pending" || m.status === "syncing") &&
-            Math.abs(eventTs - m.timestamp) < 10_000
-          );
-          if (recentSending.length > 0) {
-            // Likely an echo from this device — confirmSent() will reconcile
-            return;
+          // Only legacy events lack both identifiers. Never suppress a
+          // different device's known transaction because of a similar timestamp.
+          if (!transactionId) {
+            const pendingMsgs = await chatDbKitRef.value.messages.getPendingMessages(roomId);
+            const eventTs = (raw.origin_server_ts as number) ?? Date.now();
+            if (pendingMsgs.some(m =>
+              m.senderId === matrixIdToAddress(myUserId) &&
+              (m.status === "pending" || m.status === "syncing") &&
+              Math.abs(eventTs - m.timestamp) < 10_000
+            )) return;
           }
 
           // This is a cross-device message — fall through to normal processing.

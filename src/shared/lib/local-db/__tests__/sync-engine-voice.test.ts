@@ -39,7 +39,7 @@ describe("SyncEngine — interrupted voice sends", () => {
       fileInfo: { url, name: "voice.webm", type: "audio/webm", size: 4, duration: 15 },
     });
     const attachmentId = await h.db.attachments.add({
-      localBlob: missing ? undefined : new Blob(["data"]), status: "local", size: 4,
+      messageLocalId: msg.localId, localBlob: missing ? undefined : new Blob(["data"]), status: "local", size: 4,
     });
     const id = await h.engine.enqueue("send_file", msg.roomId, {
       fileName: "voice.webm", mimeType: "audio/webm", msgtype: "m.audio", attachmentId,
@@ -140,5 +140,77 @@ describe("SyncEngine — interrupted voice sends", () => {
       status: "failed", sendError: expect.stringContaining("Media upload stalled"),
     });
     expect((await h.messages.getByClientId(next.clientId))?.status).toBe("synced");
+  });
+
+  it("uses one SDK wait budget across hard retries and frees the text behind the voice", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    matrix.sendEncryptedText.mockImplementation(async (_room, content, id) => {
+      if (content.msgtype === "m.audio") throw Object.assign(new Error("still sending"), { name: "SendInFlightError" });
+      return "$" + id;
+    });
+    const first = await voice();
+    const next = await sendTextViaQueue(h, "next");
+    for (let i = 0; i < 300; i++) {
+      await vi.advanceTimersByTimeAsync(500);
+      if ((await h.messages.getByClientId(next.clientId))?.status === "synced") break;
+    }
+    expect((await h.messages.getByClientId(first.clientId))?.status).toBe("failed");
+    expect((await h.messages.getByClientId(next.clientId))?.status).toBe("synced");
+    expect(matrix.uploadContent).toHaveBeenCalledOnce();
+  });
+
+  it("finishes a voice acknowledged by sync when the PUT response is lost", async () => {
+    const sent = deferred<string>();
+    matrix.sendEncryptedText.mockReturnValueOnce(sent.promise);
+    const first = await voice();
+    const next = await sendTextViaQueue(h, "next");
+    await vi.waitFor(() => expect(matrix.sendEncryptedText).toHaveBeenCalledOnce());
+    await h.messages.rememberOwnEcho({
+      clientId: first.clientId, roomId: DEFAULT_ROOM_ID, eventId: "$voice",
+      senderId: DEFAULT_SENDER, senderMatrixId: "@me:server",
+    });
+    sent.reject(new Error("response truncated"));
+    await waitUntilOpGone(h.db, next.clientId);
+    expect(await h.messages.getByClientId(first.clientId)).toMatchObject({
+      eventId: "$voice", status: "synced", fileInfo: { url: "mxc://server/voice", duration: 15 },
+    });
+    expect((await h.messages.getByClientId(first.clientId))?.localBlobUrl).toBeUndefined();
+    expect(matrix.sendEncryptedText).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["syncing", "failed"] as const)("recovers a confirmed voice left %s at shutdown without resending", async status => {
+    h.engine.setOnline(false);
+    const first = await voice();
+    await h.db.pendingOps.update(first.id, { status });
+    const msg = await h.messages.getByClientId(first.clientId);
+    await h.db.attachments.where("messageLocalId").equals(msg!.localId!).modify({
+      status: "uploaded", remoteUrl: "mxc://server/voice",
+    });
+    await h.db.messages.update(msg!.localId!, { eventId: "$confirmed" });
+    if (status === "syncing") await h.engine.recoverStrandedOps();
+    else await h.engine.retryAllFailed();
+    expect(await h.db.pendingOps.count()).toBe(0);
+    expect(await h.messages.getByClientId(first.clientId)).toMatchObject({
+      eventId: "$confirmed", status: "synced", fileInfo: { url: "mxc://server/voice" },
+    });
+    expect(matrix.sendEncryptedText).not.toHaveBeenCalled();
+  });
+
+  it("a stalled room lookup releases the next send and cannot start a late upload", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const stalled = deferred<void>();
+    h.roomCrypto.ensureMembers.mockReturnValueOnce(stalled.promise);
+    const first = await voice(1);
+    const next = await sendTextViaQueue(h, "next");
+    for (let i = 0; i < 180; i++) {
+      await vi.advanceTimersByTimeAsync(500);
+      if ((await h.messages.getByClientId(next.clientId))?.status === "synced") break;
+    }
+    expect((await h.messages.getByClientId(first.clientId))?.status).toBe("failed");
+    expect((await h.messages.getByClientId(next.clientId))?.status).toBe("synced");
+    stalled.resolve();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(matrix.uploadContent).not.toHaveBeenCalled();
+    expect(matrix.sendEncryptedText.mock.calls.map(call => call[2])).toEqual([next.clientId]);
   });
 });

@@ -15,6 +15,7 @@ import * as sdk from "matrix-js-sdk-bastyon/lib/browser-index.js";
 import { MATRIX_SERVER } from "@/shared/config";
 import { createChatStorage, type ChatStorageInstance } from "@/shared/lib/matrix/chat-storage";
 import { getmatrixid } from "@/shared/lib/matrix/functions";
+import { withSendId } from "@/shared/lib/matrix/event-sender";
 import { withTimeout } from "@/shared/lib/with-timeout";
 
 import { getStoredDeviceId, storeDeviceId } from "./device-id-storage";
@@ -64,6 +65,9 @@ interface MatrixLoginData {
 /** Placeholder refresh token: the SDK only calls tokenRefreshFunction when one
  *  is set. The "refresh" is a password re-login (see reloginForExpiredToken). */
 const RELOGIN_REFRESH_TOKEN = "forta-password-relogin";
+// All rooms share this request after a 401. Release them before SyncEngine's
+// 20 s send deadline, even when the WebView ignores a socket abort.
+const RELOGIN_TIMEOUT_MS = 15_000;
 
 /** `fromCache`: PREPARED replayed from the local SDK store, before any live /sync. */
 export type SyncCallback = (
@@ -241,7 +245,7 @@ export class MatrixClientService {
   /** Password login, falling back to registration for a new account.
    *  Returns null for a deactivated account (and sets `error`). Persists the
    *  device_id and caches the session so the next boot can skip /login. */
-  private async passwordLogin(client: MatrixClient): Promise<MatrixLoginData | null> {
+  private async passwordLogin(client: MatrixClient, isRefresh = false): Promise<MatrixLoginData | null> {
     if (!this.credentials) throw new Error("No credentials set");
     const credentials = this.credentials;
 
@@ -261,7 +265,10 @@ export class MatrixClientService {
       if (storedDeviceId) {
         loginParams.device_id = storedDeviceId;
       }
-      userData = await client.login("m.login.password", loginParams);
+      const login = client.login("m.login.password", loginParams);
+      // Bound the await before writing any credentials, so a late reply
+      // cannot overwrite a subsequent successful refresh.
+      userData = isRefresh ? await withTimeout(login, RELOGIN_TIMEOUT_MS, "Matrix re-login") : await login;
     } catch (e: unknown) {
       const errStr = typeof e === "string" ? e : (e as Error)?.message ?? "";
       // MatrixError.message is built from the server's free-text `error`
@@ -274,6 +281,12 @@ export class MatrixClientService {
       if (errcode === "M_USER_DEACTIVATED" || errStr.indexOf("M_USER_DEACTIVATED") > -1) {
         this.error = "M_USER_DEACTIVATED";
         return null;
+      }
+      // Refresh always uses a dedicated client for an existing account.
+      // Do not start a registration lookup on a failed or timed out login.
+      if (isRefresh) {
+        client.http?.abort();
+        throw e;
       }
       // Try to register
       try {
@@ -315,7 +328,7 @@ export class MatrixClientService {
     this.reloginInFlight = (async () => {
       console.warn("[matrix] access token rejected, logging in again");
       if (this.credentials) clearCachedMatrixSession(this.credentials.address);
-      const userData = await this.passwordLogin(this.createLoginClient());
+      const userData = await this.passwordLogin(this.createLoginClient(), true);
       if (!userData) throw new Error("Matrix re-login failed: account deactivated");
       return { accessToken: userData.access_token, refreshToken: RELOGIN_REFRESH_TOKEN };
     })().finally(() => {
@@ -1200,7 +1213,7 @@ export class MatrixClientService {
   ): Promise<string> {
     const prior = txnId ? this.client.getRoom(roomId)?.getEventForTxnId?.(txnId) : undefined;
     if (!prior) {
-      const res = await this.client.sendEvent(roomId, "m.room.message", content, txnId);
+      const res = await this.client.sendEvent(roomId, "m.room.message", withSendId(content, txnId), txnId);
       return (res as { event_id: string }).event_id;
     }
     const status = prior.status as string | null;

@@ -25,14 +25,28 @@ export function replacementEventSender(raw: Record<string, unknown>, roomId: str
   return typeof raw.event_id === "string" ? originalEventSender(raw, raw.event_id, roomId) : undefined;
 }
 
+// Some homeservers omit unsigned.transaction_id from /sync. Carry only the
+// random per-message UUID, never a device, session or user identifier.
+const SEND_ID = "chat.forta.send_id";
+const SEND_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function withSendId(content: object, txnId?: string): object {
+  if (!txnId || !SEND_UUID.test(txnId) || "m.new_content" in content) return content;
+  return { ...content, [SEND_ID]: txnId };
+}
+
 /** Only this account's server echo may identify a local outgoing transaction. */
 export function ownEventTransaction(
   raw: unknown, eventId: string, roomId: string, currentUser: string | null | undefined,
 ): string | undefined {
   if (typeof eventId !== "string" || !eventId.startsWith("$") || !currentUser ||
       originalEventSender(raw, eventId, roomId) !== currentUser) return;
-  const unsigned = (raw as { unsigned?: unknown }).unsigned;
-  if (!unsigned || typeof unsigned !== "object" || !("transaction_id" in unsigned)) return;
-  return typeof unsigned.transaction_id === "string" && unsigned.transaction_id.length > 0
-    ? unsigned.transaction_id : undefined;
+  const { unsigned, type, content } = raw as {
+    unsigned?: { transaction_id?: unknown }; type?: unknown; content?: Record<string, unknown>;
+  };
+  const txn = unsigned?.transaction_id;
+  if (typeof txn === "string" && txn.length > 0) return txn;
+  const id = content?.[SEND_ID];
+  if (type !== "m.room.message" || content?.["m.new_content"]) return;
+  return typeof id === "string" && SEND_UUID.test(id) ? id : undefined;
 }

@@ -1,24 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import Dexie from "dexie";
 import "fake-indexeddb/auto";
 import { SyncEngine } from "./sync-engine";
-import type { PendingOperation, LocalMessage, LocalRoom } from "./schema";
+import { ChatDatabase, type PendingOperation } from "./schema";
 import { disposeSyncEngineHarness } from "./__tests__/sync-engine-test-helpers";
-
-// Minimal in-memory DB shape used by SyncEngine in this test.
-class TestDb extends Dexie {
-  rooms!: import("dexie").Table<LocalRoom, string>;
-  messages!: import("dexie").Table<LocalMessage, number>;
-  pendingOps!: import("dexie").Table<PendingOperation, number>;
-  constructor() {
-    super("test-sync-engine-online", { indexedDB, IDBKeyRange });
-    this.version(1).stores({
-      rooms: "id, membership, updatedAt",
-      messages: "++localId, clientId, eventId, roomId, status",
-      pendingOps: "++id, status, clientId, roomId",
-    });
-  }
-}
 
 // Stubs so the SyncEngine constructor is satisfied — we only exercise
 // setOnline() side effects, not the actual processQueue() operation path.
@@ -32,11 +16,11 @@ vi.mock("@/entities/matrix", () => ({
 }));
 
 describe("SyncEngine.setOnline — retryAllFailed on transition to online", () => {
-  let db: TestDb;
+  let db: ChatDatabase;
   let engine: SyncEngine | null = null;
 
   beforeEach(() => {
-    db = new TestDb();
+    db = new ChatDatabase("test-sync-engine-online");
     engine = null;
   });
 
@@ -94,8 +78,7 @@ describe("SyncEngine.setOnline — retryAllFailed on transition to online", () =
     };
 
     engine = new SyncEngine(
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      db as any,
+      db,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       messageRepo as any,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
