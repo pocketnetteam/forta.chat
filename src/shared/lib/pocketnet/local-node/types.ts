@@ -28,6 +28,8 @@ export interface TransportRequest {
   method?: "GET" | "POST";
   body?: unknown;
   timeout?: number;
+  signal?: AbortSignal;
+  probe?: boolean;
   headers?: Record<string, string>;
 }
 

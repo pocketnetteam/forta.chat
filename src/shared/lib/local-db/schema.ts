@@ -190,6 +190,8 @@ export interface PendingOperation {
   createdAt: number;
   lastAttemptAt?: number;
   errorMessage?: string;
+  /** Time already spent waiting for keys or an in-flight SDK send, across retries and restarts. */
+  softWaitMs?: number;
   clientId: string;              // Links to LocalMessage.clientId for dedup
   /**
    * Epoch-ms at which this op becomes eligible for execution again.

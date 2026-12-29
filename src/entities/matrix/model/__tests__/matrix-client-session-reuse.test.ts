@@ -163,6 +163,32 @@ describe("MatrixClientService — boot caches", () => {
       expect(readCachedMatrixSession(ADDRESS)?.accessToken).toBe("fresh-token");
     });
 
+    it("releases all sends waiting for a stalled re-login, ignoring a late response", async () => {
+      writeCachedMatrixSession(ADDRESS, { userId: "@u:matrix.example", accessToken: "revoked", deviceId: "DEV" });
+      const { s } = service();
+      await s.init();
+      const refresh = userClients()[0].opts.tokenRefreshFunction as () => Promise<unknown>;
+      const stalled = Promise.withResolvers<unknown>();
+      loginImpl = () => stalled.promise;
+      vi.useFakeTimers();
+      try {
+        const finished = vi.fn();
+        void Promise.allSettled([refresh(), refresh()]).then(finished);
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(finished).toHaveBeenCalledWith([
+          expect.objectContaining({ status: "rejected" }), expect.objectContaining({ status: "rejected" }),
+        ]);
+        expect(logins()).toBe(1);
+        loginImpl = async () => LOGIN;
+        await expect(refresh()).resolves.toMatchObject({ accessToken: "fresh-token" });
+        stalled.resolve({ ...LOGIN, access_token: "late" });
+        await vi.advanceTimersByTimeAsync(1);
+        expect(readCachedMatrixSession(ADDRESS)?.accessToken).toBe("fresh-token");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("fails the refresh (SDK then reports logout) when the account was deactivated", async () => {
       writeCachedMatrixSession(ADDRESS, { userId: "@u:matrix.example", accessToken: "revoked", deviceId: "DEV" });
       const { s } = service();

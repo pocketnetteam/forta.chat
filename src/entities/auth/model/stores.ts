@@ -595,6 +595,13 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
           });
         },
         () => matrixService.getUserId(),
+        // Queued sends can resume before the chat has been opened on this
+        // boot. An empty crypto cache does not mean the room is public.
+        async roomId => {
+          const room = await chatStore.ensureRoomCrypto(roomId);
+          if (!room && !chatStore.isRoomPublic(roomId)) throw new Error("participant keys not loaded");
+          return room;
+        },
       );
       chatStore.setChatDbKit(chatDbKit);
       useAiChatStore().setChatDbKit(chatDbKit);

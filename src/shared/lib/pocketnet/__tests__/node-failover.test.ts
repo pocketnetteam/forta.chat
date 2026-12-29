@@ -331,6 +331,24 @@ describe("rpcFetchWithFailover", () => {
     expect(signals[0].aborted).toBe(true);
   });
 
+  it("bounds a stalled success body without resending the accepted request", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue({
+        ...fakeResponse(200), json: () => new Promise(() => undefined),
+      });
+      const result = rpcFetchWithFailover("/rpc/x", {}, { nodes: NODES, fetchImpl, timeoutMs: 20 });
+      const check = expect(result).rejects.toThrow(/timeout/);
+      await vi.advanceTimersByTimeAsync(60);
+      await check;
+      expect(fetchImpl).toHaveBeenCalledOnce();
+      expect(fetchImpl.mock.calls[0][1]?.signal?.aborted).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("passes an abort signal to fetch so the deadline is enforceable", async () => {
     const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
       expect(init?.signal).toBeInstanceOf(AbortSignal);

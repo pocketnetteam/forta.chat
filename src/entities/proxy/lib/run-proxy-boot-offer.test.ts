@@ -81,20 +81,45 @@ describe("runProxyBootOffer", () => {
     expect(store.offerLocalPending).toBe(false);
   });
 
-  it("pins remote winner without offering", async () => {
+  it("pins a fast remote winner without probing local seeds", async () => {
     const store = useProxyStore();
+    const pingLocalFn = vi.fn(async () => true);
     const outcome = await runProxyBootOffer({
       race: async () => ({
         winner: "https://2.pocketnet.app:8899",
         results: [{ url: "https://2.pocketnet.app:8899", ok: true }],
       }),
-      pingLocalFn: async () => true,
+      pingLocalFn,
       watchRemoteRevive: false,
     });
+    expect(pingLocalFn).not.toHaveBeenCalled();
     expect(outcome).toBe("remote_ok");
     expect(store.offerLocalPending).toBe(false);
     expect(store.mode).toBe("auto");
     expect(store.pinnedGatewayId).toBe("2.pocketnet.app:8899");
+  });
+
+  it("keeps the original deadline when gateways stay silent", async () => {
+    vi.useFakeTimers();
+    try {
+      const pingLocalFn = vi.fn(async () => true);
+      const outcome = runProxyBootOffer({
+        race: () => new Promise((resolve) => {
+          setTimeout(() => resolve({ winner: null, results: [] }), 4000);
+        }),
+        pingLocalFn,
+        watchRemoteRevive: false,
+      });
+      await vi.advanceTimersByTimeAsync(299);
+      expect(pingLocalFn).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(pingLocalFn).toHaveBeenCalledWith({ timeoutMs: 3700 });
+      await vi.advanceTimersByTimeAsync(3700);
+      await expect(outcome).resolves.toBe("offered");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("offers local when remotes fail and local is ok", async () => {

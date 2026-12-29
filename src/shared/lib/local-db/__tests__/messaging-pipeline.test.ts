@@ -107,6 +107,42 @@ describe("messaging pipeline — outbound send / encrypt / network", () => {
     expect(sentContent).not.toMatchObject({ msgtype: "m.text", body: "hello pipeline" });
   });
 
+  it.each([true, false])("concurrent Retry taps preserve a single transaction (original op=%s)", async existing => {
+    h.engine.setOnline(false);
+    const local = await sendTextViaQueue(h, "retry me");
+    const original = await h.db.pendingOps.toCollection().first();
+    if (existing) {
+      await h.db.pendingOps.update(original!.id!, {
+        status: "failed", retries: 5, softWaitMs: 65_000, payload: { content: local.content, noPreview: true },
+      });
+    } else await h.db.pendingOps.clear();
+    await h.messages.markFailed(local.clientId);
+    await Promise.all([1, 2].map(() => h.engine.retryTextMessage(local.roomId, local.clientId)));
+    const ops = await h.db.pendingOps.toArray();
+    expect(ops).toHaveLength(1);
+    expect(ops[0]).toMatchObject({ status: "pending", retries: 0, clientId: local.clientId });
+    if (existing) expect(ops[0]).toMatchObject({ id: original!.id, softWaitMs: 0, payload: { noPreview: true } });
+    h.engine.setOnline(true);
+    await waitUntilOpGone(h.db, local.clientId);
+    await h.engine.retryTextMessage(local.roomId, local.clientId);
+    expect(await h.db.pendingOps.count()).toBe(0);
+    expect(mockMatrix.sendEncryptedText).toHaveBeenCalledOnce();
+  });
+
+  it("does not transmit a second time after the echo arrives during backoff", async () => {
+    mockMatrix.sendEncryptedText.mockRejectedValueOnce(networkFault("timeout"));
+    const local = await sendTextViaQueue(h, "one");
+    await vi.waitFor(async () => expect((await h.db.pendingOps.toCollection().first())?.retries).toBe(1));
+    await h.messages.rememberOwnEcho({
+      roomId: local.roomId, clientId: local.clientId, senderId: local.senderId,
+      senderMatrixId: "@me:server", eventId: "$confirmed",
+    });
+    await kickOpDue(h, local.clientId);
+    await waitUntilOpGone(h.db, local.clientId);
+    expect(await h.messages.getByClientId(local.clientId)).toMatchObject({ eventId: "$confirmed", status: "synced" });
+    expect(mockMatrix.sendEncryptedText).toHaveBeenCalledOnce();
+  });
+
   it("2: refuses plaintext when keys are not ready (soft-wait, no retry burn)", async () => {
     h.setCryptoPreset("keysLoading");
     const local = await sendTextViaQueue(h, "secret", { maxRetries: 5 });
@@ -273,6 +309,14 @@ describe("messaging pipeline — outbound send / encrypt / network", () => {
 describe("messaging pipeline — poor network", () => {
   let h: OutboundHarness;
 
+  async function waitForFirstRetry(clientId: string): Promise<void> {
+    // A newly enqueued row is also pending, before the first send has even run.
+    await vi.waitFor(async () => {
+      const op = await h.db.pendingOps.where("clientId").equals(clientId).first();
+      expect(op).toMatchObject({ status: "pending", retries: 1 });
+    }, { timeout: 3000, interval: 10 });
+  }
+
   beforeEach(async () => {
     // mockReset — not clearAllMocks: once-queues from mockRejectedValueOnce
     // must not leak into the next case (they survive clearAllMocks).
@@ -293,12 +337,7 @@ describe("messaging pipeline — poor network", () => {
     const probe = flakySend(mockMatrix.sendEncryptedText, "timeout", 1);
     const local = await sendTextViaQueue(h, "slow link", { maxRetries: 5 });
 
-    await waitUntilOpStatus(h.db, local.clientId, "pending");
-    await vi.waitFor(async () => {
-      const op = await h.db.pendingOps.where("clientId").equals(local.clientId).first();
-      expect(op?.retries).toBe(1);
-    });
-
+    await waitForFirstRetry(local.clientId);
     await kickOpDue(h, local.clientId);
     await waitUntilOpGone(h.db, local.clientId);
     await waitUntilMessageStatus(h.db, local.clientId, "synced");
@@ -309,7 +348,7 @@ describe("messaging pipeline — poor network", () => {
     const probe = flakySend(mockMatrix.sendEncryptedText, "abort", 1);
     const local = await sendTextViaQueue(h, "aborted", { maxRetries: 5 });
 
-    await waitUntilOpStatus(h.db, local.clientId, "pending");
+    await waitForFirstRetry(local.clientId);
     await kickOpDue(h, local.clientId);
     await waitUntilOpGone(h.db, local.clientId);
     expect(probe.calls()).toBe(2);
@@ -319,7 +358,7 @@ describe("messaging pipeline — poor network", () => {
     const probe = flakySend(mockMatrix.sendEncryptedText, "connection", 1);
     const local = await sendTextViaQueue(h, "conn drop", { maxRetries: 5 });
 
-    await waitUntilOpStatus(h.db, local.clientId, "pending");
+    await waitForFirstRetry(local.clientId);
     await kickOpDue(h, local.clientId);
     await waitUntilOpGone(h.db, local.clientId);
     expect(probe.calls()).toBe(2);
@@ -372,6 +411,9 @@ describe("messaging pipeline — poor network", () => {
       async () => {
         const op = await h.db.pendingOps.where("clientId").equals(local.clientId).first();
         expect(op?.status).toBe("syncing");
+        // The queue claims the row before encryption. Drop the connection
+        // only after the SDK has actually received this send.
+        expect(mockMatrix.sendEncryptedText).toHaveBeenCalledOnce();
       },
       { timeout: 3000, interval: 10 },
     );
@@ -381,7 +423,7 @@ describe("messaging pipeline — poor network", () => {
     // book a retry, and coming back online re-arms failed ops + kicks the queue.
     h.engine.setOnline(false);
     hung.reject(networkFault("connection"));
-    await waitTicks(20);
+    await waitForFirstRetry(local.clientId);
 
     mockMatrix.sendEncryptedText.mockReset();
     mockMatrix.sendEncryptedText.mockImplementation(async () => "$after_flap");

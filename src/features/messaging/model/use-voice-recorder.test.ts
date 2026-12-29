@@ -75,6 +75,30 @@ describe("useVoiceRecorder — voice playback", () => {
 // Regression: only the last 50 samples (2.5 s) were sent, so a voice ending in
 // silence got a waveform of zeros — a row of equal dots.
 describe("useVoiceRecorder — sent waveform", () => {
+  it("uses the recording counter only once if Android never finishes decoding a preview", async () => {
+    vi.useFakeTimers();
+    const close = vi.fn(async () => {});
+    vi.stubGlobal("AudioContext", class {
+      decodeAudioData() { return new Promise(() => {}); }
+      close = close;
+    });
+    try {
+      const recorder = useVoiceRecorder();
+      recorder.recordedBlob.value = new Blob(["voice"], { type: "audio/webm" });
+      recorder.duration.value = 15;
+      recorder.state.value = "preview";
+      const first = recorder.sendPreview();
+      await expect(recorder.sendPreview()).resolves.toBeNull();
+      await vi.advanceTimersByTimeAsync(3100);
+      expect((await first)?.duration).toBe(15);
+      expect(recorder.state.value).toBe("idle");
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("covers the whole recording, not its last 2.5 seconds", async () => {
     vi.useFakeTimers();
     let level = 255;

@@ -17,7 +17,7 @@ export interface SchedulableEvent {
   getRoomId(): string | undefined;
 }
 
-/** Deadline for one event-send request, until response headers. Shorter than
+/** Deadline for one event-send request including the acknowledgement. Shorter than
  *  SyncEngine's SEND_EVENT_TIMEOUT_MS (20 s), so the SDK has already
  *  marked the event NOT_SENT when SyncEngine retries it. */
 export const SEND_EVENT_NETWORK_TIMEOUT_MS = 15_000;
@@ -101,38 +101,40 @@ export function createSendTimeoutFetch(
   timeoutMs: number = SEND_EVENT_NETWORK_TIMEOUT_MS,
   pendingEventType?: PendingEventType,
 ): FetchFn {
-  return (resource, init) => {
+  return async (resource, init) => {
     const isGroupKey = requestMethod(resource, init) === "PUT"
       && GROUP_KEY_PATH.test(requestUrl(resource).split(/[?#]/, 1)[0]);
     if (!isGroupKey && !isEventSendRequest(resource, init, pendingEventType)) return baseFetch(resource, init);
 
     const controller = new AbortController();
-    const outer = init?.signal;
-    const onOuterAbort = (): void => controller.abort(outer?.reason);
-    if (outer?.aborted) controller.abort(outer.reason);
-    else outer?.addEventListener("abort", onOuterAbort, { once: true });
-
-    let timedOut = false;
+    const outer = init?.signal ?? (typeof Request !== "undefined" && resource instanceof Request ? resource.signal : null);
+    if (outer?.aborted) throw new DOMException("Aborted", "AbortError");
+    // A native bridge can ignore abort, or deliver headers and never finish
+    // the body. Either way the SDK scheduler must release its room.
+    let rejectGuard!: (error: Error) => void;
+    const guard = new Promise<never>((_, reject) => { rejectGuard = reject; });
+    const onOuterAbort = () => {
+      rejectGuard(new DOMException("Aborted", "AbortError"));
+      controller.abort(outer?.reason);
+    };
+    outer?.addEventListener("abort", onOuterAbort, { once: true });
     const timer = setTimeout(() => {
-      timedOut = true;
+      rejectGuard(new Error(`Send event timed out after ${timeoutMs}ms`));
       controller.abort();
     }, timeoutMs);
 
-    return baseFetch(resource, { ...init, signal: controller.signal })
-      .then(async response => {
-        // The SDK removes its abort listener at headers. Keep the deadline
-        // through the small state acknowledgement while preserving its body.
-        if (isGroupKey) await response.clone().arrayBuffer();
+    try {
+      const request = baseFetch(resource, { ...init, signal: controller.signal }).then(async response => {
+        // The SDK removes its abort listener at headers, then calls json()
+        // or text(). Drain a clone so the original stays readable by the SDK.
+        if (!controller.signal.aborted) await response.clone().arrayBuffer();
         return response;
-      })
-      .catch((e: unknown) => {
-        if (timedOut) throw new Error(`Send event timed out after ${timeoutMs}ms`);
-        throw e;
-      })
-      .finally(() => {
-        clearTimeout(timer);
-        outer?.removeEventListener("abort", onOuterAbort);
       });
+      return await Promise.race([request, guard]);
+    } finally {
+      clearTimeout(timer);
+      outer?.removeEventListener("abort", onOuterAbort);
+    }
   };
 }
 

@@ -55,7 +55,7 @@ export class MessagingTestDb extends Dexie {
   messages!: Dexie.Table<LocalMessage, number>;
   rooms!: Dexie.Table<LocalRoom, string>;
   pendingOps!: Dexie.Table<PendingOperation, number>;
-  attachments!: Dexie.Table<{ id?: number; localBlob?: Blob; size?: number; status?: string }, number>;
+  attachments!: Dexie.Table<{ id?: number; messageLocalId?: number; localBlob?: Blob; remoteUrl?: string; size?: number; status?: string }, number>;
   users!: Dexie.Table<{ address: string }, string>;
   syncState!: Dexie.Table<{ key: string; value: string | number }, string>;
   decryptionQueue!: Dexie.Table<DecryptionJob, number>;

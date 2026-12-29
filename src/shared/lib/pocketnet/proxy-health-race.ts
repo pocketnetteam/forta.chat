@@ -7,6 +7,8 @@
  * and may still win later (late winner / dialog dismiss).
  */
 
+import { discardResponse, withRequestDeadline } from "./request-deadline";
+
 /** When to decide Local offer if no remote has answered yet. */
 export const PROXY_OFFER_DECISION_MS = 4_000;
 
@@ -39,60 +41,43 @@ export interface PingGatewayOptions {
   onLateWinner?: (url: string) => void;
 }
 
-async function fetchWithDeadline(
-  doFetch: typeof fetch,
-  url: string,
-  init: RequestInit,
-  timeoutMs: number,
-): Promise<Response> {
-  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      controller?.abort();
-      reject(new Error(`timeout after ${timeoutMs}ms`));
-    }, timeoutMs);
-  });
-  const request = doFetch(url, controller ? { ...init, signal: controller.signal } : init);
-  request.catch(() => undefined);
-  try {
-    return await Promise.race([request, deadline]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
+// The offer, revive checks and Settings can overlap while a gateway is slow.
+const activePings = new WeakMap<typeof fetch, Map<string, Promise<GatewayPingResult>>>();
 
 /** POST getnodeinfo to a gateway base URL (`https://host:8899`). */
-export async function pingGateway(
+export function pingGateway(
   baseUrl: string,
   opts: PingGatewayOptions = {},
 ): Promise<GatewayPingResult> {
   const doFetch = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? PROXY_GATEWAY_PING_TIMEOUT_MS;
+  const key = `${timeoutMs}:${baseUrl}`;
+  const pending = activePings.get(doFetch) ?? new Map<string, Promise<GatewayPingResult>>();
+  const existing = pending.get(key);
+  if (existing) return existing;
+
+  activePings.set(doFetch, pending);
   const url = `${baseUrl.replace(/\/+$/, "")}/rpc/getnodeinfo`;
-  try {
-    const res = await fetchWithDeadline(
-      doFetch,
-      url,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ method: "getnodeinfo", parameters: [] }),
-      },
-      timeoutMs,
-    );
+  const run = withRequestDeadline(timeoutMs, async (controller) => {
+    const res = await doFetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ method: "getnodeinfo", parameters: [] }),
+      signal: controller?.signal,
+    });
     if (!res.ok) {
+      discardResponse(res, controller);
       return { url: baseUrl, ok: false, error: `HTTP ${res.status}` };
     }
-    await res.json().catch(() => ({}));
+    await res.json();
     return { url: baseUrl, ok: true };
-  } catch (e) {
-    return {
-      url: baseUrl,
-      ok: false,
-      error: e instanceof Error ? e.message : String(e),
-    };
-  }
+  }).catch((e: unknown) => ({
+    url: baseUrl,
+    ok: false,
+    error: e instanceof Error ? e.message : String(e),
+  })).finally(() => pending.delete(key));
+  pending.set(key, run);
+  return run;
 }
 
 /**

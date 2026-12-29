@@ -3,6 +3,7 @@ import { isNative } from "@/shared/lib/platform";
 import { getRealGetUserMedia } from "@/shared/lib/native-webrtc";
 import { useBugReport } from "@/features/bug-report";
 import { tRaw } from "@/shared/lib/i18n";
+import { withTimeout } from "@/shared/lib/with-timeout";
 import { classifyMicError, sendDiag, SendError } from "./send-errors";
 import { reportSendError } from "./send-error-bus";
 import { interruptVoicePlayback } from "./use-audio-playback";
@@ -190,14 +191,19 @@ export function useVoiceRecorder() {
    *  finite, non-negative integer. */
   const getAudioDuration = async (blob: Blob): Promise<number> => {
     const counter = Number.isFinite(duration.value) && duration.value > 0 ? duration.value : 0;
+    let ctx: AudioContext | undefined;
     try {
-      const ctx = new AudioContext();
-      const buffer = await ctx.decodeAudioData(await blob.arrayBuffer());
-      ctx.close();
+      const decoder = new AudioContext();
+      ctx = decoder;
+      const buffer = await withTimeout(
+        blob.arrayBuffer().then(data => decoder.decodeAudioData(data)), 3000, "Voice duration",
+      );
       const decoded = Math.round(buffer.duration);
       return Number.isFinite(decoded) && decoded > 0 ? decoded : counter;
     } catch {
       return counter;
+    } finally {
+      void ctx?.close()?.catch(() => {});
     }
   };
 
@@ -235,9 +241,11 @@ export function useVoiceRecorder() {
   const sendPreview = async (): Promise<{ file: File; duration: number; waveform: number[] } | null> => {
     const blob = recordedBlob.value;
     if (!blob) return null;
+    // Consume the preview before awaiting the Android decoder. A second
+    // tap during decode must not create another outgoing transaction.
+    recordedBlob.value = null;
     const dur = await getAudioDuration(blob);
     const waveform = resampleWaveform(allSamples, WAVEFORM_SAMPLES);
-    recordedBlob.value = null;
     state.value = "idle";
     const ext = mimeToExt(blob.type);
     const file = new File([blob], `voice_${Date.now()}.${ext}`, { type: blob.type });

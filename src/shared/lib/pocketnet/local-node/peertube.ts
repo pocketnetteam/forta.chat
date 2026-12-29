@@ -1,3 +1,4 @@
+import { discardResponse, withRequestDeadline } from "../request-deadline";
 import { LOCAL_NODE_CONSTANTS } from "./constants";
 
 interface PeertubeHost {
@@ -11,7 +12,11 @@ interface PeertubeHost {
  */
 export class LocalNodePeertube {
   private hosts: PeertubeHost[] = [];
-  private listLoaded = false;
+  private loading: Promise<void> | null = null;
+  private retryAfter = 0;
+  private destroyed = false;
+  private readonly controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  private readonly pending = new Map<string, Promise<unknown>>();
   private readonly videoCache = new Map<string, { at: number; data: unknown }>();
   private readonly fetchImpl: typeof fetch;
 
@@ -19,24 +24,41 @@ export class LocalNodePeertube {
     this.fetchImpl = opts?.fetchImpl ?? fetch;
   }
 
-  async ensureList(): Promise<void> {
-    if (this.listLoaded) return;
-    try {
-      const res = await this.fetchImpl(LOCAL_NODE_CONSTANTS.PEERTUBE_LIST_URL, {
-        method: "GET",
-      });
+  private fetchJson(
+    url: string,
+    timeoutMs: number = LOCAL_NODE_CONSTANTS.PEERTUBE_VIDEO_HTTP_TIMEOUT_MS,
+  ): Promise<unknown> {
+    return withRequestDeadline(timeoutMs, async (request) => {
+      const res = await this.fetchImpl(url, { method: "GET", signal: request?.signal });
       if (!res.ok) {
-        this.listLoaded = true;
-        return;
+        discardResponse(res, request);
+        throw new Error(`HTTP ${res.status}`);
       }
-      const json = (await res.json()) as {
+      return res.json();
+    }, this.controller?.signal);
+  }
+
+  async ensureList(): Promise<void> {
+    if (this.destroyed || this.hosts.length || Date.now() < this.retryAfter) return;
+    if (!this.loading) {
+      this.loading = this.loadList().finally(() => {
+        this.loading = null;
+        if (!this.hosts.length) this.retryAfter = Date.now() + LOCAL_NODE_CONSTANTS.RETRY_COOLDOWN_MS;
+      });
+    }
+    await this.loading;
+  }
+
+  private async loadList(): Promise<void> {
+    try {
+      const json = (await this.fetchJson(LOCAL_NODE_CONSTANTS.PEERTUBE_LIST_URL)) as {
         swarms?: Record<string, { list?: Array<string | { host: string }> }>;
         archive?: Record<string, { host?: string }>;
       };
       const hosts: PeertubeHost[] = [];
       const seen = new Set<string>();
       const push = (host: string | undefined) => {
-        if (!host || seen.has(host)) return;
+        if (typeof host !== "string" || !host || seen.has(host)) return;
         seen.add(host);
         hosts.push({ host });
       };
@@ -48,11 +70,10 @@ export class LocalNodePeertube {
       for (const arch of Object.values(json.archive ?? {})) {
         push(arch?.host);
       }
-      this.hosts = hosts;
+      if (!this.destroyed) this.hosts = hosts;
     } catch {
       /* offline — leave empty trust list */
     }
-    this.listLoaded = true;
   }
 
   getSwarms(): PeertubeHost[][] {
@@ -63,55 +84,62 @@ export class LocalNodePeertube {
     return [];
   }
 
+  private async video(url: string, timeoutMs: number): Promise<unknown> {
+    const cached = this.videoCache.get(url);
+    if (cached && Date.now() - cached.at < LOCAL_NODE_CONSTANTS.PEERTUBE_VIDEO_CACHE_TTL_MS) {
+      return cached.data;
+    }
+    const active = this.pending.get(url);
+    if (active) return active;
+    // Enrichment is optional. Do not build an unbounded queue behind a slow host.
+    if (this.destroyed || this.pending.size >= LOCAL_NODE_CONSTANTS.PEERTUBE_MAX_PARALLEL) return;
+    const run = this.fetchJson(url, timeoutMs).then((data) => {
+      if (this.destroyed) return;
+      this.videoCache.delete(url);
+      if (this.videoCache.size >= LOCAL_NODE_CONSTANTS.CACHE_MAX_ENTRIES) {
+        const first = this.videoCache.keys().next().value;
+        if (first) this.videoCache.delete(first);
+      }
+      this.videoCache.set(url, { at: Date.now(), data });
+      return data;
+    }).finally(() => this.pending.delete(url));
+    this.pending.set(url, run);
+    return run;
+  }
+
   async fetchVideosByUrls(urls: string[]): Promise<Record<string, unknown>> {
-    await this.ensureList();
     const out: Record<string, unknown> = {};
-    const trust = new Set(this.hosts.map((h) => h.host));
-    const now = Date.now();
-
-    await Promise.all(
-      urls.map(async (url) => {
-        if (!url) return;
-        const trusted = [...trust].some((h) => url.includes(h));
-        if (trust.size > 0 && !trusted) return;
-
-        const cached = this.videoCache.get(url);
-        if (
-          cached &&
-          now - cached.at < LOCAL_NODE_CONSTANTS.PEERTUBE_VIDEO_CACHE_TTL_MS
-        ) {
-          out[url] = cached.data;
-          return;
-        }
-
+    if (!urls.length || this.destroyed) return out;
+    await this.ensureList();
+    const trust = new Set(this.hosts.map((h) => h.host.toLowerCase()));
+    if (!trust.size) return out;
+    const queue = new Set(urls).values();
+    const deadline = Date.now() + LOCAL_NODE_CONSTANTS.PEERTUBE_VIDEO_HTTP_TIMEOUT_MS;
+    const worker = async (): Promise<void> => {
+      while (!this.destroyed) {
+        const { value: url, done } = queue.next();
+        const remaining = deadline - Date.now();
+        if (done || remaining <= 0) return;
         try {
-          const controller =
-            typeof AbortController !== "undefined" ? new AbortController() : null;
-          const timer = setTimeout(
-            () => controller?.abort(),
-            LOCAL_NODE_CONSTANTS.PEERTUBE_VIDEO_HTTP_TIMEOUT_MS,
-          );
-          const res = await this.fetchImpl(url, {
-            method: "GET",
-            signal: controller?.signal,
-          });
-          clearTimeout(timer);
-          if (!res.ok) return;
-          const data = await res.json();
-          this.videoCache.set(url, { at: now, data });
-          out[url] = data;
+          const parsed = new URL(url);
+          if (!/^https?:$/.test(parsed.protocol) || !trust.has(parsed.host)) continue;
+          const data = await this.video(url, remaining);
+          if (data !== undefined) out[url] = data;
         } catch {
-          /* skip */
+          /* enrichment is best-effort */
         }
-      }),
-    );
-
+      }
+    };
+    const length = Math.min(urls.length, LOCAL_NODE_CONSTANTS.PEERTUBE_MAX_PARALLEL);
+    await Promise.all(Array.from({ length }, worker));
     return out;
   }
 
   destroy(): void {
+    this.destroyed = true;
+    this.controller?.abort();
+    this.pending.clear();
     this.videoCache.clear();
     this.hosts = [];
-    this.listLoaded = false;
   }
 }

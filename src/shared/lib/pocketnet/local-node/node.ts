@@ -23,6 +23,7 @@ export class LocalNode {
 
   private readonly now: () => number;
   private events: Array<{ success: boolean; code: number; time: number; method: string; at: number }> = [];
+  private consecutiveFailures = 0;
   private penaltyK = 0;
   private penaltyUntil = 0;
   private penaltyReason: string | null = null;
@@ -66,6 +67,11 @@ export class LocalNode {
       canuse: this.canuse,
       height: this.height,
     };
+  }
+
+  recordTransport(reachable: boolean): void {
+    this.consecutiveFailures = reachable ? 0 : this.consecutiveFailures + 1;
+    if (this.consecutiveFailures >= 2) this.canuse = false;
   }
 
   recordRpcResult(rec: NodeRpcRecord): void {

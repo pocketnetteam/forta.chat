@@ -66,10 +66,32 @@ describe("MessageRepository.recoverStuckMedia", () => {
     await db.messages.add(makeMsg({ clientId: "confirmed", eventId: "$confirmed" }));
 
     expect(await repo.recoverStuckMedia()).toBe(1);
-    for (const id of ["pending", "syncing", "confirmed"]) {
+    for (const id of ["pending", "syncing"]) {
       expect(await repo.getByClientId(id)).toMatchObject({ status: "pending", uploadProgress: 42 });
     }
+    expect(await repo.getByClientId("confirmed")).toMatchObject({ status: "synced", eventId: "$confirmed" });
     expect((await repo.getByClientId("orphan"))?.status).toBe("failed");
+  });
+
+  it("recovers a confirmed voice left with a dead blob URL and no op by an older build", async () => {
+    const file = { name: "voice.webm", type: "audio/webm", size: 9 };
+    const localId = await db.messages.add(makeMsg({
+      type: MessageType.audio, clientId: "voice", eventId: "$voice", localBlobUrl: "blob:old",
+      fileInfo: { ...file, url: "blob:old", duration: 15 },
+    }));
+    const secrets = { keys: "voice-keys", block: 1, v: 2 };
+    await db.attachments.add({
+      messageLocalId: localId, fileName: file.name, mimeType: file.type, size: 9, status: "uploaded",
+      remoteUrl: "mxc://server/voice", encryptionSecrets: secrets,
+    });
+    await repo.recoverStuckMedia();
+    const restored = await db.messages.get(localId);
+    expect(restored).toMatchObject({
+      status: "synced", eventId: "$voice", fileInfo: { url: "mxc://server/voice", duration: 15, secrets },
+    });
+    expect(restored?.localBlobUrl).toBeUndefined();
+    expect(restored?.uploadProgress).toBeUndefined();
+    expect(await db.pendingOps.count()).toBe(0);
   });
 
   it("marks old pending media messages as failed", async () => {
@@ -106,6 +128,26 @@ describe("MessageRepository.recoverStuckMedia", () => {
     expect(count).toBe(0);
     const msg = await db.messages.get(id);
     expect(msg!.status).toBe("pending");
+  });
+
+  it("makes only the account's old unqueued text actionable, without guessing delivery or sending it", async () => {
+    const owned = new MessageRepository(db, { address: "user1", getMatrixId: () => "@user1:server" });
+    const text = { type: MessageType.text, uploadProgress: undefined };
+    const orphan = makeMsg({ ...text, clientId: crypto.randomUUID() });
+    await db.messages.bulkAdd([
+      orphan,
+      makeMsg({ ...text, clientId: "queued" }),
+      makeMsg({ ...text, clientId: "other", senderMatrixId: "@user1:other" }),
+      makeMsg({ ...text, clientId: "new", timestamp: Date.now() }),
+    ]);
+    await db.pendingOps.add({
+      type: "send_message", roomId: orphan.roomId, clientId: "queued", status: "pending",
+      retries: 0, maxRetries: 5, createdAt: orphan.timestamp, payload: {},
+    });
+    expect(await owned.recoverStuckMedia()).toBe(1);
+    expect(await owned.getByClientId(orphan.clientId)).toMatchObject({ status: "failed", eventId: null });
+    for (const id of ["queued", "other", "new"]) expect((await owned.getByClientId(id))?.status).toBe("pending");
+    expect(await db.pendingOps.count()).toBe(1);
   });
 
   it("does not touch already-synced messages", async () => {

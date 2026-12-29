@@ -14,6 +14,7 @@ import { EventStatus } from "matrix-js-sdk-bastyon/lib/models/event-status";
 import { MatrixScheduler } from "matrix-js-sdk-bastyon/lib/scheduler";
 import { MemoryStore } from "matrix-js-sdk-bastyon/lib/store/memory";
 import { MatrixClientService } from "./matrix-client";
+import { ownEventTransaction } from "@/shared/lib/matrix/event-sender";
 
 vi.mock("matrix-js-sdk-bastyon/lib/browser-index.js", () => ({
   createClient: vi.fn(),
@@ -53,6 +54,22 @@ function serviceWith(prior?: ReturnType<typeof priorEvent>) {
 describe("MatrixClientService send retry by txnId", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("correlates a missing transaction only for the matching author, room and server event", async () => {
+    const { service, client } = serviceWith();
+    const txnId = crypto.randomUUID();
+    const content = { msgtype: "m.audio", body: "Audio" };
+    await service.sendEncryptedText(ROOM_ID, content, txnId);
+    const marked = { ...content, "chat.forta.send_id": txnId };
+    expect(client.sendEvent).toHaveBeenCalledWith(ROOM_ID, "m.room.message", marked, txnId);
+    const sender = "@me:example";
+    const echo = { event_id: "$event", room_id: ROOM_ID, sender, type: "m.room.message", content: marked };
+    expect(ownEventTransaction(echo, "$event", ROOM_ID, sender)).toBe(txnId);
+    expect(ownEventTransaction(echo, "$event", ROOM_ID, "@me:other")).toBeUndefined();
+    expect(ownEventTransaction(echo, "$event", "!other:example", sender)).toBeUndefined();
+    expect(ownEventTransaction(echo, "$other", ROOM_ID, sender)).toBeUndefined();
+    expect(ownEventTransaction({ ...echo, unsigned: { transaction_id: "sdk" } }, "$event", ROOM_ID, sender)).toBe("sdk");
   });
 
   it("sends normally when the SDK holds no attempt for the txnId", async () => {

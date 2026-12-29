@@ -20,6 +20,7 @@ import { EventWriter } from "@/shared/lib/local-db/event-writer";
 import { MessageType } from "./types";
 import { useAuthStore } from "@/entities/auth/model/stores";
 import { hexEncode } from "@/shared/lib/matrix/functions";
+import { withSendId } from "@/shared/lib/matrix/event-sender";
 
 const ROOM = "!a:s";
 type Raw = Record<string, unknown>;
@@ -242,6 +243,38 @@ describe("scroll-up from the stored token", () => {
 });
 
 describe("review follow-ups", () => {
+  it("keeps a simultaneous message from another device while this device is sending", async () => {
+    const pending = await messages.createLocal({ roomId: ROOM, senderId: "me", content: "same" });
+    await store.handleTimelineEvent({
+      ...text("$other", pending.timestamp), sender: "@me:s",
+      content: withSendId({ msgtype: "m.text", body: "same" }, crypto.randomUUID()),
+    }, ROOM);
+    await writer.flushWriteBuffer();
+    expect(await messages.getByClientId(pending.clientId)).toMatchObject({ status: "pending", eventId: null });
+    expect(await messages.getByEventId("$other")).toMatchObject({ content: "same" });
+  });
+
+  it.each(["live", "history"])("correlates a delayed %s echo without unsigned.transaction_id only by its own send ID", async mode => {
+    const pending = await messages.createLocal({ roomId: ROOM, senderId: "me", content: "same" });
+    const second = await messages.createLocal({ roomId: ROOM, senderId: "me", content: "same" });
+    const echo = {
+      ...text("$confirmed", pending.timestamp + 90_000), sender: "@me:s",
+      content: withSendId({ msgtype: "m.text", body: "same" }, pending.clientId),
+    };
+    if (mode === "live") {
+      await store.handleTimelineEvent(echo, ROOM);
+      await writer.flushWriteBuffer();
+    } else {
+      store.activeRoomId = ROOM;
+      await db.rooms.update(ROOM, { paginationToken: "page" });
+      pages = { page: { chunk: [echo], end: null } };
+      await store.loadMoreMessages(ROOM);
+    }
+    expect(await messages.getByClientId(pending.clientId)).toMatchObject({ status: "synced", eventId: "$confirmed" });
+    expect(await messages.getByClientId(second.clientId)).toMatchObject({ status: "pending", eventId: null });
+    expect(await db.messages.count()).toBe(2);
+  });
+
   it.each(["live", "history"])("retains the authenticated author of a pending %s echo across a database reopen", async (mode) => {
     const pending = await messages.createLocal({ roomId: ROOM, senderId: "me", content: "mine" });
     // Simulate an optimistic row saved before the full author field existed.

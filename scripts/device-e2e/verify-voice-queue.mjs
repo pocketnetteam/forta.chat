@@ -3,13 +3,15 @@
  * Run from the repo root with the debug app open on Android.
  * Runs the working tree's queue in the WebView, in a disposable database.
  * No microphone, account data or Matrix requests. The transport injects an
- * unexpected AbortError while the first voice is being uploaded.
+ * unexpected AbortError while the first voice is being uploaded, then
+ * acknowledges the event via sync while the PUT body stalls.
  */
 import { execFileSync } from "node:child_process";
 import { build } from "esbuild";
 import { connectCdp, findWebviewSocket } from "./cdp-client.mjs";
 
-async function exercise({ ChatDatabase, MessageRepository, RoomRepository, SyncEngine, matrix }) {
+async function exercise({ ChatDatabase, MessageRepository, RoomRepository, SyncEngine, matrix,
+  createSendTimeoutFetch, ownEventTransaction, withSendId }) {
   const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
   const ctx = new AudioContext();
   const dest = ctx.createMediaStreamDestination();
@@ -44,12 +46,35 @@ async function exercise({ ChatDatabase, MessageRepository, RoomRepository, SyncE
     if (++uploads === 1) throw new DOMException("Transport interrupted", "AbortError");
     return "mxc://invalid/" + uploads;
   };
-  matrix.sendEncryptedText = async (_room, content) => {
+  let timedOut = false;
+  matrix.sendEncryptedText = async (_room, content, txnId) => {
     events.push(content.msgtype);
+    if (events.length === 1) {
+      const eventId = "$test1";
+      const senderMatrixId = "@test:invalid";
+      const raw = {
+        type: "m.room.message", event_id: eventId, sender: senderMatrixId, room_id: roomId,
+        content: withSendId(content, txnId),
+      };
+      const clientId = ownEventTransaction(raw, eventId, roomId, senderMatrixId);
+      if (!clientId || !await messages.rememberOwnEcho({ ...common, senderMatrixId, clientId, eventId })) {
+        throw new Error("Unmatched server echo");
+      }
+      const send = createSendTimeoutFetch(async () => new Response(new ReadableStream({})), 500);
+      try {
+        await send("https://local.invalid/_matrix/client/v3/rooms/!test/send/m.room.message/test", { method: "PUT" });
+      } catch (error) {
+        timedOut = error.message.includes("timed out");
+        throw error;
+      }
+    }
     return "$test" + events.length;
   };
   const voice = async file => {
-    const row = await messages.createLocal({ ...common, content: "Audio", type: "audio", uploadProgress: 0 });
+    const row = await messages.createLocal({
+      ...common, content: "Audio", type: "audio", uploadProgress: 0, localBlobUrl: "blob:old",
+      fileInfo: { url: "blob:old", name: file.name, size: file.size, type: file.type },
+    });
     const meta = { fileName: file.name, mimeType: file.type };
     const attachmentId = await db.attachments.add({
       messageLocalId: row.localId, ...meta, size: file.size, localBlob: file, status: "local",
@@ -74,8 +99,10 @@ async function exercise({ ChatDatabase, MessageRepository, RoomRepository, SyncE
     await voice(last);
     engine.setOnline(true);
     for (let i = 0; i < 100 && await db.pendingOps.count(); i++) await wait(100);
+    const delivered = await messages.getByClientId(head.clientId);
     return {
-      bytes: [first.size, last.size], markedFailed, recovered, uploads, events,
+      bytes: [first.size, last.size], markedFailed, recovered, uploads, events, timedOut,
+      restoredUrl: delivered?.fileInfo?.url === "mxc://invalid/2" && !delivered.localBlobUrl,
       queue: (await db.pendingOps.toArray()).map(op => op.status),
       messages: (await db.messages.toArray()).map(row => row.status),
     };
@@ -97,7 +124,10 @@ const bundle = await build({
       import { RoomRepository } from "@/shared/lib/local-db/room-repository";
       import { SyncEngine } from "@/shared/lib/local-db/sync-engine";
       import { matrix } from "@/entities/matrix";
-      export default (${exercise})({ ChatDatabase, MessageRepository, RoomRepository, SyncEngine, matrix });
+      import { createSendTimeoutFetch } from "@/entities/matrix/model/send-transport";
+      import { ownEventTransaction, withSendId } from "@/shared/lib/matrix/event-sender";
+      export default (${exercise})({ ChatDatabase, MessageRepository, RoomRepository, SyncEngine, matrix,
+        createSendTimeoutFetch, ownEventTransaction, withSendId });
     `,
   },
   bundle: true, write: false, format: "iife", globalName: "probe",
@@ -124,7 +154,7 @@ try {
   try {
     const result = await cdp.evalJs(`(() => { ${bundle.outputFiles[0].text}\nreturn probe.default; })()`);
     console.log(JSON.stringify(result));
-    if (result.markedFailed || !result.recovered || result.queue.length || result.events.join() !== "m.audio,m.text,m.audio"
+    if (!result.timedOut || !result.restoredUrl || result.markedFailed || !result.recovered || result.queue.length || result.events.join() !== "m.audio,m.text,m.audio"
       || result.messages.join() !== "synced,synced,synced" || result.uploads !== 3) process.exitCode = 1;
   } finally {
     await cdp.disconnect();

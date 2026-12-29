@@ -1,5 +1,5 @@
+import { onConnectivityChange, useConnectivity } from "@/shared/lib/connectivity";
 import { isRpcAllowed } from "./allowlist";
-import { LocalNodeCache } from "./cache";
 import { LocalNodeCatalogStore } from "./catalog-store";
 import { LOCAL_NODE_CONSTANTS } from "./constants";
 import { LocalNodeManager } from "./manager";
@@ -20,7 +20,7 @@ export interface LocalNodeRpcOptions {
  */
 export class LocalNodeProxy {
   private manager: LocalNodeManager | null = null;
-  private cache = new LocalNodeCache();
+  private unsubscribe?: () => void;
   private peertube: LocalNodePeertube | null = null;
   private current: LocalNode | null = null;
   private readonly store: LocalNodeCatalogStore;
@@ -34,6 +34,13 @@ export class LocalNodeProxy {
   private getManager(): LocalNodeManager {
     if (!this.manager) {
       this.manager = new LocalNodeManager({ store: this.store, tls: this.tls });
+      this.unsubscribe = onConnectivityChange((change) => {
+        if (change.connected && change.previousConnected && change.previousType === "unknown") return;
+        this.manager?.suspend();
+        this.current = null;
+        this.peertube?.destroy();
+        this.peertube = null;
+      });
     }
     return this.manager;
   }
@@ -44,7 +51,7 @@ export class LocalNodeProxy {
   }
 
   async ensureActive(): Promise<void> {
-    await this.getManager().ensureActive();
+    await this.ping();
   }
 
   /**
@@ -53,8 +60,8 @@ export class LocalNodeProxy {
    */
   async ping(timeoutMs: number = LOCAL_NODE_CONSTANTS.WAIT_READY_MS): Promise<boolean> {
     const manager = this.getManager();
-    void manager.ensureActive().catch(() => undefined);
-    return manager.waitreadywithrating(timeoutMs);
+    if (useConnectivity().isOnline.value === false) return false;
+    return manager.ensureActive(timeoutMs);
   }
 
   private pickNode(opts: LocalNodeRpcOptions, manager: LocalNodeManager): LocalNode | null {
@@ -65,7 +72,10 @@ export class LocalNodeProxy {
     if (this.current && this.current.canuse && this.current.allowRpc) {
       return this.current;
     }
-    return manager.selectProbability() ?? manager.selectbest();
+    // Pin before dispatch so concurrent callers use the same per-node cache
+    // even when the first getnodeinfo was served from a health probe.
+    this.current = manager.selectProbability() ?? manager.selectbest();
+    return this.current;
   }
 
   async rpc(
@@ -87,75 +97,55 @@ export class LocalNodeProxy {
       });
     }
 
-    await this.ensureActive();
     const manager = this.getManager();
+    if (!(await this.ping()) || manager !== this.manager) {
+      throw { code: -1, message: "nolocalnodes" };
+    }
+    const node = this.pickNode(rpcOptions, manager);
+    if (!node) throw { code: -1, message: "nolocalnodes" };
 
-    const dispatch = async (): Promise<unknown> => {
-      let node = this.pickNode(rpcOptions, manager);
-      if (!node) {
-        await manager.waitreadywithrating();
-        node = this.pickNode(rpcOptions, manager);
-      }
-      if (!node) {
-        throw { code: -1, message: "nolocalnodes" };
-      }
-
-      try {
-        const result = await manager.requestRpc(node, method, parameters, {
+    const dispatch = async (target: LocalNode): Promise<unknown> => {
+      const key = manager.cache.cacheKey(method, parameters, target.key);
+      return manager.cache.wrap(key, method, rpcOptions.updateRPCCache === true, async () => {
+        const result = await manager.requestRpc(target, method, parameters, {
           timeout: rpcOptions.timeout,
         });
-        this.current = node;
+        if (manager === this.manager && target.canuse) this.current = target;
         return result;
-      } catch (err) {
-        const code =
-          err && typeof err === "object" && "code" in err
-            ? (err as { code: number }).code
-            : 0;
-        // Soft-retry on another canuse node for timeout/rate-limit style codes.
-        if (code === 408 || code === 429 || code === 521 || code === 0) {
-          const alt = manager
-            .canuseNodes()
-            .find((n) => n.key !== node!.key);
-          if (alt) {
-            const result = await manager.requestRpc(alt, method, parameters, {
-              timeout: rpcOptions.timeout,
-            });
-            this.current = alt;
-            return result;
-          }
-        }
-        throw err;
-      }
+      });
     };
 
-    const cacheKey = this.cache.cacheKey(method, parameters);
-    return this.cache.wrap(
-      cacheKey,
-      method,
-      rpcOptions.updateRPCCache === true,
-      dispatch,
-    );
+    try {
+      return await dispatch(node);
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err ? err.code : 0;
+      if (code === 408 || code === 429 || code === 521 || code === 0) {
+        const alt = manager.canuseNodes().find((n) => n.key !== node.key);
+        if (alt) return dispatch(alt);
+      }
+      throw err;
+    }
   }
 
   /** Fire-and-forget peer discovery after first successful use. */
   async maybeDiscover(): Promise<void> {
     try {
-      await this.ensureActive();
-      await this.getManager().discoverPeers();
+      const manager = this.getManager();
+      if (await this.ping() && manager === this.manager) await manager.discoverPeers();
     } catch {
       /* ignore */
     }
   }
 
   async destroy(): Promise<void> {
-    this.cache.clear();
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
     this.peertube?.destroy();
     this.peertube = null;
     this.current = null;
-    if (this.manager) {
-      await this.manager.destroy();
-      this.manager = null;
-    }
+    const manager = this.manager;
+    this.manager = null;
+    await manager?.destroy();
   }
 }
 
