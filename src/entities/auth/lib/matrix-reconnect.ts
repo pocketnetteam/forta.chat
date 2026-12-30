@@ -3,10 +3,19 @@ import { isNative } from "@/shared/lib/platform";
 /**
  * Retry a Matrix start that failed — typically an app launched without network. By then the chat
  * list has rendered from Dexie and the boot screen is gone, so nothing else calls `initMatrix()`
- * again. Retries follow events (network back, app back in the foreground), plus at most one
- * scheduled retry the caller asks for: each `MatrixClientService.init()` opens another storage
- * handle, so a periodic timer would pile them up while the server stays unreachable.
+ * again. Retries follow events (network back, app back in the foreground) plus one scheduled
+ * retry per failed start. The scheduled one is needed because a server that was down while the
+ * phone stayed online produces no event at all, and queued messages would wait forever. Each
+ * start opens another storage handle, so the delay grows (matrixReconnectDelayMs).
  */
+
+const RECONNECT_BASE_MS = 10_000;
+const RECONNECT_MAX_MS = 120_000;
+
+/** Pause before the next scheduled start after `failures` failed ones in a row (1-based). */
+export function matrixReconnectDelayMs(failures: number): number {
+  return Math.min(RECONNECT_BASE_MS * 2 ** Math.max(0, failures - 1), RECONNECT_MAX_MS);
+}
 
 export interface MatrixReconnectTriggers {
   /** Network transitions, as `onConnectivityChange` reports them. */
@@ -19,8 +28,7 @@ export interface MatrixReconnectOptions {
   /** Whether a retry makes sense right now (signed in, not ready, no start in flight). */
   canRetry: () => boolean;
   retry: () => void;
-  /** Also retry once after this many ms without waiting for a trigger — for a start that failed
-   *  while the network came back, whose transition has already been reported. */
+  /** Also retry once after this many ms without waiting for a trigger. */
   retryAfterMs?: number;
 }
 

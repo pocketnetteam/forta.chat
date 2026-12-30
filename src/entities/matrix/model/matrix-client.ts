@@ -1174,7 +1174,8 @@ export class MatrixClientService {
   }
 
   isReady(): boolean {
-    return this.ready && !this.error;
+    // `client` is null while a mirror switch rebuilds it, with `ready` still true.
+    return this.ready && !this.error && !!this.client;
   }
 
   isChatsReady(): boolean {

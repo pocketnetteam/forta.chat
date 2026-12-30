@@ -19,8 +19,6 @@ export interface SyncStatusReturn {
   bannerVariant: ComputedRef<"warning" | "info" | "success" | "error">;
 }
 
-const STALE_TIMEOUT = 30_000;
-const ERROR_STALE_TIMEOUT = 60_000;
 /** Two /sync long-poll timeouts (pollTimeout = 60s in matrix-client.ts): a
  *  healthy client completes a sync at least once per poll, so a gap this long
  *  means the chat list is behind and the next sync is a catch-up. */
@@ -54,23 +52,15 @@ function clearStaleTimer() {
 }
 
 function startStaleTimer() {
-  // Anchor the cap to the FIRST active-phase entry of an episode. The old code
-  // cleared and re-armed the timer on every ERROR/RECONNECTING, so as long as
-  // errors arrived more often than the timeout the deadline was pushed out
-  // forever and the banner never cleared (WEE-105 H4). Arm once per episode; a
-  // healthy PREPARED/SYNCING clears it via clearStaleTimer, and the matrix
-  // watchdog escalates a genuinely stuck sync to a mirror failover.
-  if (staleTimer) return;
-  const timeout =
-    rawStatus.value === "error" ? ERROR_STALE_TIMEOUT
-    : rawStatus.value === "catching_up" ? CATCH_UP_STALE_TIMEOUT
-    : STALE_TIMEOUT;
+  // Only "updating" has a cap, and it ends in "connecting". No timer may turn
+  // offline / connecting / error into "up to date": that hid a dead connection
+  // while messages piled up in the outbox. Only a completed /sync clears them
+  // (PREPARED/SYNCING), and the matrix watchdog moves a stuck sync to a mirror.
+  if (staleTimer || rawStatus.value !== "catching_up") return;
   staleTimer = setTimeout(() => {
     staleTimer = null;
-    if (isActivePhase(rawStatus.value)) {
-      rawStatus.value = "up_to_date";
-    }
-  }, timeout);
+    if (rawStatus.value === "catching_up") rawStatus.value = "connecting";
+  }, CATCH_UP_STALE_TIMEOUT);
 }
 
 function readLastSyncAt(): number | null {

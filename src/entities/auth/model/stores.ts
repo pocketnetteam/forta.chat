@@ -71,7 +71,7 @@ import { connectMatrixWithRetry } from "../lib/connect-matrix-with-retry";
 import { runDeleteAccount, type DeleteAccountStep } from "../lib/delete-account";
 import { removePeertubeAccount } from "@/shared/lib/peertube/remove-peertube-account";
 import { logCatch } from "@/shared/lib/log-catch";
-import { armMatrixReconnect, onForeground } from "../lib/matrix-reconnect";
+import { armMatrixReconnect, matrixReconnectDelayMs, onForeground } from "../lib/matrix-reconnect";
 import { createKeyPair } from "./key-pair";
 import { generateEncryptionKeys, clearEncryptionKeysCache } from "./encryption-keys";
 
@@ -152,6 +152,8 @@ let _appStateHandle: { remove: () => Promise<void> } | null = null;
 // launched without network); retries initMatrix() when the network or the app
 // comes back. See armMatrixReconnectAfterFailure.
 let _matrixReconnectUnsub: (() => void) | null = null;
+/** Failed Matrix starts in a row, for the growing pause between them. */
+let _matrixStartFailures = 0;
 function stopMatrixReconnect(): void {
   if (_matrixReconnectUnsub) { _matrixReconnectUnsub(); _matrixReconnectUnsub = null; }
 }
@@ -445,6 +447,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
    *  without Matrix until it was restarted. */
   const armMatrixReconnectAfterFailure = (startedOffline: boolean) => {
     stopMatrixReconnect();
+    _matrixStartFailures += 1;
     // Signed out while the start was failing: logout already tore down.
     if (!address.value || !privateKey.value) return;
     _matrixReconnectUnsub = armMatrixReconnect(
@@ -455,10 +458,12 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
           console.info("[auth] network or app is back, retrying the Matrix start");
           void initMatrix();
         },
-        // The network came back while this start was still failing, so its
-        // transition has already been reported. Only a start that began offline
-        // gets this, which keeps an unreachable server from looping.
-        retryAfterMs: startedOffline && useConnectivity().isOnline.value ? 2_000 : undefined,
+        // The network came back while this start was still failing: its
+        // transition has already been reported, so retry soon. Otherwise the
+        // server was unreachable and no event will tell when it is back.
+        retryAfterMs: startedOffline && _matrixStartFailures === 1 && useConnectivity().isOnline.value
+          ? 2_000
+          : matrixReconnectDelayMs(_matrixStartFailures),
       },
     );
   };
@@ -630,6 +635,9 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
       _connectivityUnsub = onConnectivityChange(({ connected }) => {
         chatDbKit.syncEngine.setOnline(connected);
       });
+      // Only transitions are reported above. An app that starts online must
+      // still tell the engine, or sends that failed last time stay failed.
+      if (useConnectivity().isOnline.value) chatDbKit.syncEngine.setOnline(true);
       chatStore.setHelpers(matrixKit.value!, cryptoInstance);
 
       // Wire Pcrypto key-load → decryption retry + peer-keys banner refresh.
@@ -639,6 +647,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
       if (cryptoInstance) {
         cryptoInstance.onKeysLoaded = (roomId: string) => {
           chatDbKit.retryRoomDecryption?.(roomId);
+          void chatDbKit.syncEngine.retryKeyFailures(roomId).catch(logCatch("[auth] retry sends after keys"));
           chatStore.retryRoomPreview(roomId);
           chatStore.checkPeerKeys(roomId).catch(() => { /* best-effort */ });
         };
@@ -847,6 +856,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
 
       if (connectResult.ready) {
         stopMatrixReconnect();
+        _matrixStartFailures = 0;
         bootStatus.setStep("sync");
         matrixReady.value = true;
         matrixError.value = null;
@@ -1657,6 +1667,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
 
     // ── 2. Tear down Matrix (before async DB work to stop incoming events) ──
     resetMatrixClientService();
+    _matrixStartFailures = 0;
     // The next sign-in of this account must log in, not reuse the old token.
     if (logoutAddress) clearCachedMatrixSession(logoutAddress);
     matrixReady.value = false;
@@ -2622,6 +2633,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
       try { blockchainWs.stop(); } catch { /* ignore */ }
       clearWalletRefreshSchedule();
       resetMatrixClientService();
+      _matrixStartFailures = 0;
       matrixReady.value = false;
       matrixError.value = null;
       matrixKit.value = null;

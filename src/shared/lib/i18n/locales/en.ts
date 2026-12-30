@@ -1046,6 +1046,10 @@ export const en = {
   "message.notDecrypted": "Couldn't decrypt — ask the sender to resend or update the app",
 
   // ── Sync status ──
+  "message.alreadyWaiting": "This text is already waiting to be sent",
+  "outbox.waiting": "No connection to the chat server. Messages waiting: {count}",
+  "outbox.reconnect": "Reconnect",
+  "outbox.reconnecting": "Reconnecting...",
   "sync.offline": "Waiting for network...",
   "sync.connecting": "Connecting...",
   "sync.catchingUp": "Updating...",

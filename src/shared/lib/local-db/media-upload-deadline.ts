@@ -27,6 +27,17 @@ export function voiceUploadIdleMs(sizeBytes: number): number {
   return 30_000 + Math.ceil(Math.max(0, sizeBytes) * 1000 / MIN_UPLOAD_BYTES_PER_SEC);
 }
 
+/** Silence allowed in the middle of a transfer: some bytes left, more to go. */
+const MID_TRANSFER_IDLE_MS = 60_000;
+
+/** How long an upload may report no progress before it counts as stalled.
+ *  Before the first byte and after the last one the transport may be silent for
+ *  the whole transfer (see voiceUploadIdleMs), so the size decides there. */
+export function uploadIdleMs(sizeBytes: number, loaded: number): number {
+  const bySize = voiceUploadIdleMs(sizeBytes);
+  return loaded > 0 && loaded < sizeBytes ? Math.min(bySize, MID_TRANSFER_IDLE_MS) : bySize;
+}
+
 export class MediaUploadTimeoutError extends Error {}
 
 /** A deadline is a retryable transport failure. A parent abort is a user
@@ -37,7 +48,7 @@ export async function runWithDeadline<T>(
   parent: AbortSignal,
   ms: number,
   label: string,
-  idleMs?: number,
+  idleMs?: number | ((loaded: number) => number),
 ): Promise<T> {
   if (parent.aborted) throw new DOMException("Upload cancelled", "AbortError");
   const controller = new AbortController();
@@ -56,7 +67,8 @@ export async function runWithDeadline<T>(
     if (!idleMs || loaded <= lastLoaded || controller.signal.aborted) return;
     lastLoaded = loaded;
     clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => stop(new MediaUploadTimeoutError(`${label} stalled for ${idleMs}ms`)), idleMs);
+    const limit = typeof idleMs === "function" ? idleMs(loaded) : idleMs;
+    idleTimer = setTimeout(() => stop(new MediaUploadTimeoutError(`${label} stalled for ${limit}ms`)), limit);
   };
   progress(0);
   try {

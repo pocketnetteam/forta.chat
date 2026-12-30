@@ -4,6 +4,7 @@ import {
   MEDIA_UPLOAD_TIMEOUT_MIN_MS,
   mediaUploadTimeoutMs,
   runWithDeadline,
+  uploadIdleMs,
   voiceUploadIdleMs,
 } from "./media-upload-deadline";
 
@@ -106,5 +107,16 @@ describe("runWithDeadline", () => {
     );
     expect(result).toBe("mxc://server/ok");
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("uploadIdleMs", () => {
+  it("gives up on a transfer frozen in the middle after a minute, whatever the size", () => {
+    expect(uploadIdleMs(25 * MB, 1 * MB)).toBe(60_000);
+  });
+
+  it("allows for transports that are silent before the first and after the last byte", () => {
+    expect(uploadIdleMs(25 * MB, 0)).toBe(voiceUploadIdleMs(25 * MB));
+    expect(uploadIdleMs(25 * MB, 25 * MB)).toBe(voiceUploadIdleMs(25 * MB));
   });
 });

@@ -185,14 +185,14 @@ export function useMessages() {
    * (message is visible in UI), false if the message was silently dropped
    * before any UI update (caller should restore input text).
    */
-  const sendMessage = async (content: string, previewDismissed?: boolean): Promise<boolean> => {
+  const sendMessage = async (content: string, previewDismissed?: boolean, targetRoomId?: string): Promise<boolean> => {
     const MAX_MESSAGE_LENGTH = 65536;
     if (content.length > MAX_MESSAGE_LENGTH) {
       console.warn('[sendMessage] Message exceeds max length, truncating');
       content = content.slice(0, MAX_MESSAGE_LENGTH);
     }
 
-    const roomId = chatStore.activeRoomId;
+    const roomId = targetRoomId ?? chatStore.activeRoomId;
     if (!roomId || !content.trim()) return false;
 
     const trimmed = truncateMessage(content.trim());
@@ -203,6 +203,10 @@ export function useMessages() {
       try {
         const dbKit = getChatDb();
         const { db } = dbKit;
+        if (await dbKit.syncEngine.resumeWaitingText(roomId, trimmed)) {
+          useToast().toast(tRaw("message.alreadyWaiting"), "info");
+          return true;
+        }
         const localMsg = await db.transaction("rw", [db.messages, db.rooms, db.pendingOps], async () => {
           const local = await dbKit.messages.createLocal({
             roomId, senderId: authStore.address ?? "", content: trimmed, type: MessageType.text,
@@ -340,10 +344,10 @@ export function useMessages() {
    *  preserve the share/forward intent or restore the input). */
   const sendFile = async (
     file: File,
-    options: { forwardedFrom?: { senderId: string; senderName?: string } } = {},
+    options: { forwardedFrom?: { senderId: string; senderName?: string }; roomId?: string } = {},
   ): Promise<boolean> => {
     sendDiag("file:start", { name: file?.name, size: file?.size });
-    const roomId = chatStore.activeRoomId;
+    const roomId = options.roomId ?? chatStore.activeRoomId;
     if (!roomId || !file) {
       sendDiag("file:no-room-or-file", { hasRoom: !!roomId, hasFile: !!file });
       return false;
@@ -389,45 +393,59 @@ export function useMessages() {
     }
 
     const dbKit = getChatDb();
-    const localMsg = await dbKit.messages.createLocal({
-      roomId,
-      senderId: authStore.address ?? "",
-      content: processedFile.name,
-      type: msgType,
-      fileInfo: {
-        name: processedFile.name,
-        type: mime,
-        size: processedFile.size,
-        url: localBlobUrl,
-      },
-      forwardedFrom: options.forwardedFrom,
-      localBlobUrl,
-      uploadProgress: 0,
-    });
+    // Bubble, file and job are saved together: Android can kill the WebView
+    // between separate commits, and a bubble without a job never leaves.
+    const { db } = dbKit;
+    let clientId: string;
+    try {
+      clientId = await db.transaction("rw", [db.messages, db.rooms, db.attachments, db.pendingOps], async () => {
+        const localMsg = await dbKit.messages.createLocal({
+          roomId,
+          senderId: authStore.address ?? "",
+          content: processedFile.name,
+          type: msgType,
+          fileInfo: {
+            name: processedFile.name,
+            type: mime,
+            size: processedFile.size,
+            url: localBlobUrl,
+          },
+          forwardedFrom: options.forwardedFrom,
+          localBlobUrl,
+          uploadProgress: 0,
+        });
 
-    // Persist blob so SyncEngine.syncSendFile can resume after a crash.
-    const attachmentId = await dbKit.db.attachments.add({
-      messageLocalId: localMsg.localId!,
-      fileName: processedFile.name,
-      mimeType: mime,
-      size: processedFile.size,
-      localBlob: processedFile,
-      status: "local",
-    });
+        // Persist blob so SyncEngine.syncSendFile can resume after a crash.
+        const attachmentId = await dbKit.db.attachments.add({
+          messageLocalId: localMsg.localId!,
+          fileName: processedFile.name,
+          mimeType: mime,
+          size: processedFile.size,
+          localBlob: processedFile,
+          status: "local",
+        });
 
-    await dbKit.syncEngine.enqueue(
-      "send_file",
-      roomId,
-      {
-        fileName: processedFile.name,
-        mimeType: mime,
-        msgtype: "m.file",
-        attachmentId,
-        ...(options.forwardedFrom ? { forwardedFrom: options.forwardedFrom } : {}),
-      },
-      localMsg.clientId,
-    );
-    sendDiag("file:enqueued", { clientId: localMsg.clientId });
+        await dbKit.syncEngine.enqueue(
+          "send_file",
+          roomId,
+          {
+            fileName: processedFile.name,
+            mimeType: mime,
+            msgtype: "m.file",
+            attachmentId,
+            ...(options.forwardedFrom ? { forwardedFrom: options.forwardedFrom } : {}),
+          },
+          localMsg.clientId,
+        );
+        return localMsg.clientId;
+      });
+    } catch (cause) {
+      URL.revokeObjectURL(localBlobUrl);
+      console.error("[sendFile] Could not persist outgoing file:", cause);
+      reportSendError(new SendError("dbNotReady", "Could not save the file", { fileName: file.name, kind: "file", cause }));
+      return false;
+    }
+    sendDiag("file:enqueued", { clientId });
     return true;
   };
 
@@ -438,11 +456,13 @@ export function useMessages() {
     options: {
       caption?: string;
       captionAbove?: boolean;
+      /** Destination captured at the tap; the open chat may change meanwhile. */
+      roomId?: string;
       forwardedFrom?: { senderId: string; senderName?: string };
     } = {},
   ): Promise<boolean> => {
     sendDiag("image:start", { name: file?.name, size: file?.size });
-    const roomId = chatStore.activeRoomId;
+    const roomId = options.roomId ?? chatStore.activeRoomId;
     if (!roomId || !file) {
       sendDiag("image:no-room-or-file", { hasRoom: !!roomId, hasFile: !!file });
       return false;
@@ -481,57 +501,71 @@ export function useMessages() {
     }
 
     const dbKit = getChatDb();
-    const localMsg = await dbKit.messages.createLocal({
-      roomId,
-      senderId: authStore.address ?? "",
-      content: options.caption || processedFile.name,
-      type: MessageType.image,
-      fileInfo: {
-        name: processedFile.name,
-        type: imageMime,
-        size: processedFile.size,
-        url: localBlobUrl,
-        w: dimensions.w,
-        h: dimensions.h,
-        caption: options.caption,
-        captionAbove: options.captionAbove,
-      },
-      forwardedFrom: options.forwardedFrom,
-      localBlobUrl,
-      uploadProgress: 0,
-    });
+    // Bubble, file and job are saved together: Android can kill the WebView
+    // between separate commits, and a bubble without a job never leaves.
+    const { db } = dbKit;
+    let clientId: string;
+    try {
+      clientId = await db.transaction("rw", [db.messages, db.rooms, db.attachments, db.pendingOps], async () => {
+        const localMsg = await dbKit.messages.createLocal({
+          roomId,
+          senderId: authStore.address ?? "",
+          content: options.caption || processedFile.name,
+          type: MessageType.image,
+          fileInfo: {
+            name: processedFile.name,
+            type: imageMime,
+            size: processedFile.size,
+            url: localBlobUrl,
+            w: dimensions.w,
+            h: dimensions.h,
+            caption: options.caption,
+            captionAbove: options.captionAbove,
+          },
+          forwardedFrom: options.forwardedFrom,
+          localBlobUrl,
+          uploadProgress: 0,
+        });
 
-    const attachmentId = await dbKit.db.attachments.add({
-      messageLocalId: localMsg.localId!,
-      fileName: processedFile.name,
-      mimeType: imageMime,
-      size: processedFile.size,
-      localBlob: processedFile,
-      status: "local",
-    });
-
-    await dbKit.syncEngine.enqueue(
-      "send_file",
-      roomId,
-      {
-        fileName: processedFile.name,
-        mimeType: imageMime,
-        msgtype: "m.image",
-        attachmentId,
-        body: options.caption || "Image",
-        eventInfo: {
-          w: dimensions.w,
-          h: dimensions.h,
-          mimetype: imageMime,
+        const attachmentId = await dbKit.db.attachments.add({
+          messageLocalId: localMsg.localId!,
+          fileName: processedFile.name,
+          mimeType: imageMime,
           size: processedFile.size,
-          ...(options.caption ? { caption: options.caption } : {}),
-          ...(options.captionAbove != null ? { captionAbove: options.captionAbove } : {}),
-        },
-        ...(options.forwardedFrom ? { forwardedFrom: options.forwardedFrom } : {}),
-      },
-      localMsg.clientId,
-    );
-    sendDiag("image:enqueued", { clientId: localMsg.clientId });
+          localBlob: processedFile,
+          status: "local",
+        });
+
+        await dbKit.syncEngine.enqueue(
+          "send_file",
+          roomId,
+          {
+            fileName: processedFile.name,
+            mimeType: imageMime,
+            msgtype: "m.image",
+            attachmentId,
+            body: options.caption || "Image",
+            eventInfo: {
+              w: dimensions.w,
+              h: dimensions.h,
+              mimetype: imageMime,
+              size: processedFile.size,
+              ...(options.caption ? { caption: options.caption } : {}),
+              ...(options.captionAbove != null ? { captionAbove: options.captionAbove } : {}),
+            },
+            ...(options.forwardedFrom ? { forwardedFrom: options.forwardedFrom } : {}),
+          },
+          localMsg.clientId,
+        );
+        return localMsg.clientId;
+      });
+    } catch (cause) {
+      URL.revokeObjectURL(localBlobUrl);
+      console.error("[sendImage] Could not persist outgoing file:", cause);
+      reportSendError(new SendError("dbNotReady", "Could not save the file", { fileName: file.name, kind: "image", cause }));
+      return false;
+    }
+    sendDiag("image:enqueued", { clientId });
     return true;
   };
 
@@ -542,11 +576,13 @@ export function useMessages() {
     options: {
       duration?: number;
       waveform?: number[];
+      /** Destination captured at the tap; the open chat may change meanwhile. */
+      roomId?: string;
       forwardedFrom?: { senderId: string; senderName?: string };
     } = {},
   ): Promise<boolean> => {
     sendDiag("audio:start", { name: file?.name, size: file?.size });
-    const roomId = chatStore.activeRoomId;
+    const roomId = options.roomId ?? chatStore.activeRoomId;
     if (!roomId || !file) {
       sendDiag("audio:no-room-or-file", { hasRoom: !!roomId, hasFile: !!file });
       return false;
@@ -663,11 +699,13 @@ export function useMessages() {
     file: File,
     options: {
       duration?: number;
+      /** Destination captured at the tap; the open chat may change meanwhile. */
+      roomId?: string;
       forwardedFrom?: { senderId: string; senderName?: string };
     } = {},
   ): Promise<boolean> => {
     sendDiag("videoCircle:start", { name: file?.name, size: file?.size });
-    const roomId = chatStore.activeRoomId;
+    const roomId = options.roomId ?? chatStore.activeRoomId;
     if (!roomId || !file) return false;
 
     if (isOverUploadLimit(file.size)) {
@@ -695,63 +733,77 @@ export function useMessages() {
     }
 
     const dbKit = getChatDb();
-    const localMsg = await dbKit.messages.createLocal({
-      roomId,
-      senderId: authStore.address ?? "",
-      content: "Video message",
-      type: MessageType.videoCircle,
-      fileInfo: {
-        name: file.name,
-        type: videoMime,
-        size: file.size,
-        url: localBlobUrl,
-        w: 480,
-        h: 480,
-        duration: options.duration,
-        videoNote: true,
-      },
-      forwardedFrom: options.forwardedFrom,
-      localBlobUrl,
-      uploadProgress: 0,
-    });
+    // Bubble, file and job are saved together: Android can kill the WebView
+    // between separate commits, and a bubble without a job never leaves.
+    const { db } = dbKit;
+    let clientId: string;
+    try {
+      clientId = await db.transaction("rw", [db.messages, db.rooms, db.attachments, db.pendingOps], async () => {
+        const localMsg = await dbKit.messages.createLocal({
+          roomId,
+          senderId: authStore.address ?? "",
+          content: "Video message",
+          type: MessageType.videoCircle,
+          fileInfo: {
+            name: file.name,
+            type: videoMime,
+            size: file.size,
+            url: localBlobUrl,
+            w: 480,
+            h: 480,
+            duration: options.duration,
+            videoNote: true,
+          },
+          forwardedFrom: options.forwardedFrom,
+          localBlobUrl,
+          uploadProgress: 0,
+        });
 
-    // Persist the blob so SyncEngine.syncSendFile can resume after a crash.
-    const attachmentId = await dbKit.db.attachments.add({
-      messageLocalId: localMsg.localId!,
-      fileName: file.name,
-      mimeType: videoMime,
-      size: file.size,
-      localBlob: file,
-      status: "local",
-    });
+        // Persist the blob so SyncEngine.syncSendFile can resume after a crash.
+        const attachmentId = await dbKit.db.attachments.add({
+          messageLocalId: localMsg.localId!,
+          fileName: file.name,
+          mimeType: videoMime,
+          size: file.size,
+          localBlob: file,
+          status: "local",
+        });
 
-    await dbKit.syncEngine.enqueue(
-      "send_file",
-      roomId,
-      {
-        fileName: file.name,
-        mimeType: videoMime,
-        msgtype: "m.video",
-        attachmentId,
-        body: "Video message",
-        eventInfo: {
-          w: 480,
-          h: 480,
-          mimetype: videoMime,
-          size: Math.round(file.size),
-          duration: options.duration ? Math.round(options.duration * 1000) : undefined,
-          // Video-note markers MUST live inside content.info so the receiver's
-          // isVideoNoteInfo() heuristic classifies this as a circle — the
-          // legacy `videoNote` flag plus the canonical MSC3245 key for
-          // cross-client interop.
-          videoNote: true,
-          [MSC3245_VIDEO_NOTE_KEY]: true,
-        },
-        ...(options.forwardedFrom ? { forwardedFrom: options.forwardedFrom } : {}),
-      },
-      localMsg.clientId,
-    );
-    sendDiag("videoCircle:enqueued", { clientId: localMsg.clientId });
+        await dbKit.syncEngine.enqueue(
+          "send_file",
+          roomId,
+          {
+            fileName: file.name,
+            mimeType: videoMime,
+            msgtype: "m.video",
+            attachmentId,
+            body: "Video message",
+            eventInfo: {
+              w: 480,
+              h: 480,
+              mimetype: videoMime,
+              size: Math.round(file.size),
+              duration: options.duration ? Math.round(options.duration * 1000) : undefined,
+              // Video-note markers MUST live inside content.info so the receiver's
+              // isVideoNoteInfo() heuristic classifies this as a circle — the
+              // legacy `videoNote` flag plus the canonical MSC3245 key for
+              // cross-client interop.
+              videoNote: true,
+              [MSC3245_VIDEO_NOTE_KEY]: true,
+            },
+            ...(options.forwardedFrom ? { forwardedFrom: options.forwardedFrom } : {}),
+          },
+          localMsg.clientId,
+        );
+        return localMsg.clientId;
+      });
+    } catch (cause) {
+      URL.revokeObjectURL(localBlobUrl);
+      console.error("[sendVideoCircle] Could not persist outgoing file:", cause);
+      reportSendError(new SendError("dbNotReady", "Could not save the file", { fileName: file.name, kind: "file", cause }));
+      return false;
+    }
+    sendDiag("videoCircle:enqueued", { clientId });
     return true;
   };
 
@@ -991,13 +1043,14 @@ export function useMessages() {
        *  Date.now()) keeps decrypt correct for older messages. */
       sourceTimestamp: number;
     },
+    targetRoomId?: string,
   ): Promise<boolean> => {
-    const roomId = chatStore.activeRoomId;
+    const roomId = targetRoomId ?? chatStore.activeRoomId;
     if (!roomId) return false;
 
     // Media branch — re-upload the original bytes through the per-type pipeline.
     if (source && source.type !== MessageType.text && source.fileInfo) {
-      return await forwardMediaMessage(content, forwardMeta, source);
+      return await forwardMediaMessage(content, forwardMeta, source, roomId);
     }
 
     if (!content.trim()) return false;
@@ -1005,40 +1058,33 @@ export function useMessages() {
 
     // ── Dexie path: optimistic insert FIRST ──
     if (isChatDbReady()) {
-      let localClientId: string | undefined;
       try {
         const dbKit = getChatDb();
 
-        // 1. Optimistic insert — message appears instantly
-        const localMsg = await dbKit.messages.createLocal({
-          roomId,
-          senderId: authStore.address ?? "",
-          content: trimmed,
-          type: MessageType.text,
-          forwardedFrom: forwardMeta,
+        const { db } = dbKit;
+        await db.transaction("rw", [db.messages, db.rooms, db.pendingOps], async () => {
+          const localMsg = await dbKit.messages.createLocal({
+            roomId,
+            senderId: authStore.address ?? "",
+            content: trimmed,
+            type: MessageType.text,
+            forwardedFrom: forwardMeta,
+          });
+          // Not-ready Matrix client (boot/re-init) → SyncEngine queues the op
+          // until ready instead of instant-fail (WEE-85).
+          await dbKit.syncEngine.enqueue(
+            "send_message",
+            roomId,
+            { content: trimmed, ...(forwardMeta ? { forwardedFrom: forwardMeta } : {}) },
+            localMsg.clientId,
+          );
         });
-        localClientId = localMsg.clientId;
-
-        // 2. Enqueue for sync. Not-ready Matrix client (boot/re-init) →
-        //    SyncEngine queues the op until ready instead of instant-fail (WEE-85).
-        await dbKit.syncEngine.enqueue(
-          "send_message",
-          roomId,
-          { content: trimmed, ...(forwardMeta ? { forwardedFrom: forwardMeta } : {}) },
-          localMsg.clientId,
-        );
-
         return true;
       } catch (e) {
+        // The transaction rolled back, so no bubble is left behind.
         console.error("[sendForward] Dexie path failed:", {
-          roomId, clientId: localClientId, error: (e as Error).message, stack: (e as Error).stack,
+          roomId, error: (e as Error).message, stack: (e as Error).stack,
         });
-        if (localClientId) {
-          try {
-            await getChatDb().messages.markFailed(localClientId, describeSendError(e));
-          } catch { /* already logging above */ }
-          return true;
-        }
         console.warn("[sendForward] Falling back to legacy path");
       }
     }
@@ -1091,6 +1137,9 @@ export function useMessages() {
       sourceSenderId: string;
       sourceTimestamp: number;
     },
+    /** Required: downloading the source takes time, and the user may open
+     *  another chat before it is done. */
+    targetRoomId: string,
   ): Promise<boolean> => {
     let blob: Blob | null;
     try {
@@ -1123,21 +1172,24 @@ export function useMessages() {
         return await sendImage(file, {
           caption: trimmedCaption || undefined,
           forwardedFrom: forwardMeta,
+          roomId: targetRoomId,
         });
       case MessageType.audio:
         return await sendAudio(file, {
           duration: source.fileInfo.duration,
           waveform: source.fileInfo.waveform,
           forwardedFrom: forwardMeta,
+          roomId: targetRoomId,
         });
       case MessageType.videoCircle:
         return await sendVideoCircle(file, {
           duration: source.fileInfo.duration,
           forwardedFrom: forwardMeta,
+          roomId: targetRoomId,
         });
       case MessageType.video:
       case MessageType.file:
-        return await sendFile(file, { forwardedFrom: forwardMeta });
+        return await sendFile(file, { forwardedFrom: forwardMeta, roomId: targetRoomId });
       default:
         console.warn(
           "[sendForward] forwardMedia: unsupported source type, falling back to text:",
@@ -1200,10 +1252,30 @@ export function useMessages() {
     }
   };
 
+  /** Delete an own message that has no server ID yet. Returns true when that
+   *  settled it (removed from the outbox, or marked for deletion on arrival). */
+  const deleteUnsent = async (messageId: string, forEveryone: boolean): Promise<boolean> => {
+    if (isServerEventId(messageId) || !isChatDbReady()) return false;
+    const dbKit = getChatDb();
+    if (await dbKit.eventWriter.deleteUnsentMessage(messageId, forEveryone)) {
+      await dbKit.syncEngine.cancelMediaUpload(messageId);
+      return true;
+    }
+    // Confirmed between the tap and now: delete it by its server ID.
+    const msg = await dbKit.messages.getByClientId(messageId);
+    if (!msg?.eventId) return false;
+    if (forEveryone) await dbKit.syncEngine.enqueue("delete_message", msg.roomId, { eventId: msg.eventId });
+    return true;
+  };
+
   /** Delete a message */
   const deleteMessage = async (messageId: string, forEveryone: boolean) => {
     const roomId = chatStore.activeRoomId;
     if (!roomId) return;
+
+    // Not on the server yet: take it out of the outbox. Works without a
+    // connection, which is exactly when a user wants to recall it.
+    if (await deleteUnsent(messageId, forEveryone)) return;
 
     const matrixService = getMatrixClientService();
     if (!matrixService.isReady()) return;
@@ -1346,21 +1418,6 @@ export function useMessages() {
       // re-uploads the original blob via sendImage/sendFile/sendAudio so
       // the recipient receives a real attachment, not a text body.
       if (src.type !== MessageType.text && src.fileInfo) {
-        // forwardMediaMessage dispatches through sendImage/sendFile, which
-        // read chatStore.activeRoomId. The current UI guarantees
-        // targetRoomId === activeRoomId (ForwardPicker switches the active
-        // room before invoking forwardMessages). Surface that invariant
-        // here so a future caller that forwards into a non-active room
-        // gets a clear error instead of silently posting into the wrong
-        // chat.
-        if (targetRoomId !== chatStore.activeRoomId) {
-          throw new Error(
-            "Bulk media forward requires targetRoomId === activeRoomId " +
-              "(sendImage/sendFile read activeRoomId). Switch the active " +
-              "room before calling forwardMessages, or thread a room " +
-              "override through the per-type send functions.",
-          );
-        }
         const ok = await forwardMediaMessage(src.content, fwdMeta, {
           type: src.type,
           fileInfo: src.fileInfo,
@@ -1368,7 +1425,7 @@ export function useMessages() {
           roomId: src.roomId,
           sourceSenderId: src.senderId,
           sourceTimestamp: src.timestamp,
-        });
+        }, targetRoomId);
         if (!ok) throw new Error(`forwardMedia failed for ${src.id}`);
         return;
       }
@@ -1457,12 +1514,11 @@ export function useMessages() {
     if (!roomId) return { succeeded: 0, failed: messageIds.length };
 
     const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) {
-      return { succeeded: 0, failed: messageIds.length };
-    }
 
     const results = await Promise.allSettled(
       messageIds.map(async (id) => {
+        if (await deleteUnsent(id, forEveryone)) return;
+        if (!matrixService.isReady()) throw new Error("Matrix client not ready");
         // Dexie path: writeRedaction soft-deletes + updates room preview.
         // forEveryone adds a redact op so peers see the delete too.
         if (isChatDbReady()) {

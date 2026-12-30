@@ -846,13 +846,32 @@ export class EventWriter {
    *  Returns false, touching nothing, unless the message is failed and local-only
    *  with no op mid-send. */
   async discardFailedMessage(clientId: string): Promise<boolean> {
+    return this.discardUnsent(clientId, ["failed"]);
+  }
+
+  /** Delete an own message the server has not confirmed yet. Waiting or failed:
+   *  removed together with its send ops, so it never goes out. Already in
+   *  flight: hidden here, and with `forEveryone` marked so that SyncEngine
+   *  deletes it on the server once the event ID is known. Returns false when
+   *  `clientId` is not an unconfirmed message. */
+  async deleteUnsentMessage(clientId: string, forEveryone: boolean): Promise<boolean> {
+    if (await this.discardUnsent(clientId, ["failed", "pending", "syncing"])) return true;
+    const msg = await this.messageRepo.getByClientId(clientId);
+    if (!msg?.localId) return false;
+    await this.db.messages.update(msg.localId, { redactWhenConfirmed: forEveryone && !msg.eventId });
+    await this.writeRedaction({ redactedEventId: clientId, roomId: msg.roomId });
+    if (forEveryone && msg.eventId) return false; // confirmed meanwhile: the caller redacts by event ID
+    return true;
+  }
+
+  private async discardUnsent(clientId: string, statuses: LocalMessage["status"][]): Promise<boolean> {
     let roomId: string | undefined;
     const discarded = await this.db.transaction(
       "rw",
       [this.db.messages, this.db.rooms, this.db.pendingOps],
       async () => {
         const msg = await this.messageRepo.getByClientId(clientId);
-        if (!msg || msg.status !== "failed" || msg.eventId || msg.localId == null) return false;
+        if (!msg || !statuses.includes(msg.status) || msg.eventId || msg.localId == null) return false;
         const ops = await this.db.pendingOps.where("clientId").equals(clientId).toArray();
         if (ops.some((op) => op.status === "syncing")) return false;
 

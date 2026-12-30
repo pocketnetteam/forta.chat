@@ -1047,6 +1047,10 @@ export const ru: Record<TranslationKey, string> = {
   "message.notDecrypted": "Не удалось расшифровать — попросите переслать сообщение или обновить приложение",
 
   // ── Sync status ──
+  "message.alreadyWaiting": "Этот текст уже ждёт отправки",
+  "outbox.waiting": "Нет связи с сервером чата. Ждут отправки: {count}",
+  "outbox.reconnect": "Подключиться",
+  "outbox.reconnecting": "Подключение...",
   "sync.offline": "Ожидание сети...",
   "sync.connecting": "Соединение...",
   "sync.catchingUp": "Обновление...",

@@ -16,6 +16,7 @@ import AttachmentPanel from "./AttachmentPanel.vue";
 import MediaPreview from "./MediaPreview.vue";
 import PollCreator from "./PollCreator.vue";
 import SendErrorBanner from "./SendErrorBanner.vue";
+import OutboxStuckBanner from "./OutboxStuckBanner.vue";
 import { useVoiceRecorder } from "../model/use-voice-recorder";
 import { useVideoCircleRecorder } from "../model/use-video-circle-recorder";
 import { useMentionAutocomplete } from "../model/use-mention-autocomplete";
@@ -108,6 +109,8 @@ const textareaRef = ref<HTMLTextAreaElement>();
 const mention = useMentionAutocomplete(text, textareaRef);
 const fileInputRef = ref<HTMLInputElement>();
 const sending = ref(false);
+/** A forward or share is being downloaded, converted and queued. */
+const preparingForward = ref(false);
 let typingTimeout: ReturnType<typeof setTimeout> | null = null;
 let lastTypingSent = 0;
 const TYPING_THROTTLE_MS = 3000;
@@ -313,6 +316,9 @@ const showSecondaryActions = computed(() => inputLayout.value.showSecondaryActio
 const showDonateShortcut = computed(() => inputLayout.value.showDonateShortcut);
 
 const handleSend = async () => {
+  // Preparing a forward or a share takes seconds. Until it is done, another
+  // tap or Enter would send everything a second time.
+  if (preparingForward.value) return;
   if (!text.value.trim() && !showForwardPreview.value && !showBulkForwardPreview.value) return;
   // External share bypasses peerKeysOk — the user already picked the target,
   // SyncEngine queues the op. Without this branch the Send tap was a silent
@@ -331,6 +337,8 @@ const handleSend = async () => {
   nextTick(() => { if (textareaRef.value) textareaRef.value.style.height = "auto"; });
 
   let inserted: boolean | undefined;
+  // Not `sending`: that disables the text field and closes the phone keyboard.
+  preparingForward.value = showForwardPreview.value || showBulkForwardPreview.value;
   try {
     if (isEditing.value) {
       editMessage(chatStore.editingMessage!.id, rawText);
@@ -347,7 +355,7 @@ const handleSend = async () => {
       const ids = sources.map((m) => m.id);
       const withSenderInfo = chatStore.bulkForwardWithSenderInfo;
       if (rawText.trim()) {
-        await sendMessage(rawText, linkPreview.dismissed.value);
+        await sendMessage(rawText, linkPreview.dismissed.value, targetRoomId);
       }
       const fwdResult = await forwardMessages(ids, targetRoomId, {
         withSenderInfo,
@@ -369,6 +377,7 @@ const handleSend = async () => {
       }
     } else if (chatStore.forwardingMessage) {
       const fwd = chatStore.forwardingMessage;
+      const targetRoomId = chatStore.activeRoomId ?? undefined;
 
       // External share with file(s): upload them directly instead of a text
       // forward. readShareUriAsBlob reads native paths / content:// URIs that
@@ -377,9 +386,9 @@ const handleSend = async () => {
         const files = fwd.externalFiles?.length ? fwd.externalFiles : [fwd.fileInfo];
         const { sent, failedFiles } = await sendExternalShareFiles(files, rawText, {
           readBlob: readShareUriAsBlob,
-          sendImage,
-          sendFile,
-          sendText: (body) => sendMessage(body, linkPreview.dismissed.value),
+          sendImage: (file, options) => sendImage(file, { ...options, roomId: targetRoomId }),
+          sendFile: (file) => sendFile(file, { roomId: targetRoomId }),
+          sendText: (body) => sendMessage(body, linkPreview.dismissed.value, targetRoomId),
         });
         // Without a visible toast the user just sees the Send tap "do
         // nothing" — surface every failure so they can retry (#710 #706).
@@ -413,7 +422,7 @@ const handleSend = async () => {
             // (e.g. channel-post forward — but those go through text path).
             sourceSenderId: fwd.senderId,
             sourceTimestamp: fwd.sourceTimestamp ?? Date.now(),
-          });
+          }, targetRoomId);
           if (inserted === false) {
             // sendForward returns false when the source blob is unavailable
             // (revoked local URL, missing decryption keys, network/region
@@ -422,10 +431,19 @@ const handleSend = async () => {
             toast(t("forward.mediaFailed"), "error", 5000);
           }
         } else {
-          const forwardContent = resolveForwardTextBody(rawText, fwd.content, forwardPreviewText.value);
-          inserted = await sendForward(forwardContent, forwardMeta);
+          // The user's comment is their own message, sent before the forward. It
+          // must never replace the text shown under the original author's name.
+          if (rawText.trim()) await sendMessage(rawText, linkPreview.dismissed.value, targetRoomId);
+          inserted = await sendForward(
+            resolveForwardTextBody(fwd.content, forwardPreviewText.value), forwardMeta, undefined, targetRoomId,
+          );
+          if (inserted === false && rawText.trim()) {
+            // The comment is out already: keep the forward open, not the text.
+            toast(t("forward.sendFailed"), "error");
+            return;
+          }
         }
-        if (inserted !== false) chatStore.cancelForward();
+        if (inserted !== false && chatStore.forwardingMessage === fwd) chatStore.cancelForward();
       }
     } else if (chatStore.replyingTo) {
       inserted = await sendReply(rawText, linkPreview.dismissed.value);
@@ -435,13 +453,18 @@ const handleSend = async () => {
   } catch (e) {
     console.error("[handleSend] Unexpected error:", e);
     inserted = false;
+  } finally {
+    preparingForward.value = false;
   }
 
   // If message was NOT inserted into UI at all, restore the text so the user doesn't lose it
   if (inserted === false) {
-    text.value = savedText;
     if (roomId) saveDraft(roomId, savedText);
-    nextTick(() => autoGrow());
+    // The user may have opened another chat or typed something new meanwhile.
+    if (chatStore.activeRoomId === roomId && !text.value) {
+      text.value = savedText;
+      nextTick(() => autoGrow());
+    }
   }
 };
 
@@ -589,14 +612,14 @@ watch(
 
 const sendButtonVisible = computed(() => isSendButtonVisible({
   text: text.value,
-  sending: sending.value,
+  sending: sending.value || preparingForward.value,
   showForwardPreview: showForwardPreview.value,
   showBulkForwardPreview: showBulkForwardPreview.value,
   peerKeysOk: peerKeysOk.value,
 }));
 const sendButtonDisabled = computed(() => isSendButtonDisabled({
   text: text.value,
-  sending: sending.value,
+  sending: sending.value || preparingForward.value,
   showForwardPreview: showForwardPreview.value,
   showBulkForwardPreview: showBulkForwardPreview.value,
   peerKeysOk: peerKeysOk.value,
@@ -727,20 +750,24 @@ const changeForwardTarget = () => {
 
 // --- Recording handlers ---
 const handleVoiceSend = async () => {
+  const roomId = chatStore.activeRoomId ?? undefined;
   const result = await voiceRecorder.stopAndSend();
-  if (result) await sendAudio(result.file, { duration: result.duration, waveform: result.waveform });
+  if (result) await sendAudio(result.file, { roomId, duration: result.duration, waveform: result.waveform });
 };
 const handleVoicePreviewSend = async () => {
+  const roomId = chatStore.activeRoomId ?? undefined;
   const result = await voiceRecorder.sendPreview();
-  if (result) await sendAudio(result.file, { duration: result.duration, waveform: result.waveform });
+  if (result) await sendAudio(result.file, { roomId, duration: result.duration, waveform: result.waveform });
 };
 const handleVideoCircleSend = async () => {
+  const roomId = chatStore.activeRoomId ?? undefined;
   const result = await videoRecorder.stopAndSend();
-  if (result) await sendVideoCircle(result.file, { duration: result.duration });
+  if (result) await sendVideoCircle(result.file, { roomId, duration: result.duration });
 };
 const handleVideoCirclePreviewSend = async () => {
+  const roomId = chatStore.activeRoomId ?? undefined;
   const result = await videoRecorder.sendPreview();
-  if (result) await sendVideoCircle(result.file, { duration: result.duration });
+  if (result) await sendVideoCircle(result.file, { roomId, duration: result.duration });
 };
 
 // --- Unified record state ---
@@ -1009,6 +1036,7 @@ const handleKitchenSelect = async (imageUrl: string) => {
     <!-- Send error banner (WEE-20): permission/upload/queue failures from
          sendFile/sendImage/sendAudio + voice recorder are routed here via
          the send-error bus so they stop disappearing silently. -->
+    <OutboxStuckBanner />
     <SendErrorBanner />
     <!-- Editing bar -->
     <div class="input-bar-grid" :class="{ 'input-bar-grid--open': isEditing }">
@@ -1265,7 +1293,7 @@ const handleKitchenSelect = async (imageUrl: string) => {
           <button v-if="sendButtonVisible" key="send" data-testid="send-button" :aria-label="t('message.sendButton')"
             class="send-btn flex h-10 w-10 min-h-tap min-w-tap shrink-0 items-center justify-center rounded-full bg-color-bg-ac text-white transition-all hover:bg-color-bg-ac-1 disabled:opacity-50"
             :disabled="sendButtonDisabled" @click="handleSend">
-            <svg v-if="sending" class="contain-strict h-5 w-5 animate-spin rounded-full border-2 border-white border-t-transparent" viewBox="0 0 24 24" />
+            <svg v-if="sending || preparingForward" class="contain-strict h-5 w-5 animate-spin rounded-full border-2 border-white border-t-transparent" viewBox="0 0 24 24" />
             <svg v-else-if="isEditing" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12" /></svg>
             <svg v-else width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" /></svg>
             <!-- Visually hidden name: the WebView passes neither aria-label nor data-testid to

@@ -15,7 +15,7 @@ import { checkSyncFreshness, handleSdkSync, resetSyncStatus, useSyncStatus } fro
 const ERROR_STALE_TIMEOUT = 60_000;
 const STALE_TIMEOUT = 30_000;
 
-describe("use-sync-status — bounded reconnect banner (WEE-105 H4)", () => {
+describe("use-sync-status — a lost connection is never shown as up to date", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     resetSyncStatus();
@@ -26,35 +26,15 @@ describe("use-sync-status — bounded reconnect banner (WEE-105 H4)", () => {
     vi.useRealTimers();
   });
 
-  it("stale-таймер ERROR анкорится к ПЕРВОЙ ошибке и не продлевается на повторных", () => {
+  it.each([["ERROR", "error"], ["RECONNECTING", "connecting"]])("%s stays visible until a sync completes", (sdkState, shown) => {
     const { rawStatus } = useSyncStatus();
 
-    handleSdkSync("ERROR"); // arms ERROR_STALE_TIMEOUT at t=0
-    expect(rawStatus.value).toBe("error");
+    handleSdkSync(sdkState);
+    vi.advanceTimersByTime(ERROR_STALE_TIMEOUT * 10);
+    expect(rawStatus.value).toBe(shown);
 
-    vi.advanceTimersByTime(ERROR_STALE_TIMEOUT - 10_000); // t=50s
-    handleSdkSync("ERROR"); // must NOT push the deadline out
-    expect(rawStatus.value).toBe("error");
-
-    vi.advanceTimersByTime(10_000); // t=60s from the first error → cap fires
-    expect(rawStatus.value).toBe("up_to_date");
-  });
-
-  it("RECONNECTING-шторм не держит баннер вечно (anchor к первой)", () => {
-    const { rawStatus } = useSyncStatus();
-
-    handleSdkSync("RECONNECTING"); // arms STALE_TIMEOUT at t=0
-    expect(rawStatus.value).toBe("connecting");
-
-    // Reconnects arriving faster than the timeout used to re-arm it forever —
-    // now they are ignored (deadline stays anchored to the first one).
-    vi.advanceTimersByTime(10_000);
-    handleSdkSync("RECONNECTING"); // t=10s, no re-arm
-    vi.advanceTimersByTime(10_000);
-    handleSdkSync("RECONNECTING"); // t=20s, no re-arm
-
-    vi.advanceTimersByTime(STALE_TIMEOUT - 20_000); // t=30s → anchored cap fires
-    expect(rawStatus.value).toBe("up_to_date");
+    handleSdkSync("SYNCING");
+    expect(rawStatus.value).toBe("syncing");
   });
 
   it("PREPARED гасит баннер и снимает stale-таймер (восстановление после failover)", () => {
@@ -201,7 +181,7 @@ describe("use-sync-status — catch-up indicator after a stale last sync", () =>
     expect(rawStatus.value).toBe("catching_up");
   });
 
-  it("не перебивает error и гасится stale-таймером, если синк завис", () => {
+  it("не перебивает error и переходит в connecting, если синк завис", () => {
     const { rawStatus } = useSyncStatus();
     localStorage.setItem(LAST_SYNC_KEY, String(Date.now() - FRESHNESS_THRESHOLD - 1));
 
@@ -212,7 +192,7 @@ describe("use-sync-status — catch-up indicator after a stale last sync", () =>
     handleSdkSync("PREPARED", { fromCache: true });
     expect(rawStatus.value).toBe("catching_up");
     vi.advanceTimersByTime(2 * 60_000);
-    expect(rawStatus.value).toBe("up_to_date");
+    expect(rawStatus.value).toBe("connecting");
   });
 });
 

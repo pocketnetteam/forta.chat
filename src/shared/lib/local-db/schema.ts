@@ -148,6 +148,9 @@ export interface LocalMessage {
   lastEditTs?: number;           // origin_server_ts of last applied edit (out-of-order guard)
   softDeleted: boolean;          // true = marked for deletion, pending sync
   deletedAt?: number;            // When soft-delete happened
+  /** Deleted for everyone while the send was already in flight: SyncEngine
+   *  deletes it on the server as soon as its event ID is known. */
+  redactWhenConfirmed?: boolean;
 
   /** Upload progress 0-100 (only during media upload) */
   uploadProgress?: number;

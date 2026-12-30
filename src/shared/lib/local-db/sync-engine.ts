@@ -7,7 +7,7 @@ import { ENCRYPTION_REQUIRED_NO_KEYS, type PcryptoRoomInstance } from "@/entitie
 import { buildTransferMessageBody } from "@/shared/lib/bastyon-link";
 import { withTimeout } from "@/shared/lib/with-timeout";
 import { describeSendError } from "./describe-send-error";
-import { MediaUploadTimeoutError, mediaUploadTimeoutMs, runWithDeadline, voiceUploadIdleMs } from "./media-upload-deadline";
+import { MediaUploadTimeoutError, mediaUploadTimeoutMs, runWithDeadline, uploadIdleMs } from "./media-upload-deadline";
 import { isFileTooLargeError, isNonRetryableUploadError, isUploadFatal, MISSING_ATTACHMENT_ERROR } from "./upload-error";
 
 type GetRoomCryptoFn = (roomId: string) => Promise<PcryptoRoomInstance | undefined>;
@@ -16,8 +16,18 @@ type OnChangeCallback = (roomId: string) => void;
 const MAX_BACKOFF_MS = 30_000;
 const MIN_BACKOFF_MS = 1_000;
 
-/** Give a stalled voice upload one fresh connection before releasing the room. */
-const VOICE_STALL_ATTEMPTS = 2;
+/** Give a stalled upload one fresh connection before releasing the room: every
+ *  later message of the chat waits behind it. */
+const UPLOAD_STALL_ATTEMPTS = 2;
+
+/** Failed messages and edits older than this are not sent on their own when the
+ *  network returns: by then the user has usually typed the text again, and the
+ *  old copy would arrive as a duplicate, out of context. Manual Retry still works. */
+export const AUTO_RETRY_MAX_AGE_MS = 10 * 60_000;
+
+/** The same text sent again while an unsent copy has waited at least this long
+ *  is a retyped message, not a deliberate repeat. */
+export const DUPLICATE_TEXT_MIN_AGE_MS = 20_000;
 
 /** Max rooms processed concurrently (WEE-94). Outbound ops stay strictly FIFO
  *  *within* a room (message order is a hard invariant), but a slow room —
@@ -678,6 +688,14 @@ export class SyncEngine {
    * (backoff / failed); only bookkeeping failures propagate to runClaimedOp.
    */
   private async processClaimedOp(op: PendingOperation): Promise<void> {
+    // Deleted (or replaced by a newer edit) between the claim and now, or while
+    // an earlier attempt was failing: do not send it.
+    if (await this.canDropUnsent(op)) {
+      await this.db.pendingOps.delete(op.id!);
+      this.onChange?.(op.roomId);
+      return;
+    }
+
     // Matrix-readiness gate (WEE-85): during the boot / re-init window the
     // client object isn't ready (`isReady()` false). Sending now would throw
     // and burn a retry, so instead release the op back to "pending" WITHOUT
@@ -706,6 +724,7 @@ export class SyncEngine {
       // A late echo can arrive during backoff or while the app was closed.
       if (!(await this.finishConfirmedSend(op))) await this.executeOperation(op);
       if (this.disposed) return;
+      await this.redactIfDeletedMidSend(op);
       await this.db.pendingOps.delete(op.id!);
       this.onChange?.(op.roomId);
     } catch (e) {
@@ -713,6 +732,7 @@ export class SyncEngine {
 
       // A confirmed echo wins even over an SDK "still sending" result.
       if (await this.finishConfirmedSend(op)) {
+        await this.redactIfDeletedMidSend(op);
         await this.db.pendingOps.delete(op.id!);
         this.onChange?.(op.roomId);
         return;
@@ -749,10 +769,13 @@ export class SyncEngine {
         // 413 / auth / quota: retrying the same bytes against the same
         // nginx limit only prolongs the upload spinner. Fail the op and
         // the bubble on the first hit.
-        const voiceStalled = op.type === "send_file" && op.payload.msgtype === "m.audio"
-          && e instanceof MediaUploadTimeoutError && retries >= VOICE_STALL_ATTEMPTS;
-        const giveUp = retries >= op.maxRetries || isNonRetryableUploadError(e) || voiceStalled;
-        if (giveUp) {
+        const uploadStalled = op.type === "send_file"
+          && e instanceof MediaUploadTimeoutError && retries >= UPLOAD_STALL_ATTEMPTS;
+        const giveUp = retries >= op.maxRetries || isNonRetryableUploadError(e) || uploadStalled;
+        if (giveUp && await this.isObsolete(op)) {
+          await this.db.pendingOps.delete(op.id!);
+          this.onChange?.(op.roomId);
+        } else if (giveUp) {
           console.error("[SyncEngine] op failed, giving up:", logCtx, e);
           await this.db.pendingOps.update(op.id!, {
             status: "failed",
@@ -782,6 +805,41 @@ export class SyncEngine {
         throw bookkeepingErr;
       }
     }
+  }
+
+  /** The user deleted the message for everyone while this op was already in
+   *  flight, so it could not be recalled. Now that the server ID is known,
+   *  delete it there too. */
+  private async redactIfDeletedMidSend(op: PendingOperation): Promise<void> {
+    if (!SEND_OPS.has(op.type) || !op.clientId) return;
+    const msg = await this.messageRepo.getByClientId(op.clientId);
+    if (!msg?.redactWhenConfirmed || !msg.eventId || !msg.localId) return;
+    await this.enqueue("delete_message", op.roomId, { eventId: msg.eventId });
+    await this.db.messages.update(msg.localId, { redactWhenConfirmed: undefined });
+  }
+
+  /** A failed op nobody wants any more: its message was deleted, or a newer
+   *  edit of the same message is queued. */
+  private async isObsolete(op: PendingOperation): Promise<boolean> {
+    if (SEND_OPS.has(op.type) && op.clientId) {
+      return !!(await this.messageRepo.getByClientId(op.clientId))?.softDeleted;
+    }
+    return op.type === "edit_message" && !!(await this.newerEdit(op));
+  }
+
+  /** An obsolete op that may be dropped without telling the server. After an
+   *  attempt the event may have arrived without an answer; a message deleted for
+   *  everyone then goes on (same transaction ID) to learn the event ID to delete. */
+  private async canDropUnsent(op: PendingOperation): Promise<boolean> {
+    if (!(await this.isObsolete(op))) return false;
+    if (!op.retries && !op.softWaitMs) return true;
+    return !(op.clientId && (await this.messageRepo.getByClientId(op.clientId))?.redactWhenConfirmed);
+  }
+
+  private newerEdit(op: PendingOperation): Promise<PendingOperation | undefined> {
+    return this.db.pendingOps.where("id").above(op.id!)
+      .filter(other => other.type === "edit_message" && other.roomId === op.roomId
+        && other.payload.eventId === op.payload.eventId).first();
   }
 
   private async deferAttempt(op: PendingOperation, delay: number): Promise<void> {
@@ -1236,7 +1294,7 @@ export class SyncEngine {
         controller.signal,
         mediaUploadTimeoutMs(fileToUpload.size),
         "Media upload",
-        op.payload.msgtype === "m.audio" ? voiceUploadIdleMs(fileToUpload.size) : undefined,
+        (loaded) => uploadIdleMs(fileToUpload.size, loaded),
       );
     } finally {
       clearInterval(renewLease);
@@ -1462,6 +1520,13 @@ export class SyncEngine {
     clientId?: string,
     maxRetries = 5,
   ): Promise<number> {
+    // The newest edit wins: an older one still waiting (or failed) must not be
+    // sent after it and bring the old text back.
+    if (type === "edit_message") {
+      await this.db.pendingOps.where("status").anyOf(["pending", "failed"])
+        .filter(op => op.type === "edit_message" && op.roomId === roomId && op.payload.eventId === payload.eventId)
+        .delete();
+    }
     const id = await this.db.pendingOps.add({
       type,
       roomId,
@@ -1515,6 +1580,39 @@ export class SyncEngine {
     this.processQueue();
   }
 
+  /** Participant keys of a room arrived: re-arm the recent sends that failed
+   *  only because the keys were missing. */
+  async retryKeyFailures(roomId: string): Promise<void> {
+    const failed = await this.db.pendingOps.where("status").equals("failed")
+      .filter(op => op.roomId === roomId && isKeysNotReady(op.errorMessage)
+        && Date.now() - op.createdAt <= AUTO_RETRY_MAX_AGE_MS).primaryKeys();
+    if (failed.length === 0) return;
+    for (const id of failed) await this.resetFailedOps(id as number);
+    this.processQueue();
+  }
+
+  /** The user typed a text again because the first copy never left. Sending
+   *  both would deliver it twice as soon as the connection is back, so keep the
+   *  waiting copy (its transaction ID may already have reached the server) and
+   *  push it. Returns true when such a copy exists and nothing new must be sent. */
+  async resumeWaitingText(roomId: string, content: string): Promise<boolean> {
+    const now = Date.now();
+    const candidates = await this.db.pendingOps.where("[roomId+createdAt]")
+      .between([roomId, 0], [roomId, now - DUPLICATE_TEXT_MIN_AGE_MS], true, true)
+      .filter(op => op.type === "send_message" && op.payload.content === content
+        && !op.payload.replyToEventId && !op.payload.forwardedFrom
+        && (op.status !== "failed" || now - op.createdAt <= AUTO_RETRY_MAX_AGE_MS))
+      .toArray();
+    for (const op of candidates) {
+      const msg = await this.messageRepo.getByClientId(op.clientId);
+      if (!msg || msg.softDeleted || msg.eventId || msg.status === "synced") continue;
+      if (op.status === "failed") await this.resetFailedOps(op.id);
+      this.processQueue();
+      return true;
+    }
+    return false;
+  }
+
   private async resetFailedOps(opId?: number): Promise<void> {
     await this.db.transaction("rw", [this.db.pendingOps, this.db.messages, this.db.rooms, this.db.attachments], async () => {
       const failed = await this.db.pendingOps.where("status").equals("failed")
@@ -1541,6 +1639,11 @@ export class SyncEngine {
               await this.db.pendingOps.delete(op.id!);
               continue;
             }
+            if (msg.softDeleted) {
+              await this.db.pendingOps.delete(op.id!);
+              continue;
+            }
+            if (opId === undefined && Date.now() - op.createdAt > AUTO_RETRY_MAX_AGE_MS) continue;
             // Keep the bubble, cancel control and room preview in step with
             // the queue. Otherwise the UI still offers Retry mid-upload.
             await this.db.messages.update(msg.localId!, {
@@ -1549,6 +1652,13 @@ export class SyncEngine {
             });
             await this.roomRepo.syncLastMessageLocalStatus(op.roomId, msg.timestamp, "pending");
           }
+        }
+        if (op.type === "edit_message") {
+          if (await this.newerEdit(op)) {
+            await this.db.pendingOps.delete(op.id!);
+            continue;
+          }
+          if (opId === undefined && Date.now() - op.createdAt > AUTO_RETRY_MAX_AGE_MS) continue;
         }
         await this.db.pendingOps.update(op.id!, {
           status: "pending", retries: 0, softWaitMs: 0, errorMessage: undefined, nextAttemptAt: 0,
