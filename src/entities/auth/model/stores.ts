@@ -17,6 +17,7 @@ import {
   MatrixKit,
   Pcrypto,
 } from "@/entities/matrix";
+import { deleteFirstSyncAnswers } from "@/entities/matrix/model/first-sync-store";
 import type { UserWithPrivateKeys } from "@/entities/matrix/model/matrix-crypto";
 import { clearCachedMatrixSession } from "@/entities/matrix/model/matrix-session-cache";
 import { useCallService } from "@/features/video-calls/model/call-service";
@@ -1669,6 +1670,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
 
     // ── 2. Tear down Matrix (before async DB work to stop incoming events) ──
     resetMatrixClientService();
+    deleteFirstSyncAnswers();
     _matrixStartFailures = 0;
     // The next sign-in of this account must log in, not reuse the old token.
     if (logoutAddress) clearCachedMatrixSession(logoutAddress);

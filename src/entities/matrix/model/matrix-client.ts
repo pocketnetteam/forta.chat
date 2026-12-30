@@ -44,6 +44,8 @@ import {
 } from "./sync-failover";
 import type { MatrixCredentials, MatrixClient, MatrixSDK } from "./types";
 import { markRoomMembersStale } from "./ensure-room-members";
+import { createFirstSyncStore } from "./first-sync-store";
+import { stopFirstSyncKeepAlive } from "./first-sync-keep-alive";
 import {
   clearCachedMatrixHost,
   clearCachedMatrixSession,
@@ -585,6 +587,8 @@ export class MatrixClientService {
     // Was turned off for a perf reason (wasted getProfileInfo() calls per
     // invite on every sync cycle, see git history) — re-enabled deliberately;
     // that per-invite cost is accepted as the tradeoff here.
+    this.syncTransport.useFirstSyncStore(
+      createFirstSyncStore(`${userData.user_id}|${syncFilter?.filterId ?? "none"}`));
     if (userClient.http) attachSyncTransport(userClient.http, () => syncFilter?.filterId);
     await userClient.startClient({
       pollTimeout: 60000,
@@ -1813,6 +1817,8 @@ export class MatrixClientService {
 
   /** Destroy the client */
   destroy() {
+    stopFirstSyncKeepAlive();
+    this.syncTransport.useFirstSyncStore(null);
     this.watchdog?.stop();
     this.watchdog = null;
     this.failoverActive = false;

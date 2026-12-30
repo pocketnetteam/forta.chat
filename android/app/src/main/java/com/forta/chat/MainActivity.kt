@@ -28,6 +28,7 @@ import com.forta.chat.plugins.updater.UpdaterPlugin
 import com.forta.chat.plugins.push.PushDataPlugin
 import com.forta.chat.plugins.locale.LocalePlugin
 import com.forta.chat.plugins.savemedia.SaveMediaPlugin
+import com.forta.chat.plugins.sync.SyncKeepAlivePlugin
 import com.forta.chat.plugins.download.ModelDownloadPlugin
 import com.forta.chat.plugins.aiinference.AiInferencePlugin
 import com.forta.chat.plugins.videopip.PipExitPolicy
@@ -234,6 +235,7 @@ class MainActivity : BridgeActivity() {
         registerPlugin(ModelDownloadPlugin::class.java)
         registerPlugin(AiInferencePlugin::class.java)
         registerPlugin(VideoPipPlugin::class.java)
+        registerPlugin(SyncKeepAlivePlugin::class.java)
         // Must precede super.onCreate: that is where the Bridge — and with it
         // the WebViewClient that consults these listeners — is built.
         bridgeBuilder.addWebViewListener(renderProcessRecovery)

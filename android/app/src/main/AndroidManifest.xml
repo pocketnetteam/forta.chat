@@ -186,6 +186,13 @@
             android:foregroundServiceType="dataSync"
             android:exported="false" />
 
+        <!-- First /sync of a large account: minutes of waiting and download
+             that must survive the app leaving the screen. -->
+        <service
+            android:name="com.forta.chat.plugins.sync.SyncKeepAliveService"
+            android:foregroundServiceType="dataSync"
+            android:exported="false" />
+
         <service
             android:name=".FortaFirebaseMessagingService"
             android:exported="false">

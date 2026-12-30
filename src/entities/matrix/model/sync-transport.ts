@@ -16,6 +16,9 @@
  * sees one slower request, not a disconnect (which costs a full room refresh).
  */
 
+import type { FirstSyncStore } from "./first-sync-store";
+import { startFirstSyncKeepAlive, stopFirstSyncKeepAlive } from "./first-sync-keep-alive";
+
 type FetchFn = typeof globalThis.fetch;
 
 /** No `since`: the server builds the whole account. */
@@ -33,6 +36,10 @@ export const BODY_STALL_AFTER_SWITCH_MS = 10_000;
 /** Pauses before repeating a request the new network was not ready for. */
 export const SWITCH_RETRY_DELAYS_MS: readonly number[] = [1_000, 3_000];
 const PROGRESS_INTERVAL_MS = 500;
+const PROGRESS_LOG_INTERVAL_MS = 5_000;
+/** The SDK has saved the first /sync before it asks for the next one; the
+ *  margin covers a save that is still being written. */
+export const FORGET_FIRST_SYNC_AFTER_MS = 60_000;
 
 export interface FirstSyncProgress {
   /** waiting: no answer yet; downloading: body arriving; preparing: processed on the device. */
@@ -60,11 +67,19 @@ interface Attempt {
 
 export class SyncTransport {
   private readonly attempts = new Set<Attempt>();
+  private firstSyncStore: FirstSyncStore | null = null;
+  private firstSyncAt = 0;
 
   constructor(
     private readonly onFirstSyncProgress?: (progress: FirstSyncProgress) => void,
     private readonly baseFetch: FetchFn = (...args) => globalThis.fetch(...args),
   ) {}
+
+  /** Where the first /sync of the current account is kept until the SDK has it. */
+  useFirstSyncStore(store: FirstSyncStore | null): void {
+    this.firstSyncStore = store;
+    this.firstSyncAt = 0;
+  }
 
   /** The network changed: repeat a waiting /sync on the new connection. */
   networkSwitched(): void {
@@ -76,6 +91,42 @@ export class SyncTransport {
     const params = syncParams(resource);
     if (!params) return this.baseFetch(resource, init);
 
+    const store = this.firstSyncStore;
+    if (params.has("since")) {
+      stopFirstSyncKeepAlive();
+      const response = await this.withRetries(resource, init, params);
+      if (response.ok && store && store === this.firstSyncStore
+        && Date.now() - this.firstSyncAt >= FORGET_FIRST_SYNC_AFTER_MS) {
+        this.firstSyncStore = null;
+        void store.clear();
+      }
+      return response;
+    }
+
+    const saved = await store?.load();
+    if (saved) {
+      console.info(`[sync] first /sync: continuing with the saved answer, ${saved.size} bytes`);
+      this.firstSyncAt = Date.now();
+      this.onFirstSyncProgress?.({ phase: "preparing", bytes: saved.size });
+      return new Response(saved, { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    startFirstSyncKeepAlive();
+    const response = await this.withRetries(resource, init, params);
+    if (response.ok && store) {
+      // Before the SDK gets it: processing it is where a weak phone may give up.
+      const body = await response.blob();
+      const startedAt = Date.now();
+      await store.save(body);
+      console.info(`[sync] first /sync: saved in ${Date.now() - startedAt}ms`);
+      this.firstSyncAt = Date.now();
+      return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+    }
+    return response;
+  };
+
+  private async withRetries(
+    resource: RequestInfo | URL, init: RequestInit | undefined, params: URLSearchParams,
+  ): Promise<Response> {
     let retries: number | null = null;
     for (;;) {
       try {
@@ -91,7 +142,7 @@ export class SyncTransport {
         await abortableDelay(SWITCH_RETRY_DELAYS_MS[retries++], init?.signal);
       }
     }
-  };
+  }
 
   private async attempt(
     resource: RequestInfo | URL, init: RequestInit | undefined, params: URLSearchParams,
@@ -139,6 +190,7 @@ export class SyncTransport {
       const chunks: Uint8Array<ArrayBuffer>[] = [];
       let bytes = 0;
       let reportedAt = 0;
+      let loggedAt = headersAt;
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -148,6 +200,10 @@ export class SyncTransport {
         if (report && Date.now() - reportedAt >= PROGRESS_INTERVAL_MS) {
           reportedAt = Date.now();
           report({ phase: "downloading", bytes });
+        }
+        if (!params.has("since") && Date.now() - loggedAt >= PROGRESS_LOG_INTERVAL_MS) {
+          loggedAt = Date.now();
+          console.info(`[sync] first /sync: ${bytes} bytes after ${loggedAt - headersAt}ms`);
         }
       }
       report?.({ phase: "preparing", bytes });
