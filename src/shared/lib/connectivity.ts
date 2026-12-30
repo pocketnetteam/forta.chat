@@ -29,6 +29,15 @@ export interface ConnectivityChange {
   previousType: ConnectionType;
 }
 
+/** True when connections opened before this change are likely dead. A type that
+ *  only became known (app start) is not a switch. */
+export function isNetworkSwitch(change: ConnectivityChange): boolean {
+  if (!change.connected) return false;
+  if (!change.previousConnected) return true;
+  const known = (type: ConnectionType) => type !== "unknown" && type !== "none";
+  return known(change.type) && known(change.previousType) && change.type !== change.previousType;
+}
+
 type ConnectivityListener = (change: ConnectivityChange) => void;
 
 const isOnline = ref(typeof navigator !== "undefined" ? navigator.onLine : true);

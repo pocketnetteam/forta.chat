@@ -26,6 +26,7 @@ import {
   trackSyncStoreWorker,
 } from "./sync-store-worker";
 import { deleteIndexedDb, startSyncStoreWithReset } from "./sync-store-reset";
+import { attachSyncTransport, SyncTransport, type FirstSyncProgress } from "./sync-transport";
 import { createSendTimeoutFetch, queueMessagesPerRoom, retryRateLimitOnly, sendInFlightError, STALE_LOCAL_ECHO_MS } from "./send-transport";
 import {
   pickLiveMatrixHost,
@@ -133,6 +134,8 @@ export class MatrixClientService {
 
   // Event callbacks
   private onSync: SyncCallback | null = null;
+  private onFirstSyncProgress: ((progress: FirstSyncProgress) => void) | null = null;
+  private readonly syncTransport = new SyncTransport((progress) => this.onFirstSyncProgress?.(progress));
   private onTimeline: TimelineCallback | null = null;
   private onMembership: MembershipCallback | null = null;
   private onTyping: TypingCallback | null = null;
@@ -157,6 +160,7 @@ export class MatrixClientService {
   /** Set event handlers before init */
   setHandlers(handlers: {
     onSync?: SyncCallback;
+    onFirstSyncProgress?: (progress: FirstSyncProgress) => void;
     onTimeline?: TimelineCallback;
     onMembership?: MembershipCallback;
     onTyping?: TypingCallback;
@@ -173,6 +177,7 @@ export class MatrixClientService {
     onTimelineReset?: (roomId: string, backToken: string | null) => void;
   }) {
     if (handlers.onSync) this.onSync = handlers.onSync;
+    if (handlers.onFirstSyncProgress) this.onFirstSyncProgress = handlers.onFirstSyncProgress;
     if (handlers.onTimeline) this.onTimeline = handlers.onTimeline;
     if (handlers.onMembership) this.onMembership = handlers.onMembership;
     if (handlers.onTyping) this.onTyping = handlers.onTyping;
@@ -439,7 +444,8 @@ export class MatrixClientService {
       // The SDK sends through fetch (the `request` option above is not used by
       // this SDK version): bound the event-send PUT and queue sends per room,
       // so one dead socket cannot hold every outgoing message (send-transport.ts).
-      fetchFn: createSendTimeoutFetch(undefined, undefined, (roomId, txnId) =>
+      // SyncTransport under it does the same for /sync (sync-transport.ts).
+      fetchFn: createSendTimeoutFetch(this.syncTransport.fetch, undefined, (roomId, txnId) =>
         userClient.getRoom(roomId)?.getEventForTxnId(txnId)?.getType()),
       scheduler: new sdk.MatrixScheduler(
         retryRateLimitOnly(sdk.MatrixScheduler.RETRY_BACKOFF_RATELIMIT),
@@ -579,6 +585,7 @@ export class MatrixClientService {
     // Was turned off for a perf reason (wasted getProfileInfo() calls per
     // invite on every sync cycle, see git history) — re-enabled deliberately;
     // that per-invite cost is accepted as the tradeoff here.
+    if (userClient.http) attachSyncTransport(userClient.http, () => syncFilter?.filterId);
     await userClient.startClient({
       pollTimeout: 60000,
       resolveInvitesToProfiles: true,
@@ -883,6 +890,18 @@ export class MatrixClientService {
   /** Stop the current SDK client without tearing down handlers/credentials/
    *  watchdog — used by the mirror failover recreate so the rebuilt client
    *  keeps the same callbacks and the watchdog keeps monitoring. */
+  /** The network changed (WiFi ↔ cellular, or back online): /sync moves to the
+   *  new connection now instead of waiting for the dead one to time out. */
+  networkSwitched(): void {
+    this.syncTransport.networkSwitched();
+    try {
+      // Covers a sync that already failed and waits for its next reconnect try.
+      this.client?.retryImmediately();
+    } catch (e) {
+      console.warn("[matrix] retry after a network switch failed:", e);
+    }
+  }
+
   private stopClientOnly(): void {
     this.clearErrorRetry();
     if (this.client) {

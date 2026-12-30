@@ -1,5 +1,5 @@
 import { getMatrixClientService } from "@/entities/matrix";
-import type { MatrixKit } from "@/entities/matrix";
+import type { FirstSyncProgress, MatrixKit } from "@/entities/matrix";
 import type { Pcrypto, PcryptoRoomInstance } from "@/entities/matrix/model/matrix-crypto";
 import { DEFAULT_WATCHDOG_CONFIG } from "@/entities/matrix/model/sync-failover";
 import { ensureRoomMembers, type LazyMembersRoom } from "@/entities/matrix/model/ensure-room-members";
@@ -645,6 +645,11 @@ export const useChatStore = defineStore(NAMESPACE, () => {
    * Prevents post-registration infinite skeleton when SYNCING never arrives.
    */
   const PREPARED_EMPTY_GRACE_MS = 3000;
+  /** How far the first /sync of this login is; null once the list is built. */
+  const firstSyncProgress = ref<FirstSyncProgress | null>(null);
+  const setFirstSyncProgress = (progress: FirstSyncProgress) => {
+    if (initialSyncStatus.value !== "ready") firstSyncProgress.value = progress;
+  };
   let initialSyncTimer: ReturnType<typeof setTimeout> | null = null;
   let preparedEmptyTimer: ReturnType<typeof setTimeout> | null = null;
   /** True once the PREPARED empty-list grace timer has fired. */
@@ -3576,6 +3581,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     signalChatsInteractive();
     if (firstSyncComplete) {
       initialSyncStatus.value = "ready";
+      firstSyncProgress.value = null;
       clearInitialSyncTimer();
 
       // History continuity (stage 3): rooms with holes or unwritten events
@@ -8785,6 +8791,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     syncState.value = null;
     // WEE-55: reset the initial-sync lifecycle for the next login/account.
     initialSyncStatus.value = "loading";
+    firstSyncProgress.value = null;
     clearInitialSyncTimer();
     roomListEmptyAccepted.value = false;
     clearEmptyEscapeTimers();
@@ -8939,6 +8946,8 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     removeRoom,
     roomsInitialized,
     initialSyncStatus,
+    firstSyncProgress,
+    setFirstSyncProgress,
     isRoomListAuthoritativeEmpty,
     isRoomListLoading,
     isRoomListLoadingSlow,

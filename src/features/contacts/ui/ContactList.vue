@@ -792,6 +792,7 @@ const onRoomContextMenu = (e: MouseEvent, room: ChatRoom) => {
       v-if="filteredRooms.length === 0 && chatStore.isRoomListLoading"
       :first-load="true"
       :slow="chatStore.isRoomListLoadingSlow"
+      :progress="chatStore.firstSyncProgress"
     />
     <div
       v-else-if="filteredRooms.length === 0 && (chatStore.sortedRooms.length > 0 || chatStore.isRoomListAuthoritativeEmpty)"
@@ -812,6 +813,7 @@ const onRoomContextMenu = (e: MouseEvent, room: ChatRoom) => {
       :first-load="true"
       :slow="chatStore.isRoomListLoadingSlow"
       :rows="0"
+      :progress="chatStore.firstSyncProgress"
       class="shrink-0"
     />
     <RecycleScroller

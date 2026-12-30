@@ -30,7 +30,7 @@ import { deleteLegacyCache } from "@/shared/lib/cache/chat-cache";
 import { clearAccountLocalStorage } from "@/shared/lib/clear-account-storage";
 import { isNative } from "@/shared/lib/platform";
 import { interopLog } from "@/shared/lib/interop";
-import { onConnectivityChange, useConnectivity } from "@/shared/lib/connectivity";
+import { isNetworkSwitch, onConnectivityChange, useConnectivity } from "@/shared/lib/connectivity";
 import { useLocalStorage } from "@/shared/lib/browser";
 import { convertToHexString } from "@/shared/lib/convert-to-hex-string";
 import { mergeObjects } from "@/shared/lib/merge-objects";
@@ -632,8 +632,9 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
         _connectivityUnsub();
         _connectivityUnsub = null;
       }
-      _connectivityUnsub = onConnectivityChange(({ connected }) => {
-        chatDbKit.syncEngine.setOnline(connected);
+      _connectivityUnsub = onConnectivityChange((change) => {
+        chatDbKit.syncEngine.setOnline(change.connected);
+        if (isNetworkSwitch(change)) matrixService.networkSwitched();
       });
       // Only transitions are reported above. An app that starts online must
       // still tell the engine, or sends that failed last time stay failed.
@@ -660,6 +661,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
 
       let _lastSyncState: string | null = null;
       matrixService.setHandlers({
+        onFirstSyncProgress: (progress) => chatStore.setFirstSyncProgress(progress),
         onSync: (state, info) => {
           const wasDisconnected = _lastSyncState === "ERROR" || _lastSyncState === "RECONNECTING";
           _lastSyncState = state;

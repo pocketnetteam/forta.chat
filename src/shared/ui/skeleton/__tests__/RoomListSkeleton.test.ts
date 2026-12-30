@@ -42,4 +42,14 @@ describe("RoomListSkeleton", () => {
     expect(wrapper.text()).not.toContain("contactList.loadingChats");
     expect(wrapper.text()).not.toContain("contactList.loadingChatsSlow");
   });
+
+  it.each([
+    ["waiting", "contactList.firstSyncWaiting"],
+    ["downloading", "contactList.firstSyncDownloading"],
+    ["preparing", "contactList.firstSyncPreparing"],
+  ] as const)("names the %s step of the first sync instead of the general hint", (phase, key) => {
+    const wrapper = mount(RoomListSkeleton, { props: { firstLoad: true, progress: { phase, bytes: 2_500_000 } } });
+    expect(wrapper.text()).toContain(key);
+    expect(wrapper.text()).not.toContain("contactList.loadingChatsHint");
+  });
 });

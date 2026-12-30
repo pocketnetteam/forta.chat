@@ -432,7 +432,7 @@ const isWalletLoading = computed(
         <template v-else>
           <FolderTabs v-model="activeFilter" :scroll-progress="tabProgress" />
           <div class="relative flex-1 overflow-hidden">
-            <RoomListSkeleton v-if="showRoomListSkeleton" :first-load="true" :slow="chatStore.isRoomListLoadingSlow" />
+            <RoomListSkeleton v-if="showRoomListSkeleton" :first-load="true" :slow="chatStore.isRoomListLoadingSlow" :progress="chatStore.firstSyncProgress" />
             <SwipeableTabs
               v-else
               v-model="activeFilter"

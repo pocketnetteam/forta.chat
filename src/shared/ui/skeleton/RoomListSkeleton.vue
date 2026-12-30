@@ -1,10 +1,27 @@
 <script setup lang="ts">
-const props = withDefaults(defineProps<{ firstLoad?: boolean; slow?: boolean; rows?: number }>(), {
+const props = withDefaults(defineProps<{
+  firstLoad?: boolean;
+  slow?: boolean;
+  rows?: number;
+  /** Step of the first sync, shown in place of the general hint. */
+  progress?: { phase: "waiting" | "downloading" | "preparing"; bytes: number } | null;
+}>(), {
   firstLoad: false,
   slow: false,
   rows: 6,
+  progress: null,
 });
 const { t } = useI18n();
+
+const progressText = computed(() => {
+  if (!props.progress) return null;
+  const mb = (props.progress.bytes / 1_000_000).toFixed(1);
+  switch (props.progress.phase) {
+    case "waiting": return t("contactList.firstSyncWaiting");
+    case "downloading": return t("contactList.firstSyncDownloading", { mb });
+    case "preparing": return t("contactList.firstSyncPreparing", { mb });
+  }
+});
 </script>
 
 <template>
@@ -13,7 +30,7 @@ const { t } = useI18n();
     <div v-if="props.firstLoad" class="flex flex-col items-center gap-2 px-4 pt-8 pb-4 text-center">
       <div class="contain-strict h-5 w-5 animate-spin rounded-full border-2 border-neutral-grad-2 border-t-primary" />
       <p class="text-sm font-medium text-neutral-content">{{ props.slow ? t('contactList.loadingChatsSlow') : t('contactList.loadingChats') }}</p>
-      <p class="text-xs text-neutral-content/60">{{ props.slow ? t('contactList.loadingChatsSlowHint') : t('contactList.loadingChatsHint') }}</p>
+      <p class="text-xs text-neutral-content/60">{{ progressText ?? (props.slow ? t('contactList.loadingChatsSlowHint') : t('contactList.loadingChatsHint')) }}</p>
     </div>
 
     <!-- Skeleton rows -->
