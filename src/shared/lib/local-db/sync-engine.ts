@@ -744,12 +744,21 @@ export class SyncEngine {
       return;
     }
 
+    // Ids and times only: a hanging message must be traceable from a log.
+    const startedAt = Date.now();
+    const trace = (step: string) => console.info(
+      `[SyncEngine] ${op.type} ${step}: op=${op.id} room=${op.roomId} retries=${op.retries}`
+      + ` queued=${startedAt - op.createdAt}ms took=${Date.now() - startedAt}ms`,
+    );
+    trace("start");
+
     try {
       // A late echo can arrive during backoff or while the app was closed.
       if (!(await this.finishConfirmedSend(op))) await this.executeOperation(op);
       if (this.disposed) return;
       await this.redactIfDeletedMidSend(op);
       await this.db.pendingOps.delete(op.id!);
+      trace("done");
       this.onChange?.(op.roomId);
     } catch (e) {
       if (this.disposed) return;
@@ -764,6 +773,7 @@ export class SyncEngine {
 
       if ((op.softWaitMs ?? 0) < SOFT_WAIT_BUDGET_MS) {
         if (isSendInFlight(e)) {
+          trace("waits for the earlier attempt");
           await this.deferAttempt(op, SEND_IN_FLIGHT_RETRY_MS);
           return;
         }
@@ -773,6 +783,7 @@ export class SyncEngine {
             .catch(() => undefined);
           const state = roomCrypto?.getKeysLoadState?.() ?? "idle";
           if (state === "loading" || state === "failed" || state === "idle") {
+            trace(`waits for keys (${state})`);
             if (state !== "loading") void roomCrypto?.prepare?.(state === "failed").catch(() => {});
             await this.deferAttempt(op, KEYS_NOT_READY_RETRY_MS);
             return;

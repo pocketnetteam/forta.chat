@@ -68,6 +68,7 @@ export class SyncTransport {
 
   /** The network changed: repeat a waiting /sync on the new connection. */
   networkSwitched(): void {
+    console.info(`[sync] network switched, ${this.attempts.size} /sync in progress`);
     for (const attempt of [...this.attempts]) attempt.onSwitch();
   }
 
@@ -127,9 +128,11 @@ export class SyncTransport {
     };
     this.attempts.add(handle);
 
+    const startedAt = Date.now();
     const run = async (): Promise<Response> => {
       const response = await this.baseFetch(resource, { ...init, signal: controller.signal });
       if (!response.ok || !response.body) return response;
+      const headersAt = Date.now();
       inBody = true;
       bodyDeadline();
       const reader = response.body.getReader();
@@ -148,6 +151,10 @@ export class SyncTransport {
         }
       }
       report?.({ phase: "preparing", bytes });
+      if (!params.has("since")) {
+        console.info(`[sync] first /sync: answer after ${headersAt - startedAt}ms,`
+          + ` ${bytes} bytes in ${Date.now() - headersAt}ms`);
+      }
       return new Response(new Blob(chunks), {
         status: response.status, statusText: response.statusText, headers: response.headers,
       });

@@ -2860,6 +2860,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     }
 
     perfMark("fullRoomRefresh-allBuilt");
+    console.info(`[chat-store] room list built: ${newRooms.length} rooms`);
     perfMeasure("fullRoomRefresh:allBuilt", "fullRoomRefresh-start", "fullRoomRefresh-allBuilt");
 
     // Dual-write: sync room metadata to Dexie in a single transaction.
