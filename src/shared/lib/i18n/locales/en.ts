@@ -1049,6 +1049,7 @@ export const en = {
   "message.alreadyWaiting": "This text is already waiting to be sent",
   "outbox.waiting": "No connection to the chat server. Messages waiting: {count}",
   "outbox.waitingKeys": "Getting this chat's encryption keys for {seconds} s. Messages waiting: {count}",
+  "outbox.waitingUpload": "Waiting for a file in this chat to upload, {seconds} s. Messages waiting: {count}",
   "outbox.waitingServer": "Waiting for the chat server for {seconds} s. Messages waiting: {count}",
   "outbox.reconnect": "Reconnect",
   "outbox.reconnecting": "Reconnecting...",

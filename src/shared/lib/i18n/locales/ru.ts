@@ -1050,6 +1050,7 @@ export const ru: Record<TranslationKey, string> = {
   "message.alreadyWaiting": "Этот текст уже ждёт отправки",
   "outbox.waiting": "Нет связи с сервером чата. Ждут отправки: {count}",
   "outbox.waitingKeys": "Получаем ключи шифрования этого чата: {seconds} с. Ждут отправки: {count}",
+  "outbox.waitingUpload": "Ждём загрузки файла в этом чате: {seconds} с. Ждут отправки: {count}",
   "outbox.waitingServer": "Ждём ответа сервера чата: {seconds} с. Ждут отправки: {count}",
   "outbox.reconnect": "Подключиться",
   "outbox.reconnecting": "Подключение...",

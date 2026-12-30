@@ -14,6 +14,11 @@ const { stuckCount, roomWait, check } = useOutboxHealth(
   () => chatStore.activeRoomId,
 );
 const reconnecting = ref(false);
+const WAIT_TEXT = {
+  keys: "outbox.waitingKeys",
+  upload: "outbox.waitingUpload",
+  server: "outbox.waitingServer",
+} as const;
 
 const handleReconnect = async () => {
   if (reconnecting.value) return;
@@ -48,7 +53,7 @@ const handleReconnect = async () => {
     class="mx-2 mb-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm leading-snug text-text-color"
     role="status"
   >
-    {{ t(roomWait.reason === "keys" ? "outbox.waitingKeys" : "outbox.waitingServer", {
+    {{ t(WAIT_TEXT[roomWait.reason], {
       count: roomWait.count, seconds: Math.round(roomWait.ageMs / 1000),
     }) }}
   </div>

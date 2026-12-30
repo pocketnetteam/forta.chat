@@ -26,8 +26,9 @@ export function useOutboxHealth(isConnected: () => boolean, activeRoomId: () => 
         stuckCount.value = 0;
         const roomId = activeRoomId();
         const wait = roomId ? await getChatDb().syncEngine.getRoomWait(roomId) : null;
-        // An upload shows its own progress on the bubble.
-        const show = wait && wait.reason !== "upload" && wait.ageMs >= OUTBOX_STUCK_AFTER_MS;
+        // A lone upload shows its own progress on the bubble. Messages queued
+        // behind it do not say that they wait for the file.
+        const show = wait && (wait.reason !== "upload" || wait.count > 1) && wait.ageMs >= OUTBOX_STUCK_AFTER_MS;
         if (!disposed) roomWait.value = show && activeRoomId() === roomId ? wait : null;
         return;
       }
