@@ -16,6 +16,15 @@ type OnChangeCallback = (roomId: string) => void;
 const MAX_BACKOFF_MS = 30_000;
 const MIN_BACKOFF_MS = 1_000;
 
+/** See SyncEngine.getRoomWait. "keys": the participants' encryption keys are
+ *  being fetched from a PocketNet node; "server": the chat server has not
+ *  confirmed the message yet. */
+export interface RoomWait {
+  count: number;
+  ageMs: number;
+  reason: "keys" | "upload" | "server";
+}
+
 /** Give a stalled upload one fresh connection before releasing the room: every
  *  later message of the chat waits behind it. */
 const UPLOAD_STALL_ATTEMPTS = 2;
@@ -277,6 +286,8 @@ export class SyncEngine {
    *  wakes up online without ever seeing setOnline(false)" case, where
    *  wasOffline would be `false` and failed ops would never get retried. */
   private hasSeenFirstOnline = false;
+  /** Rooms whose sends wait for the participants' encryption keys. */
+  private roomsWaitingForKeys = new Set<string>();
   private getRoomCrypto: GetRoomCryptoFn;
   private onChange?: OnChangeCallback;
 
@@ -423,6 +434,19 @@ export class SyncEngine {
       syncingCount: syncing,
       oldestPendingAgeMs: oldest,
     };
+  }
+
+  /** Why the outgoing messages of one room are still waiting, or null when none
+   *  is. Polled by the outbox banner, like getQueueHealth. */
+  async getRoomWait(roomId: string): Promise<RoomWait | null> {
+    const ops = await this.db.pendingOps.where("[roomId+createdAt]")
+      .between([roomId, 0], [roomId, Number.MAX_SAFE_INTEGER], true, true)
+      .filter(op => SEND_OPS.has(op.type) && (op.status === "pending" || op.status === "syncing"))
+      .toArray();
+    if (ops.length === 0) return null;
+    const reason = this.roomsWaitingForKeys.has(roomId) ? "keys"
+      : ops.some(op => this.activeUploads.has(op.clientId)) ? "upload" : "server";
+    return { count: ops.length, ageMs: Date.now() - ops[0].createdAt, reason };
   }
 
   // ---------------------------------------------------------------------------
@@ -744,6 +768,7 @@ export class SyncEngine {
           return;
         }
         if (isKeysNotReady(e)) {
+          this.roomsWaitingForKeys.add(op.roomId);
           const roomCrypto = await withTimeout(this.getRoomCrypto(op.roomId), ROOM_PREPARATION_TIMEOUT_MS, "Room lookup")
             .catch(() => undefined);
           const state = roomCrypto?.getKeysLoadState?.() ?? "idle";
@@ -990,11 +1015,15 @@ export class SyncEngine {
 
   /** Bound the entire read-only preparation, including a stalled SDK
    *  clearLoadedMembersIfNeeded. A late completion cannot start a send. */
-  private prepareRoom(roomId: string): Promise<PcryptoRoomInstance | undefined> {
-    return withTimeout(this.getRoomCrypto(roomId).then(async room => {
+  private async prepareRoom(roomId: string): Promise<PcryptoRoomInstance | undefined> {
+    // Stays set when this fails: the room then still waits for its keys.
+    this.roomsWaitingForKeys.add(roomId);
+    const prepared = await withTimeout(this.getRoomCrypto(roomId).then(async room => {
       await room?.ensureMembers?.();
       return room;
     }), ROOM_PREPARATION_TIMEOUT_MS, "Room preparation");
+    this.roomsWaitingForKeys.delete(roomId);
+    return prepared;
   }
 
   private async syncSendMessage(op: PendingOperation): Promise<void> {

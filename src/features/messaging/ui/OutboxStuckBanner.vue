@@ -1,13 +1,18 @@
 <script setup lang="ts">
 import { ref } from "vue";
 import { useAuthStore } from "@/entities/auth";
+import { useChatStore } from "@/entities/chat";
 import { getMatrixClientService } from "@/entities/matrix";
 import { useI18n } from "@/shared/lib/i18n";
 import { useOutboxHealth } from "../model/use-outbox-health";
 
 const { t } = useI18n();
 const authStore = useAuthStore();
-const { stuckCount, check } = useOutboxHealth(() => getMatrixClientService().isReady());
+const chatStore = useChatStore();
+const { stuckCount, roomWait, check } = useOutboxHealth(
+  () => getMatrixClientService().isReady(),
+  () => chatStore.activeRoomId,
+);
 const reconnecting = ref(false);
 
 const handleReconnect = async () => {
@@ -37,5 +42,14 @@ const handleReconnect = async () => {
     >
       {{ reconnecting ? t("outbox.reconnecting") : t("outbox.reconnect") }}
     </button>
+  </div>
+  <div
+    v-else-if="roomWait"
+    class="mx-2 mb-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm leading-snug text-text-color"
+    role="status"
+  >
+    {{ t(roomWait.reason === "keys" ? "outbox.waitingKeys" : "outbox.waitingServer", {
+      count: roomWait.count, seconds: Math.round(roomWait.ageMs / 1000),
+    }) }}
   </div>
 </template>
