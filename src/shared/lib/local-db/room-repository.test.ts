@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import Dexie from "dexie";
 import "fake-indexeddb/auto";
-import { RoomRepository, needsSystemPreviewRepair } from "./room-repository";
+import { RoomRepository, needsSystemPreviewRepair, roomSyncChanges, type RoomSyncUpdate } from "./room-repository";
 import type { LocalRoom } from "./schema";
 import { MessageType } from "@/entities/chat/model/types";
 
@@ -322,6 +322,44 @@ describe("RoomRepository", () => {
       ]);
 
       expect((await repo.getRoom("!sys:s"))!.lastMessageSystemMeta).toBeUndefined();
+    });
+  });
+
+  describe("roomSyncChanges", () => {
+    const stored = makeLocalRoom({
+      id: "!r:s", name: "Chat", avatar: "a.png", unreadCount: 2,
+      updatedAt: 5_000, lastMessageTimestamp: 5_000, syncedAt: 1,
+    });
+    const same: RoomSyncUpdate = {
+      id: "!r:s", name: "Chat", avatar: "a.png", membership: "join", topic: "", historyVisibility: null,
+      updatedAt: 5_000, lastMessageTimestamp: 5_000, serverUnreadCount: 2, syncedAt: 2,
+    };
+    const system = { lastMessageType: MessageType.system, lastMessageEventId: "$left" };
+    const cases: Array<[what: string, row: Partial<LocalRoom>, update: Partial<RoomSyncUpdate>, changes: string[]]> = [
+      ["the same room", {}, {}, []],
+      ["a new name", {}, { name: "New name" }, ["name"]],
+      ["a new avatar", {}, { avatar: "b.png" }, ["avatar"]],
+      ["an avatar the SDK does not have now", {}, { avatar: undefined }, []],
+      ["an accepted invitation", { membership: "invite" }, {}, ["membership"]],
+      ["a new topic", {}, { topic: "News" }, ["topic"]],
+      ["a topic taken away", { topic: "News" }, {}, ["topic"]],
+      ["a new history rule", {}, { historyVisibility: "world_readable" }, ["visibility"]],
+      ["a new message", {}, { lastMessageTimestamp: 6_000, updatedAt: 6_000, serverUnreadCount: 3 }, ["date", "unread"]],
+      ["a newer message on the phone than in the SDK", {}, { lastMessageTimestamp: 4_000, updatedAt: 4_000 }, []],
+      ["a message the user has cleared away", { clearedAtTs: 6_000 }, { lastMessageTimestamp: 6_000 }, []],
+      ["read on another device", {}, { serverUnreadCount: 0 }, ["unread"]],
+      ["a system line without its text", system, { ...system, lastMessageSystemMeta: { template: "system.left", senderAddr: "PA" } }, ["preview"]],
+      ["a chat that was removed", { isDeleted: true }, {}, ["deleted"]],
+    ];
+
+    it.each(cases)("%s: says what is stored, and just that is", async (_what, row, update, changes) => {
+      const before = { ...stored, ...row };
+      await db.rooms.put(before);
+      expect(roomSyncChanges(before, { ...same, ...update })).toEqual(changes);
+      await repo.bulkSyncRooms([{ ...same, ...update }]);
+      const after = await db.rooms.get("!r:s");
+      expect(after!.syncedAt).toBe(changes.length > 0 ? 2 : 1);
+      expect(roomSyncChanges(after!, { ...same, ...update })).toEqual([]);
     });
   });
 

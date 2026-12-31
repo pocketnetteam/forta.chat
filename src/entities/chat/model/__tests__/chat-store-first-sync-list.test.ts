@@ -130,17 +130,17 @@ describe("the chat list after the first sync of a big account", () => {
     expect(members).toHaveBeenCalledTimes(ROOMS);
   });
 
-  it("does not store thousands of old invitations again at every start", async () => {
+  it("stores only what is new, not thousands of old invitations at every start", async () => {
     const invitation = (id: string, date: number) => ({
       ...makeRooms(1)[0], roomId: id, name: "Invitation", selfMembership: "invite",
       currentState: { getStateEvents: () => [], getMember: () => ({ event: { origin_server_ts: date } }) },
     });
     const stored = (id: string, date: number) => ({ id, name: "Invitation", membership: "invite", members: [], unreadCount: 0, updatedAt: date, lastMessageTimestamp: date });
     const bulkSyncRooms = vi.fn(async (_rows: Array<{ id: string; lastMessageTimestamp?: number }>) => {});
-    sdkRooms = [invitation("!old:s", 1_000), invitation("!again:s", 3_000), invitation("!new:s", 2_000)] as never;
+    sdkRooms = [invitation("!old:s", 1_000), invitation("!ahead:s", 1_000), invitation("!again:s", 3_000), invitation("!new:s", 2_000)] as never;
     signIn();
     store.setChatDbKit({
-      rooms: { getAllRooms: async () => [stored("!old:s", 1_000), stored("!again:s", 1_000)], observeRoomChanges: () => () => {}, bulkSyncRooms },
+      rooms: { getAllRooms: async () => [stored("!old:s", 1_000), stored("!ahead:s", 5_000), stored("!again:s", 1_000)], observeRoomChanges: () => () => {}, bulkSyncRooms },
       eventWriter: { enableBatching: vi.fn(), getClearedAtTs: () => undefined },
       messages: {},
     } as never);
@@ -149,6 +149,38 @@ describe("the chat list after the first sync of a big account", () => {
     await pass(1_000);
     const written = bulkSyncRooms.mock.calls.flatMap(([rows]) => rows);
     expect(written.map((r) => [r.id, r.lastMessageTimestamp])).toEqual([["!again:s", 3_000], ["!new:s", 2_000]]);
+  });
+
+  it("is rebuilt once when the app is back after hours: with the connection, not before it", async () => {
+    signIn();
+    await firstSyncLands();
+    const members = vi.spyOn(kit, "getRoomMembers");
+    store.refreshRooms("PREPARED"); // still due when the connection is lost
+    store.setSyncState("RECONNECTING");
+    vi.setSystemTime(Date.now() + 3_600_000);
+    store.refreshRooms(); // on the screen again
+    await pass(1_000);
+    expect(members).not.toHaveBeenCalled();
+    store.refreshRooms("SYNCING"); // the server has answered: as in stores.ts
+    store.refreshRooms("PREPARED");
+    await pass(1_000);
+    store.refreshRooms("SYNCING");
+    await pass(1_000);
+    expect(members).toHaveBeenCalledTimes(ROOMS);
+  });
+
+  it("is rebuilt every quarter of an hour while there is a connection, and at once when asked to", async () => {
+    signIn();
+    await firstSyncLands();
+    const members = vi.spyOn(kit, "getRoomMembers");
+    vi.setSystemTime(Date.now() + 16 * 60_000);
+    store.refreshRooms("SYNCING");
+    await pass(1_000);
+    expect(members).toHaveBeenCalledTimes(ROOMS);
+    store.setSyncState("ERROR");
+    store.refreshRoomsNow(); // a chat was joined
+    await pass(1_000);
+    expect(members).toHaveBeenCalledTimes(2 * ROOMS);
   });
 
   it("is empty at once for an account without chats", async () => {

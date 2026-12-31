@@ -70,8 +70,8 @@ import { parseCallLinkBody, callLinkPreview } from "@/shared/lib/call-link";
 
 
 import type { ChatDbKit, ParsedMessage, LocalMessage, LocalRoom } from "@/shared/lib/local-db";
-import type { RoomChange } from "@/shared/lib/local-db";
-import { ChatDatabase, useLiveQuery, localToMessage, localToMessages, deriveOutboundStatus, readUserAliases, needsSystemPreviewRepair } from "@/shared/lib/local-db";
+import type { RoomChange, RoomSyncUpdate } from "@/shared/lib/local-db";
+import { ChatDatabase, useLiveQuery, localToMessage, localToMessages, deriveOutboundStatus, readUserAliases, roomSyncChanges } from "@/shared/lib/local-db";
 import { logCatch } from "@/shared/lib/log-catch";
 import type { ChatRoom, FileInfo, LinkPreview, Message, PeerKeysStatus, PollInfo, ReplyTo, TransferInfo } from "./types";
 import { MessageStatus, MessageType } from "./types";
@@ -2777,70 +2777,51 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         ? newRooms.filter(r => r.id !== prevActiveRoom!.id)
         : newRooms;
 
-      // OPTIMIZATION: Only write rooms with display-relevant changes to Dexie
       const matrixById = new Map<string, unknown>(
         interactiveRooms.map((mr: { roomId: string }) => [mr.roomId as string, mr]),
       );
-      const changedForDexie: ChatRoom[] = [];
+      const updates: RoomSyncUpdate[] = [];
+      /** How many rooms are stored for which reason, for the log. */
+      const reasons: Record<string, number> = {};
       for (const r of dexieSourceRooms) {
-        const prev = dexieRoomMap.get(r.id);
-        const mr = matrixById.get(r.id) as { currentState?: { getStateEvents?: (t: string, k: string) => unknown } } | undefined;
-        const hv = mr ? getHistoryVisibilityFromMatrixRoom(mr) : null;
-        if (!prev
-          || prev.name !== r.name
-          || prev.unreadCount !== r.unreadCount
-          // As it is stored below: an invitation has no message, only its date.
-          || (r.lastMessage?.timestamp || r.updatedAt || 0) !== (prev.lastMessageTimestamp ?? 0)
-          || prev.membership !== (r.membership ?? "join")
-          || prev.avatar !== r.avatar
-          || (prev.historyVisibility ?? null) !== (hv ?? null)
-          || needsSystemPreviewRepair(prev, {
-            lastMessageEventId: r.lastMessage?.id,
-            lastMessageSystemMeta: r.lastMessage?.systemMeta,
-          })
-        ) {
-          changedForDexie.push(r);
-        }
-      }
-
-      if (import.meta.env.DEV) {
-        console.log(`[perf] fullRoomRefresh: ${dexieSourceRooms.length} total, ${changedForDexie.length} changed, ${dexieSourceRooms.length - changedForDexie.length} skipped`);
-      }
-
-      const updates = changedForDexie.map(r => {
         const mr = matrixById.get(r.id) as Parameters<typeof getHistoryVisibilityFromMatrixRoom>[0] | undefined;
-        const historyVisibility = mr ? getHistoryVisibilityFromMatrixRoom(mr) : null;
-        return {
-        id: r.id,
-        name: r.name,
-        avatar: r.avatar,
-        isGroup: r.isGroup,
-        members: r.members,
-        membership: (r.membership ?? "join") as "join" | "invite" | "leave",
-        topic: r.topic || "",
-        syncedAt: now,
-        updatedAt: r.updatedAt,
-        lastMessageTimestamp: r.lastMessage?.timestamp || r.updatedAt || undefined,
-        serverUnreadCount: r.unreadCount, // cross-device unread reconciliation
-        // Full insert fields for genuinely new rooms
-        unreadCount: r.unreadCount,
-        lastMessagePreview: r.lastMessage?.deleted
-          ? "🚫 Message deleted"
-          : r.lastMessage?.content?.slice(0, 200),
-        lastMessageSenderId: r.lastMessage?.senderId,
-        lastMessageType: r.lastMessage?.type,
-        lastMessageEventId: r.lastMessage?.id || undefined,
-        // The chat list builds system/call previews from these, not from the text.
-        lastMessageCallInfo: r.lastMessage?.type === MessageType.system ? r.lastMessage.callInfo : undefined,
-        lastMessageSystemMeta: r.lastMessage?.type === MessageType.system ? r.lastMessage.systemMeta : undefined,
-        lastMessageLocalStatus: (
-          r.lastMessage?.status === MessageStatus.sending ? "pending"
-          : r.lastMessage?.status === MessageStatus.failed ? "failed"
-          : "synced"
-        ) as import("@/shared/lib/local-db").LocalMessageStatus,
-        historyVisibility,
+        const update: RoomSyncUpdate = {
+          id: r.id,
+          name: r.name,
+          avatar: r.avatar,
+          isGroup: r.isGroup,
+          members: r.members,
+          membership: (r.membership ?? "join") as "join" | "invite" | "leave",
+          topic: r.topic || "",
+          syncedAt: now,
+          updatedAt: r.updatedAt,
+          lastMessageTimestamp: r.lastMessage?.timestamp || r.updatedAt || undefined,
+          serverUnreadCount: r.unreadCount, // cross-device unread reconciliation
+          // Full insert fields for genuinely new rooms
+          unreadCount: r.unreadCount,
+          lastMessagePreview: r.lastMessage?.deleted
+            ? "🚫 Message deleted"
+            : r.lastMessage?.content?.slice(0, 200),
+          lastMessageSenderId: r.lastMessage?.senderId,
+          lastMessageType: r.lastMessage?.type,
+          lastMessageEventId: r.lastMessage?.id || undefined,
+          // The chat list builds system/call previews from these, not from the text.
+          lastMessageCallInfo: r.lastMessage?.type === MessageType.system ? r.lastMessage.callInfo : undefined,
+          lastMessageSystemMeta: r.lastMessage?.type === MessageType.system ? r.lastMessage.systemMeta : undefined,
+          lastMessageLocalStatus: (
+            r.lastMessage?.status === MessageStatus.sending ? "pending"
+            : r.lastMessage?.status === MessageStatus.failed ? "failed"
+            : "synced"
+          ),
+          historyVisibility: mr ? getHistoryVisibilityFromMatrixRoom(mr) : null,
         };
-      });
+        // Only what changes a row: the rest of a large account is as it was.
+        const prev = dexieRoomMap.get(r.id);
+        const changes = prev ? roomSyncChanges(prev, update) : ["new"];
+        if (changes.length === 0) continue;
+        updates.push(update);
+        for (const what of changes) reasons[what] = (reasons[what] ?? 0) + 1;
+      }
       // Await Dexie writes so that when _suppressDexieRecompute is lifted,
       // the recompute sees fresh timestamps — avoids stale sort order AND
       // avoids source-switching blink (Dexie→in-memory→Dexie).
@@ -2858,7 +2839,8 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         }
         if (accountGone()) return;
       }
-      console.info(`[sync] chat list: ${updates.length} changed rooms stored, ${Date.now() - startedAt} ms in all`);
+      const why = Object.entries(reasons).map(([what, count]) => `${what} ${count}`).join(", ") || "nothing new";
+      console.info(`[sync] chat list: ${updates.length} changed rooms stored (${why}), ${Date.now() - startedAt} ms in all`);
     }
 
     // Build user display name cache from room members (sync — no API calls)
@@ -3441,7 +3423,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     }
   };
 
-  const refreshRoomsImmediate = () => {
+  const refreshRoomsImmediate = (forceFullRefresh = false) => {
     const matrixService = getMatrixClientService();
     const kit = matrixKitRef.value;
     if (!matrixService.isReady() || !kit) {
@@ -3458,9 +3440,12 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
     const myUserId = matrixService.getUserId() ?? "";
 
-    // Determine if we need a full rebuild or incremental update
-    const isInitial = lastSyncState === "PREPARED" || !roomsInitialized.value;
-    const forceFullRefresh = Date.now() - lastFullRefresh > FULL_REFRESH_INTERVAL;
+    // Determine if we need a full rebuild or incremental update. One that is due
+    // waits while disconnected: nothing has come, and the first answer brings a
+    // rebuild anyway. Back in the app after hours, the list was built twice.
+    const isDue = lastSyncState === "PREPARED" || Date.now() - lastFullRefresh > FULL_REFRESH_INTERVAL;
+    const isDisconnected = syncState.value === "ERROR" || syncState.value === "RECONNECTING";
+    const isFullRefresh = forceFullRefresh || !roomsInitialized.value || (isDue && !isDisconnected);
     const changed = new Set(changedRoomIds);
     changedRoomIds.clear();
 
@@ -3470,7 +3455,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     // fixed delay from here competed with it.
     let refreshDone: Promise<void> = Promise.resolve();
     const session = postSyncSession;
-    if (isInitial || forceFullRefresh) {
+    if (isFullRefresh) {
       if (lastSyncState) lastSyncState = "SYNCING";
       lastFullRefresh = Date.now();
       // Full refresh needs all rooms from SDK
@@ -3572,8 +3557,8 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       clearTimeout(refreshDebounceTimer);
       refreshDebounceTimer = null;
     }
-    lastSyncState = "PREPARED"; // Force full refresh
-    refreshRoomsImmediate();
+    lastSyncState = "PREPARED";
+    refreshRoomsImmediate(true);
   };
 
   /** Decrypt last-message previews for rooms that show [encrypted].
