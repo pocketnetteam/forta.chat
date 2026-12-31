@@ -1,6 +1,7 @@
 <script setup lang="ts">
-/** A button over the camera's picture: an icon (SVG content in the slot) and its name. */
-defineProps<{ label: string; isPressed?: boolean; disabled?: boolean }>();
+/** A button over the camera's picture: an icon (SVG content in the slot) and its name.
+ *  With `isPressed` it is a switch. */
+withDefaults(defineProps<{ label: string; isPressed?: boolean; disabled?: boolean }>(), { isPressed: undefined });
 const emit = defineEmits<{ click: [] }>();
 </script>
 

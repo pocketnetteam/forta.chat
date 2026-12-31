@@ -161,7 +161,7 @@ const announcement = computed(() => {
     <template #footer>
       <template v-if="view.phase === 'confirm'">
         <p class="pb-1 text-center text-sm font-medium leading-relaxed text-text-color">{{ t("pairing.warning") }}</p>
-        <div class="grid grid-cols-2 gap-2 low-wide:grid-cols-1">
+        <div class="flex flex-wrap gap-2 [&>button]:min-w-max [&>button]:flex-[1_1_40%]">
           <Button size="lg" variant="secondary" @click="emit('back')">{{ t("common.cancel") }}</Button>
           <Button size="lg" :disabled="!!obstacle || account === 'loading'" @click="session.confirm()">{{ t("pairing.connect") }}</Button>
         </div>

@@ -12,10 +12,10 @@ const name = computed(() => users.getUser(props.address)?.name);
 
 <template>
   <div class="flex items-center gap-3 rounded-xl bg-neutral-grad-0 px-4 py-3">
-    <UserAvatar :address="address" size="md" />
+    <UserAvatar :address="address" size="md" aria-hidden="true" />
     <div class="min-w-0 flex-1">
       <p v-if="name" dir="auto" class="truncate text-base font-medium text-text-color">{{ name }}</p>
-      <p class="break-all font-mono text-xs leading-relaxed text-text-color">{{ address }}</p>
+      <p class="break-all font-mono text-xs leading-relaxed text-text-color [text-wrap:balance]">{{ address }}</p>
     </div>
     <Spinner v-if="isLoading && !name" size="sm" />
   </div>

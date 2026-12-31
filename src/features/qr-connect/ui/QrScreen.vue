@@ -62,10 +62,11 @@ const handleKeydown = (event: KeyboardEvent) => {
           <div class="pointer-events-none sticky -bottom-6 -mb-6 hidden h-6 bg-gradient-to-t from-background-total-theme to-transparent low-wide:block" />
         </div>
         <!-- In a short window it would cover what it is about: there it scrolls along, or
-             is beside it. Text that goes on below the edge fades out in all of them. -->
+             is beside it. Text that goes on below the edge fades out in all of them.
+             The buttons grow with a big system font. -->
         <footer
           v-if="$slots.footer"
-          class="sticky bottom-0 flex flex-col gap-2 bg-background-total-theme px-6 pb-6 pt-2 before:pointer-events-none before:absolute before:inset-x-0 before:-top-6 before:h-6 before:bg-gradient-to-t before:from-background-total-theme before:to-transparent short:static short:before:hidden low-wide:w-2/5 low-wide:overflow-y-auto low-wide:[&>:first-child]:mt-auto low-wide:[&>:last-child]:mb-auto [&_button]:px-2 [&_button]:leading-tight"
+          class="sticky bottom-0 flex flex-col gap-2 bg-background-total-theme px-6 pb-6 pt-2 before:pointer-events-none before:absolute before:inset-x-0 before:-top-6 before:h-6 before:bg-gradient-to-t before:from-background-total-theme before:to-transparent short:static short:before:hidden low-wide:w-2/5 low-wide:overflow-y-auto low-wide:[&>:first-child]:mt-auto low-wide:[&>:last-child]:mb-auto [&_button]:h-auto [&_button]:min-h-12 [&_button]:px-2 [&_button]:py-1 [&_button]:leading-tight"
         >
           <slot name="footer" />
         </footer>

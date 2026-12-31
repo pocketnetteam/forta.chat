@@ -94,6 +94,9 @@ describe("the scanner", () => {
     camera.isLightOn.value = true;
     await nextTick();
     expect(button(screen, "scanner.light")!.attributes("aria-pressed")).toBe("true");
+    // The others do something once: a screen reader must not call them switches.
+    expect(button(screen, "scanner.gallery")!.attributes("aria-pressed")).toBeUndefined();
+    expect(button(screen, "qrConnect.myCode")!.attributes("aria-pressed")).toBeUndefined();
   });
 
   it("shows a webcam like a mirror", async () => {

@@ -40,7 +40,7 @@ const note = computed<TranslationKey | null>(() => {
 <template>
   <QrScreen :title="t('person.title')" @back="emit('back')">
     <div class="flex flex-col items-center gap-1 pb-6 pt-4 text-center low:pb-2 low:pt-0">
-      <UserAvatar :address="address" size="xl" />
+      <UserAvatar :address="address" size="xl" aria-hidden="true" />
       <h2 v-if="alias || ownName" dir="auto" class="max-w-full break-words pt-3 text-xl font-semibold text-text-color">
         {{ alias || ownName }}
       </h2>
@@ -48,7 +48,7 @@ const note = computed<TranslationKey | null>(() => {
       <p v-if="alias && ownName && alias !== ownName" dir="auto" class="max-w-full break-words text-sm text-text-on-main-bg-color">
         {{ ownName }}
       </p>
-      <p class="break-all pt-1 font-mono text-xs leading-relaxed text-text-on-main-bg-color">{{ address }}</p>
+      <p class="break-all pt-1 font-mono text-xs leading-relaxed text-text-on-main-bg-color [text-wrap:balance]">{{ address }}</p>
     </div>
 
     <p role="status" class="text-center text-sm leading-relaxed text-text-color">{{ note ? t(note) : "" }}</p>
