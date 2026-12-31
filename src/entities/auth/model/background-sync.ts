@@ -90,7 +90,15 @@ export class BackgroundSyncManager {
   // --- App state ---
 
   setAppState(foreground: boolean): void {
+    if (this.foreground === foreground) return;
     this.foreground = foreground;
+    if (!foreground) return;
+    // Polls planned in the background may be minutes away.
+    for (const poller of this.pollers.values()) {
+      if (poller.timerId === null) continue; // polling right now, plans the next one itself
+      clearTimeout(poller.timerId);
+      this.scheduleNext(poller);
+    }
   }
 
   // --- Internal ---
@@ -101,6 +109,7 @@ export class BackgroundSyncManager {
 
   private scheduleNext(poller: Poller): void {
     poller.timerId = setTimeout(() => {
+      poller.timerId = null;
       void this.poll(poller);
     }, this.interval);
   }

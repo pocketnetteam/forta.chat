@@ -1145,6 +1145,8 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
                 }
                 const { App } = await import('@capacitor/app');
                 _appStateHandle = await App.addListener('appStateChange', ({ isActive }) => {
+                  // Here too: the listener further down is not added once this one exists.
+                  backgroundSyncManager.setAppState(isActive);
                   if (!isActive) return;
                   chatStore.syncMutedRoomsFromMatrix().catch((err) => {
                     console.warn('[auth] resume sync mute failed:', err);

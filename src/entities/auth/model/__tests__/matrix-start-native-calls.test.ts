@@ -19,14 +19,24 @@ const h = vi.hoisted(() => {
     client: { getAccessToken: () => "", getHomeserverUrl: () => "", getSyncToken: () => "" },
     error: false, isReady: () => true, getUserId: () => "@me:s", getAccountData: () => null, setHandlers: () => {},
   });
-  return { soft, service, wireCalls: vi.fn(async () => {}), syncMutedRooms: vi.fn(() => new Promise(() => {})) };
+  return {
+    soft, service, wireCalls: vi.fn(async () => {}), syncMutedRooms: vi.fn(() => new Promise(() => {})),
+    appListeners: [] as Array<(state: { isActive: boolean }) => void>,
+  };
 });
 
 vi.mock("@/shared/lib/platform", async (original) => ({ ...await original<object>(), isNative: true }));
 vi.mock("@/shared/lib/push/push-service", () => ({ pushService: h.soft() }));
 vi.mock("@/shared/lib/native-calls", () => ({ nativeCallBridge: { wire: h.wireCalls, reportIncomingCall: () => {} } }));
 vi.mock("@/shared/lib/tor", () => ({ torService: { matrixBaseUrl: "" } }));
-vi.mock("@capacitor/app", () => ({ App: { addListener: async () => ({ remove: async () => {} }) } }));
+vi.mock("@capacitor/app", () => ({
+  App: {
+    addListener: async (event: string, listener: (state: { isActive: boolean }) => void) => {
+      if (event === "appStateChange") h.appListeners.push(listener);
+      return { remove: async () => {} };
+    },
+  },
+}));
 vi.mock("@/features/video-calls/model/call-hangup-context", () => ({ installCallHangupContextProvider: () => {} }));
 vi.mock("@/features/video-calls/model/audio-watchdog", () => ({ setupAudioWatchdog: async () => {} }));
 vi.mock("@/features/video-calls/model/call-service", () => ({ useCallService: () => h.soft() }));
@@ -56,9 +66,11 @@ vi.mock("@/entities/matrix", () => ({
 }));
 
 import { useAuthStore } from "../stores";
+import { BackgroundSyncManager } from "../background-sync";
 
 beforeEach(() => {
   for (const m of ["log", "warn", "info"] as const) vi.spyOn(console, m).mockImplementation(() => {});
+  h.appListeners.length = 0;
   localStorage.clear();
   localStorage.setItem("forta-chat:sessions", JSON.stringify([{ address: "me", privateKey: "a", addedAt: 1 }]));
   localStorage.setItem("forta-chat:activeAccount", JSON.stringify("me"));
@@ -71,4 +83,11 @@ it("signs in and wires calls before the mute rules have come with the first /syn
   await useAuthStore().initMatrix();
   expect(h.syncMutedRooms).toHaveBeenCalledWith({ fromSdk: true });
   expect(h.wireCalls).toHaveBeenCalledTimes(1);
+});
+
+it("tells the poller of the other accounts when the app goes out of sight and comes back", async () => {
+  const setAppState = vi.spyOn(BackgroundSyncManager.prototype, "setAppState");
+  await useAuthStore().initMatrix();
+  for (const isActive of [false, true]) for (const listener of h.appListeners) listener({ isActive });
+  expect(setAppState.mock.calls).toEqual([[false], [true]]);
 });
