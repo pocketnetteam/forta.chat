@@ -119,9 +119,15 @@ SyncEngine обрабатывает очередь (строгий FIFO внут
 до 3 комнат параллельно)
   ├─ шифрование (Pcrypto) → matrixService.sendEncryptedText()
   ├─ Успех → messageRepo.confirmSent() (status: "synced", eventId)
-  └─ Ошибка → retry с exponential backoff + jitter (1с → 30с,
-     nextAttemptAt в БД — без блокировки очереди);
-     после maxRetries (5) → status: "failed" + sendError
+  ├─ Ошибка → retry с exponential backoff + jitter (1с → 30с,
+  │  nextAttemptAt в БД — без блокировки очереди);
+  │  после maxRetries (5) → status: "failed" + sendError
+  └─ Ожидание, а не ошибка (попытки не тратятся, порядок чата сохраняется):
+     клиент не готов, нет ключей собеседника (retryKeyFailures),
+     сервер недоступен, пока падает и /sync (noteSyncState)
+  ↓
+Сеть вернулась, сменилась Wi-Fi ↔ мобильная или снова отвечает /sync →
+retryAllFailed(): недавние "failed" и всё ждущее отправляется сразу
 ```
 
 ### 2.3 Push-уведомление → Открытие чата

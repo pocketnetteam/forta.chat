@@ -376,6 +376,7 @@ export const en = {
   "message.failedToLoadImage": "Failed to load image",
   "message.tapToRetry": "Tap to retry",
   "message.cancelSend": "Cancel",
+  "message.retryTransferNotice": "PKOIN sent, the message about it is not. Tap to send the message again",
   "message.deleteFailedSend": "Delete",
   "message.sendErrorShow": "Show send error",
   "message.sendErrorTitle": "Send error",

@@ -193,8 +193,15 @@ export interface PendingOperation {
   createdAt: number;
   lastAttemptAt?: number;
   errorMessage?: string;
+  /** When the op was first given up since the user sent or retried it. */
+  failedAt?: number;
   /** Time already spent waiting for keys or an in-flight SDK send, across retries and restarts. */
   softWaitMs?: number;
+  /** The part of softWaitMs spent on participant keys. */
+  keyWaitMs?: number;
+  /** An attempt got far enough that the server may have the event, even if no
+   *  answer arrived. Missing on rows of older builds, see mayHaveArrived. */
+  attempted?: boolean;
   clientId: string;              // Links to LocalMessage.clientId for dedup
   /**
    * Epoch-ms at which this op becomes eligible for execution again.

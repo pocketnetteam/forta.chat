@@ -6,15 +6,19 @@ import { getMatrixClientService } from "@/entities/matrix";
 import { ENCRYPTION_REQUIRED_NO_KEYS, type PcryptoRoomInstance } from "@/entities/matrix/model/matrix-crypto";
 import { buildTransferMessageBody } from "@/shared/lib/bastyon-link";
 import { withTimeout } from "@/shared/lib/with-timeout";
-import { describeSendError } from "./describe-send-error";
+import { describeSendError, errorKind, isRefusedByServer } from "./describe-send-error";
 import { MediaUploadTimeoutError, mediaUploadTimeoutMs, runWithDeadline, uploadIdleMs } from "./media-upload-deadline";
-import { isFileTooLargeError, isNonRetryableUploadError, isUploadFatal, MISSING_ATTACHMENT_ERROR } from "./upload-error";
+import { isNonRetryableUploadError, isUploadFatal, MISSING_ATTACHMENT_ERROR } from "./upload-error";
 
 type GetRoomCryptoFn = (roomId: string) => Promise<PcryptoRoomInstance | undefined>;
 type OnChangeCallback = (roomId: string) => void;
 
 const MAX_BACKOFF_MS = 30_000;
 const MIN_BACKOFF_MS = 1_000;
+/** No attempt is ever scheduled further ahead than this. A longer wait was
+ *  written while the device clock was ahead, and must not block the chat until
+ *  the corrected clock gets there. */
+const MAX_WAIT_MS = 60_000;
 
 /** See SyncEngine.getRoomWait. "keys": the participants' encryption keys are
  *  being fetched from a PocketNet node; "server": the chat server has not
@@ -29,7 +33,7 @@ export interface RoomWait {
  *  later message of the chat waits behind it. */
 const UPLOAD_STALL_ATTEMPTS = 2;
 
-/** Failed messages and edits older than this are not sent on their own when the
+/** A message that failed longer ago than this is not sent on its own when the
  *  network returns: by then the user has usually typed the text again, and the
  *  old copy would arrive as a duplicate, out of context. Manual Retry still works. */
 export const AUTO_RETRY_MAX_AGE_MS = 10 * 60_000;
@@ -56,20 +60,37 @@ const MATRIX_NOT_READY_RETRY_MS = 1_000;
 /** Re-poll interval when the SDK still holds an earlier attempt of the same
  *  send (see isSendInFlight). */
 const SEND_IN_FLIGHT_RETRY_MS = 2_000;
-/** A single budget includes time spent preparing the room. Starting
- *  another minute on each hard retry kept the room blocked for minutes. */
+/** How long an attempt the SDK still holds may delay the next one, over all
+ *  attempts of an op. Starting another minute on each of them kept the room
+ *  blocked for minutes. */
 const SOFT_WAIT_BUDGET_MS = 60_000;
 // Allow for /members (15 s) followed by a profile lookup (45 s).
 const ROOM_PREPARATION_TIMEOUT_MS = 65_000;
-/** Re-poll while participant keys are still loading / the last getusersinfo
- *  timed out. Same idea as MATRIX_NOT_READY: do not burn maxRetries on a
- *  transient key gap (proxy blip, Local Node seed, cold open). */
-const KEYS_NOT_READY_RETRY_MS = 3_000;
+const ROOM_PREPARATION = "Room preparation";
+/** Re-poll while the participants' keys are not known (getusersinfo running,
+ *  timed out, or the room itself not loaded yet). Like MATRIX_NOT_READY this
+ *  never uses up attempts: it says nothing about the message, and giving up
+ *  would let the later messages of the chat overtake it. The keys end the wait
+ *  at once (retryKeyFailures); the poll is the fallback and slows down. */
+const KEYS_RETRY_MIN_MS = 3_000;
+const KEYS_RETRY_MAX_MS = 30_000;
+function keysRetryDelay(waitedMs: number): number {
+  return Math.min(KEYS_RETRY_MAX_MS, Math.max(KEYS_RETRY_MIN_MS, Math.round(waitedMs / 10)));
+}
+
+/** A wait is polled; its log line is repeated this often at most. */
+const WAIT_LOG_INTERVAL_MS = 60_000;
+/** Log a room preparation that took longer than this. */
+const SLOW_PREPARATION_MS = 2_000;
 /** Matches the error MatrixClientService throws when a retry finds the SDK
  *  still sending that txnId (SEND_IN_FLIGHT_ERROR in entities/matrix
  *  send-transport.ts; matched by name so this layer needs no import from it). */
 function isSendInFlight(e: unknown): boolean {
   return e instanceof Error && e.name === "SendInFlightError";
+}
+
+function isPreparationTimeout(e: unknown): boolean {
+  return (e instanceof Error ? e.message : String(e)).includes(`${ROOM_PREPARATION} timed out`);
 }
 
 /** ensureMembers / canBeEncrypt refused the send because keys are not ready. */
@@ -78,6 +99,7 @@ function isKeysNotReady(e: unknown): boolean {
   return (
     msg.includes(ENCRYPTION_REQUIRED_NO_KEYS)
     || msg.includes("participant keys not loaded")
+    || isPreparationTimeout(e)
   );
 }
 
@@ -91,6 +113,41 @@ const SEND_OPS: ReadonlySet<PendingOperation["type"]> = new Set([
   "send_transfer",
   "send_poll",
 ]);
+
+/** Ops that may be repeated without the user: their transaction ID makes the
+ *  server drop a copy, or doing it twice changes nothing. Polls, votes and
+ *  reactions, queued only by older builds, have neither. */
+const REPEATABLE_OPS: ReadonlySet<PendingOperation["type"]> = new Set([
+  "send_message",
+  "send_file",
+  "send_transfer",
+  "edit_message",
+  "delete_message",
+  "remove_reaction",
+]);
+
+/** Whether the server may already have the event of this op: a request can
+ *  arrive although its answer is lost. */
+export function mayHaveArrived(op: PendingOperation): boolean {
+  return op.attempted ?? (op.retries > 0 || !!op.softWaitMs);
+}
+
+/** Why a failed op waits for the user's Retry, or null when it may go again on
+ *  its own. An edit has no age limit: it offers no Retry, and the sender's chat
+ *  already shows the new text. */
+function needsUser(op: PendingOperation): string | null {
+  if (!REPEATABLE_OPS.has(op.type)) return "could arrive twice";
+  if (op.errorMessage === MISSING_ATTACHMENT_ERROR) return "file is gone";
+  if (isRefusedByServer(op.errorMessage)) return "refused by the server";
+  if (SEND_OPS.has(op.type) && Date.now() - (op.failedAt ?? op.createdAt) > AUTO_RETRY_MAX_AGE_MS) return "too old";
+  return null;
+}
+
+/** At most ten entries, so that a log line stays a line. */
+function shortList(items: string[]): string {
+  if (items.length === 0) return "none";
+  return items.slice(0, 10).join(",") + (items.length > 10 ? `,+${items.length - 10}` : "");
+}
 
 /** Dexie throws this when tests (or logout) close the DB while async engine
  *  bookkeeping is still in flight. Swallowing it avoids vitest unhandled
@@ -286,8 +343,16 @@ export class SyncEngine {
    *  wakes up online without ever seeing setOnline(false)" case, where
    *  wasOffline would be `false` and failed ops would never get retried. */
   private hasSeenFirstOnline = false;
+  /** Number of the /sync outage going on, 0 while /sync works. It ends only when
+   *  a /sync completes: a CATCHUP in between must not hide it. See noteSyncState. */
+  private outage = 0;
+  private outageCount = 0;
+  /** A /sync completed in this session. */
+  private hasSeenSync = false;
   /** Rooms whose sends wait for the participants' encryption keys. */
   private roomsWaitingForKeys = new Set<string>();
+  /** The wait last logged per room, see logWait. */
+  private loggedWaits = new Map<string, { what: string; at: number }>();
   private getRoomCrypto: GetRoomCryptoFn;
   private onChange?: OnChangeCallback;
 
@@ -305,32 +370,61 @@ export class SyncEngine {
 
   /** Update online/offline state. Resumes queue on reconnect and
    *  re-arms any operations that died as "failed" while we were offline so
-   *  the user does not have to tap Retry manually after coming back online. */
-  setOnline(isOnline: boolean): void {
-    const wasOffline = !this.online;
-    this.online = isOnline;
-    if (!isOnline) return;
+   *  the user does not have to tap Retry manually after coming back online.
+   *  `switched`: a direct change from Wi-Fi to mobile data, or back. The device
+   *  was never offline, but whatever failed did so on the old connection. */
+  setOnline(isOnline: boolean, switched = false): void {
+    if (isOnline) this.goOnline(switched ? "network switched" : null);
+    else this.online = false;
+  }
 
-    // Trigger retryAllFailed on BOTH: the offline→online edge, AND the very
+  /** What /sync says about the chat server. A server, proxy or Tor outage leaves
+   *  the device "online", so no connectivity change ever ends it: a completed
+   *  /sync is the proof that requests get through again. */
+  noteSyncState(state: string, fromCache = false): void {
+    if (state === "ERROR" || state === "RECONNECTING") {
+      if (this.outage) return;
+      this.outage = ++this.outageCount;
+      // /sync notices an outage up to two minutes late. What was given up in the
+      // meantime goes back to its place in the chat and waits like the rest.
+      this.rearm("/sync fails");
+      return;
+    }
+    if (state !== "SYNCING" || fromCache) return;
+    const reason = this.outage ? "/sync recovered" : this.hasSeenSync ? null : "first /sync";
+    this.outage = 0;
+    this.hasSeenSync = true;
+    this.goOnline(reason);
+  }
+
+  /** `reason`: re-arm even though the engine never saw the connection go. */
+  private goOnline(reason: string | null): void {
+    const wasOffline = !this.online;
+    this.online = true;
+
+    // Re-arm on BOTH: the offline→online edge, AND the very
     // first online signal after construction. The second case matters because
     // this.online is initialized to `true` — so a fresh instance whose first
     // incoming signal is `setOnline(true)` would otherwise see wasOffline=false
     // and skip retrying any failed ops carried over from a previous session.
-    const shouldRetry = wasOffline || !this.hasSeenFirstOnline;
+    const isFirst = !this.hasSeenFirstOnline;
     this.hasSeenFirstOnline = true;
+    const why = wasOffline ? "online again" : reason ?? (isFirst ? "first connection" : null);
+    if (why) this.rearm(why);
+  }
 
-    if (shouldRetry) {
-      // Fire-and-forget — retryAllFailed itself calls processQueue().
-      // NOTE: we intentionally do NOT call recoverStrandedOps() here because
-      // it has a race with an already-in-flight processQueue() (it could
-      // reset a "syncing" op that's mid-execution). Callers own that ordering:
-      // run it before processQueue(), or pass the snapshotStrandedOpIds()
-      // whitelist when deferring it past queue start (WEE-97).
-      this.retryAllFailed().catch((e) => {
-        console.warn("[SyncEngine] retryAllFailed on reconnect failed:", e);
-        this.processQueue();
-      });
-    }
+  private rearm(reason: string): void {
+    // Fire-and-forget — retryAllFailed itself calls processQueue().
+    // NOTE: we intentionally do NOT call recoverStrandedOps() here because
+    // it has a race with an already-in-flight processQueue() (it could
+    // reset a "syncing" op that's mid-execution). Callers own that ordering:
+    // run it before processQueue(), or pass the snapshotStrandedOpIds()
+    // whitelist when deferring it past queue start (WEE-97).
+    this.retryAllFailed(reason).catch((e) => {
+      if (this.disposed || isDbClosedError(e)) return;
+      console.warn("[SyncEngine] retryAllFailed on reconnect failed:", e);
+      this.processQueue();
+    });
   }
 
   /**
@@ -384,6 +478,7 @@ export class SyncEngine {
       await this.db.pendingOps.update(op.id!, {
         status: "pending",
         retries: 0,
+        attempted: true, // rows of older builds do not say so themselves
       });
       // Only the op is claimed. The message remains pending, or a concurrent
       // /sync has already confirmed it. Never revert that acknowledgement.
@@ -547,7 +642,7 @@ export class SyncEngine {
    *  incremented — recovery is not a transport failure. */
   private async releaseExpiredClaims(): Promise<void> {
     if (this.disposed) return;
-    const cutoff = Date.now() - SYNCING_LEASE_MS;
+    const now = Date.now();
     let expired: PendingOperation[];
     try {
       expired = await this.db.pendingOps
@@ -556,7 +651,8 @@ export class SyncEngine {
         .filter(
           (op) =>
             !this.activeRooms.has(op.roomId) &&
-            (op.lastAttemptAt ?? op.createdAt ?? 0) <= cutoff,
+            // Far in the future: the clock was ahead and has been corrected.
+            Math.abs(now - (op.lastAttemptAt ?? op.createdAt ?? 0)) >= SYNCING_LEASE_MS,
         )
         .toArray();
     } catch (e) {
@@ -714,8 +810,10 @@ export class SyncEngine {
   private async processClaimedOp(op: PendingOperation): Promise<void> {
     // Deleted (or replaced by a newer edit) between the claim and now, or while
     // an earlier attempt was failing: do not send it.
+    const startedAt = Date.now();
     if (await this.canDropUnsent(op)) {
       await this.db.pendingOps.delete(op.id!);
+      this.trace(op, "dropped, deleted or replaced", startedAt);
       this.onChange?.(op.roomId);
       return;
     }
@@ -736,21 +834,19 @@ export class SyncEngine {
         await this.db.pendingOps.update(op.id!, {
           status: "pending",
           nextAttemptAt: Date.now() + MATRIX_NOT_READY_RETRY_MS,
+          attempted: op.attempted,
         });
       } catch (e) {
         if (this.disposed || isDbClosedError(e)) return;
         throw e;
       }
+      this.logWait(op, "chat client not connected", MATRIX_NOT_READY_RETRY_MS);
       return;
     }
 
-    // Ids and times only: a hanging message must be traceable from a log.
-    const startedAt = Date.now();
-    const trace = (step: string) => console.info(
-      `[SyncEngine] ${op.type} ${step}: op=${op.id} room=${op.roomId} retries=${op.retries}`
-      + ` queued=${startedAt - op.createdAt}ms took=${Date.now() - startedAt}ms`,
-    );
-    trace("start");
+    // A wait is polled: logWait speaks for it, not one "start" per poll.
+    if (!op.softWaitMs) this.trace(op, "start", startedAt);
+    const outageAtStart = this.outage;
 
     try {
       // A late echo can arrive during backoff or while the app was closed.
@@ -758,7 +854,8 @@ export class SyncEngine {
       if (this.disposed) return;
       await this.redactIfDeletedMidSend(op);
       await this.db.pendingOps.delete(op.id!);
-      trace("done");
+      this.loggedWaits.delete(op.roomId);
+      this.trace(op, "done", startedAt);
       this.onChange?.(op.roomId);
     } catch (e) {
       if (this.disposed) return;
@@ -767,33 +864,20 @@ export class SyncEngine {
       if (await this.finishConfirmedSend(op)) {
         await this.redactIfDeletedMidSend(op);
         await this.db.pendingOps.delete(op.id!);
+        this.loggedWaits.delete(op.roomId);
+        this.trace(op, "done, confirmed by /sync", startedAt);
         this.onChange?.(op.roomId);
         return;
       }
 
-      if ((op.softWaitMs ?? 0) < SOFT_WAIT_BUDGET_MS) {
-        if (isSendInFlight(e)) {
-          trace("waits for the earlier attempt");
-          await this.deferAttempt(op, SEND_IN_FLIGHT_RETRY_MS);
-          return;
-        }
-        if (isKeysNotReady(e)) {
-          this.roomsWaitingForKeys.add(op.roomId);
-          const roomCrypto = await withTimeout(this.getRoomCrypto(op.roomId), ROOM_PREPARATION_TIMEOUT_MS, "Room lookup")
-            .catch(() => undefined);
-          const state = roomCrypto?.getKeysLoadState?.() ?? "idle";
-          if (state === "loading" || state === "failed" || state === "idle") {
-            trace(`waits for keys (${state})`);
-            if (state !== "loading") void roomCrypto?.prepare?.(state === "failed").catch(() => {});
-            await this.deferAttempt(op, KEYS_NOT_READY_RETRY_MS);
-            return;
-          }
-        }
-      }
+      if (await this.waitWithoutAttempt(op, e)) return;
 
       try {
-        const retries = op.retries + 1;
         const errorText = describeSendError(e);
+        const isRefused = isRefusedByServer(errorText);
+        // /sync failed all through this attempt: that says nothing about the op.
+        const isCounted = isRefused || !this.outage || this.outage !== outageAtStart;
+        const retries = op.retries + (isCounted ? 1 : 0);
         const logCtx = {
           type: op.type,
           roomId: op.roomId,
@@ -802,28 +886,40 @@ export class SyncEngine {
           maxRetries: op.maxRetries,
           error: errorText,
         };
+        const isUpload = op.type === "send_file";
+        const maxAttempts = isUpload && e instanceof MediaUploadTimeoutError
+          ? Math.min(UPLOAD_STALL_ATTEMPTS, op.maxRetries) : op.maxRetries;
+        // During an outage the op keeps its place in the chat until /sync
+        // recovers. Only an upload can still run out of attempts: on a link that
+        // comes and goes it would hold the later texts of its chat for good.
+        const isSpent = this.outage && !isRefused
+          ? isUpload && retries > maxAttempts
+          : retries >= maxAttempts;
         // 413 / auth / quota: retrying the same bytes against the same
         // nginx limit only prolongs the upload spinner. Fail the op and
         // the bubble on the first hit.
-        const uploadStalled = op.type === "send_file"
-          && e instanceof MediaUploadTimeoutError && retries >= UPLOAD_STALL_ATTEMPTS;
-        const giveUp = retries >= op.maxRetries || isNonRetryableUploadError(e) || uploadStalled;
+        const giveUp = isSpent || isNonRetryableUploadError(e);
         if (giveUp && await this.isObsolete(op)) {
           await this.db.pendingOps.delete(op.id!);
+          this.trace(op, "dropped, deleted or replaced", startedAt);
           this.onChange?.(op.roomId);
         } else if (giveUp) {
           console.error("[SyncEngine] op failed, giving up:", logCtx, e);
+          this.trace(op, `gave up after ${retries} attempts (${errorKind(e)})`, startedAt);
           await this.db.pendingOps.update(op.id!, {
             status: "failed",
             retries,
             errorMessage: errorText,
             lastAttemptAt: Date.now(),
+            failedAt: op.failedAt ?? Date.now(),
           });
           await this.markMessageFailed(op, errorText);
           this.onChange?.(op.roomId);
         } else {
-          const delay = computeBackoff(retries);
-          console.warn("[SyncEngine] op attempt failed, will retry:", { ...logCtx, retryInMs: delay }, e);
+          const delay = computeBackoff(isCounted ? retries : op.maxRetries);
+          // An outage can last for hours: there logWait speaks once a minute.
+          if (isCounted) console.warn("[SyncEngine] op attempt failed, will retry:", { ...logCtx, retryInMs: delay }, e);
+          this.logWait(op, `${errorKind(e)}${this.outage ? ", /sync fails too" : ""}`, delay);
           await this.db.pendingOps.update(op.id!, {
             status: "pending",
             retries,
@@ -854,13 +950,19 @@ export class SyncEngine {
     await this.db.messages.update(msg.localId, { redactWhenConfirmed: undefined });
   }
 
-  /** A failed op nobody wants any more: its message was deleted, or a newer
-   *  edit of the same message is queued. */
+  /** An op nobody wants any more: its message was deleted, or the text of this
+   *  edit has been replaced since, here or on another device. */
   private async isObsolete(op: PendingOperation): Promise<boolean> {
     if (SEND_OPS.has(op.type) && op.clientId) {
       return !!(await this.messageRepo.getByClientId(op.clientId))?.softDeleted;
     }
-    return op.type === "edit_message" && !!(await this.newerEdit(op));
+    if (op.type !== "edit_message") return false;
+    if (await this.newerEdit(op)) return true;
+    const { eventId, newContent } = op.payload as { eventId: string; newContent: string };
+    const target = await this.messageRepo.getByEventId(eventId);
+    if (!target) return false;
+    return target.softDeleted || !!target.deleted
+      || (target.content !== newContent && (target.lastEditTs ?? 0) > op.createdAt);
   }
 
   /** An obsolete op that may be dropped without telling the server. After an
@@ -868,7 +970,7 @@ export class SyncEngine {
    *  everyone then goes on (same transaction ID) to learn the event ID to delete. */
   private async canDropUnsent(op: PendingOperation): Promise<boolean> {
     if (!(await this.isObsolete(op))) return false;
-    if (!op.retries && !op.softWaitMs) return true;
+    if (!mayHaveArrived(op)) return true;
     return !(op.clientId && (await this.messageRepo.getByClientId(op.clientId))?.redactWhenConfirmed);
   }
 
@@ -878,13 +980,70 @@ export class SyncEngine {
         && other.payload.eventId === op.payload.eventId).first();
   }
 
-  private async deferAttempt(op: PendingOperation, delay: number): Promise<void> {
+  /** Waits that say nothing about the message itself: keys still on their way,
+   *  or an earlier attempt the SDK has not finished. Such a wait leaves the
+   *  attempts alone. Returns false when the failure counts as one. */
+  private async waitWithoutAttempt(op: PendingOperation, e: unknown): Promise<boolean> {
+    if (isSendInFlight(e)) {
+      if ((op.softWaitMs ?? 0) - (op.keyWaitMs ?? 0) >= SOFT_WAIT_BUDGET_MS) return false;
+      await this.deferAttempt(op, SEND_IN_FLIGHT_RETRY_MS, "earlier attempt still running");
+      return true;
+    }
+    if (!isKeysNotReady(e)) return false;
+    this.roomsWaitingForKeys.add(op.roomId);
+    // A lookup that hung for a minute is not worth waiting for a second time.
+    const state = isPreparationTimeout(e) ? "not answered" : await this.reloadKeys(op.roomId);
+    // Loaded and still not usable: somebody in the chat has no keys at all.
+    if (state === "loaded") return false;
+    await this.deferAttempt(op, keysRetryDelay(op.keyWaitMs ?? 0), `keys ${state}`, true);
+    return true;
+  }
+
+  /** How far the keys of a room are, asking for them again if nobody does. */
+  private async reloadKeys(roomId: string): Promise<string> {
+    const roomCrypto = await withTimeout(this.getRoomCrypto(roomId), ROOM_PREPARATION_TIMEOUT_MS, "Room lookup")
+      .catch(() => undefined);
+    const state = roomCrypto?.getKeysLoadState?.() ?? "idle";
+    if (state === "idle" || state === "failed") void roomCrypto?.prepare?.(state === "failed").catch(() => {});
+    return state;
+  }
+
+  private async deferAttempt(op: PendingOperation, delay: number, reason: string, isKeyWait = false): Promise<void> {
     const now = Date.now();
-    const elapsed = Math.max(0, now - (op.lastAttemptAt ?? now));
+    const waited = Math.max(0, now - (op.lastAttemptAt ?? now)) + delay;
     await this.db.pendingOps.update(op.id!, {
       status: "pending", nextAttemptAt: now + delay,
-      softWaitMs: (op.softWaitMs ?? 0) + elapsed + delay,
+      softWaitMs: (op.softWaitMs ?? 0) + waited,
+      // Without the keys nothing has left the device.
+      ...(isKeyWait ? { keyWaitMs: (op.keyWaitMs ?? 0) + waited, attempted: op.attempted } : {}),
     });
+    this.logWait(op, reason, delay);
+  }
+
+  /** Ids, types and times only: users pass their logs on. */
+  private trace(op: PendingOperation, step: string, startedAt: number): void {
+    console.info(
+      `[SyncEngine] ${op.type} ${step}: op=${op.id} room=${op.roomId} retries=${op.retries}`
+      + ` queued=${startedAt - op.createdAt}ms took=${Date.now() - startedAt}ms`,
+    );
+  }
+
+  /** Say what holds a chat and how many messages wait behind it: once per cause,
+   *  then once a minute. */
+  private logWait(op: PendingOperation, reason: string, retryInMs: number): void {
+    const what = `${op.id} ${reason}`;
+    const now = Date.now();
+    const last = this.loggedWaits.get(op.roomId);
+    if (last?.what === what && now - last.at < WAIT_LOG_INTERVAL_MS) return;
+    this.loggedWaits.set(op.roomId, { what, at: now });
+    void this.db.pendingOps.where("[roomId+createdAt]")
+      .between([op.roomId, 0], [op.roomId, Number.MAX_SAFE_INTEGER], true, true)
+      .filter(other => other.status === "pending" && other.id! > op.id!).count()
+      .then(behind => console.info(
+        `[SyncEngine] room waits (${reason}): room=${op.roomId} op=${op.id} ${op.type}`
+        + ` queued=${now - op.createdAt}ms next=${Math.round(retryInMs)}ms behind=${behind}`,
+      ))
+      .catch(() => undefined); // the DB is closing
   }
 
   /** The live echo may have supplied only the event ID. Finish local
@@ -945,7 +1104,8 @@ export class SyncEngine {
           if (claimed || seenRooms.has(op.roomId)) return;
           seenRooms.add(op.roomId);
           if (busyRooms.has(op.roomId)) return;
-          if ((op.nextAttemptAt ?? 0) > now) return; // head not due → room waits
+          const wait = (op.nextAttemptAt ?? 0) - now;
+          if (wait > 0 && wait <= MAX_WAIT_MS) return; // head not due → room waits
           claimed = op;
         });
 
@@ -957,7 +1117,10 @@ export class SyncEngine {
       await this.db.pendingOps.update(head.id!, {
         status: "syncing",
         lastAttemptAt: claimedAt,
+        attempted: true,
       });
+      // `attempted` as it was before this claim: a release that sent nothing
+      // puts it back, and canDropUnsent asks about the attempts before.
       return { ...head, status: "syncing", lastAttemptAt: claimedAt };
     });
   }
@@ -983,7 +1146,7 @@ export class SyncEngine {
       .between(["pending", since], ["pending", Number.MAX_SAFE_INTEGER], false, true)
       .first();
     if (!soonest) return null;
-    return Math.max(0, (soonest.nextAttemptAt ?? 0) - Date.now());
+    return Math.min(MAX_WAIT_MS, Math.max(0, (soonest.nextAttemptAt ?? 0) - Date.now()));
   }
 
   /** Schedule a future tick to pick up retry-scheduled ops. */
@@ -1029,11 +1192,14 @@ export class SyncEngine {
   private async prepareRoom(roomId: string): Promise<PcryptoRoomInstance | undefined> {
     // Stays set when this fails: the room then still waits for its keys.
     this.roomsWaitingForKeys.add(roomId);
+    const startedAt = Date.now();
     const prepared = await withTimeout(this.getRoomCrypto(roomId).then(async room => {
       await room?.ensureMembers?.();
       return room;
-    }), ROOM_PREPARATION_TIMEOUT_MS, "Room preparation");
+    }), ROOM_PREPARATION_TIMEOUT_MS, ROOM_PREPARATION);
     this.roomsWaitingForKeys.delete(roomId);
+    const took = Date.now() - startedAt;
+    if (took >= SLOW_PREPARATION_MS) console.info(`[SyncEngine] keys ready: room=${roomId} took=${took}ms`);
     return prepared;
   }
 
@@ -1580,6 +1746,7 @@ export class SyncEngine {
       createdAt: Date.now(),
       clientId: clientId ?? crypto.randomUUID(),
       nextAttemptAt: 0, // due immediately
+      attempted: false,
     });
 
     // Kick off processing (non-blocking)
@@ -1590,27 +1757,31 @@ export class SyncEngine {
   /** Re-arm the original op (including its txnId and persisted attachment).
    *  A double tap or a concurrent reconnect must never reset a live claim. */
   async retryOperation(opId: number): Promise<void> {
-    await this.resetFailedOps(opId);
+    await this.resetFailedOps("Retry", opId);
     this.processQueue();
   }
 
   /** One Retry per local row, including a double tap racing a reconnect.
-   *  Only an optimistic insert whose enqueue failed needs a new op. */
+   *  Only an optimistic insert whose enqueue failed needs a new op.
+   *  For a PKOIN transfer this repeats the chat message about it, never the
+   *  payment: the queue holds nothing but the ID of a transaction already sent. */
   async retryTextMessage(roomId: string, clientId: string): Promise<void> {
     await this.db.transaction("rw", [this.db.pendingOps, this.db.messages, this.db.rooms, this.db.attachments], async () => {
       const msg = await this.messageRepo.getByClientId(clientId);
       if (!msg?.localId || msg.roomId !== roomId || msg.status !== "failed" || msg.eventId) return;
       const ops = await this.db.pendingOps.where("clientId").equals(clientId)
-        .filter(op => op.roomId === roomId && op.type === "send_message").toArray();
+        .filter(op => op.roomId === roomId && SEND_OPS.has(op.type)).toArray();
       if (ops.some(op => op.status !== "failed")) return;
       if (ops.length) {
-        await this.resetFailedOps(ops[0].id);
+        await this.resetFailedOps("Retry", ops[0].id);
         return;
       }
       await this.db.messages.update(msg.localId, { status: "pending", sendError: undefined });
       await this.roomRepo.syncLastMessageLocalStatus(roomId, msg.timestamp, "pending");
       await this.enqueue("send_message", roomId, {
-        content: msg.content,
+        content: msg.transferInfo
+          ? buildTransferMessageBody(msg.transferInfo.txId, msg.transferInfo.message)
+          : msg.content,
         ...(msg.replyTo ? { replyToEventId: msg.replyTo.id } : {}),
         ...(msg.forwardedFrom ? { forwardedFrom: msg.forwardedFrom } : {}),
       }, clientId);
@@ -1618,20 +1789,35 @@ export class SyncEngine {
     this.processQueue();
   }
 
-  async retryAllFailed(): Promise<void> {
-    await this.resetFailedOps();
+  /** The connection is back: re-arm what failed, and try what still waits now,
+   *  with attempts left. Safe to call at any time and more than once: an op in
+   *  flight is not touched, and every copy of an op carries the same
+   *  transaction ID. */
+  async retryAllFailed(reason = "requested"): Promise<void> {
+    await this.resetFailedOps(reason);
+    await this.db.pendingOps.where("status").equals("pending")
+      .filter(op => op.retries > 0 || !!op.nextAttemptAt)
+      .modify(op => {
+        op.nextAttemptAt = 0;
+        op.softWaitMs = op.keyWaitMs = 0;
+        // Not for uploads, see isSpent in processClaimedOp.
+        if (op.type !== "send_file") op.retries = 0;
+      });
     this.processQueue();
   }
 
-  /** Participant keys of a room arrived: re-arm the recent sends that failed
-   *  only because the keys were missing. */
+  /** Participant keys of a room arrived: send what waits for them now, and
+   *  re-arm the recent sends that failed only because the keys were missing. */
   async retryKeyFailures(roomId: string): Promise<void> {
     const failed = await this.db.pendingOps.where("status").equals("failed")
-      .filter(op => op.roomId === roomId && isKeysNotReady(op.errorMessage)
-        && Date.now() - op.createdAt <= AUTO_RETRY_MAX_AGE_MS).primaryKeys();
-    if (failed.length === 0) return;
-    for (const id of failed) await this.resetFailedOps(id as number);
-    this.processQueue();
+      .filter(op => op.roomId === roomId && isKeysNotReady(op.errorMessage) && !needsUser(op)).primaryKeys();
+    for (const id of failed) await this.resetFailedOps("keys arrived", id as number, false);
+    const isWaiting = this.roomsWaitingForKeys.has(roomId);
+    if (isWaiting) {
+      await this.db.pendingOps.where("status").equals("pending")
+        .filter(op => op.roomId === roomId && !!op.nextAttemptAt).modify({ nextAttemptAt: 0 });
+    }
+    if (isWaiting || failed.length > 0) this.processQueue();
   }
 
   /** The user typed a text again because the first copy never left. Sending
@@ -1644,26 +1830,28 @@ export class SyncEngine {
       .between([roomId, 0], [roomId, now - DUPLICATE_TEXT_MIN_AGE_MS], true, true)
       .filter(op => op.type === "send_message" && op.payload.content === content
         && !op.payload.replyToEventId && !op.payload.forwardedFrom
-        && (op.status !== "failed" || now - op.createdAt <= AUTO_RETRY_MAX_AGE_MS))
+        && (op.status !== "failed" || now - (op.failedAt ?? op.createdAt) <= AUTO_RETRY_MAX_AGE_MS))
       .toArray();
     for (const op of candidates) {
       const msg = await this.messageRepo.getByClientId(op.clientId);
       if (!msg || msg.softDeleted || msg.eventId || msg.status === "synced") continue;
-      if (op.status === "failed") await this.resetFailedOps(op.id);
+      if (op.status === "failed") await this.resetFailedOps("typed again", op.id);
       this.processQueue();
       return true;
     }
     return false;
   }
 
-  private async resetFailedOps(opId?: number): Promise<void> {
+  /** Put failed ops back into the queue: one (`opId`, normally the user's Retry)
+   *  or all. What goes again without the user is limited, see needsUser. */
+  private async resetFailedOps(reason: string, opId?: number, isByUser = opId !== undefined): Promise<void> {
+    const rearmed: string[] = [];
+    const kept: string[] = [];
     await this.db.transaction("rw", [this.db.pendingOps, this.db.messages, this.db.rooms, this.db.attachments], async () => {
       const failed = await this.db.pendingOps.where("status").equals("failed")
         .filter(op => opId === undefined || op.id === opId).toArray();
       for (const op of failed) {
-        // A reconnect cannot recover a missing file or change a server limit.
-        if (opId === undefined && op.type === "send_file" &&
-            (op.errorMessage === MISSING_ATTACHMENT_ERROR || isFileTooLargeError(op.errorMessage))) continue;
+        const blocker = isByUser ? null : needsUser(op);
 
         if (op.clientId && SEND_OPS.has(op.type)) {
           // Older text retries inserted an additional op. Never resurrect
@@ -1686,28 +1874,38 @@ export class SyncEngine {
               await this.db.pendingOps.delete(op.id!);
               continue;
             }
-            if (opId === undefined && Date.now() - op.createdAt > AUTO_RETRY_MAX_AGE_MS) continue;
-            // Keep the bubble, cancel control and room preview in step with
-            // the queue. Otherwise the UI still offers Retry mid-upload.
-            await this.db.messages.update(msg.localId!, {
-              status: "pending", sendError: undefined,
-              ...(op.type === "send_file" ? { uploadProgress: 0 } : {}),
-            });
-            await this.roomRepo.syncLastMessageLocalStatus(op.roomId, msg.timestamp, "pending");
+            if (!blocker) {
+              // Keep the bubble, cancel control and room preview in step with
+              // the queue. Otherwise the UI still offers Retry mid-upload.
+              await this.db.messages.update(msg.localId!, {
+                status: "pending", sendError: undefined,
+                ...(op.type === "send_file" ? { uploadProgress: 0 } : {}),
+              });
+              await this.roomRepo.syncLastMessageLocalStatus(op.roomId, msg.timestamp, "pending");
+            }
           }
         }
-        if (op.type === "edit_message") {
-          if (await this.newerEdit(op)) {
-            await this.db.pendingOps.delete(op.id!);
-            continue;
-          }
-          if (opId === undefined && Date.now() - op.createdAt > AUTO_RETRY_MAX_AGE_MS) continue;
+        if (op.type === "edit_message" && await this.isObsolete(op)) {
+          await this.db.pendingOps.delete(op.id!);
+          continue;
+        }
+        const label = `${op.id}:${op.type}`;
+        if (blocker) {
+          kept.push(`${label}(${blocker})`);
+          continue;
         }
         await this.db.pendingOps.update(op.id!, {
-          status: "pending", retries: 0, softWaitMs: 0, errorMessage: undefined, nextAttemptAt: 0,
+          status: "pending", retries: 0, softWaitMs: 0, keyWaitMs: 0, attempted: true,
+          errorMessage: undefined, nextAttemptAt: 0,
+          // Kept over automatic repeats: they end AUTO_RETRY_MAX_AGE_MS after the first failure.
+          failedAt: isByUser ? undefined : op.failedAt,
         });
+        rearmed.push(label);
       }
     });
+    if (rearmed.length + kept.length > 0) {
+      console.info(`[SyncEngine] re-armed (${reason}): ${shortList(rearmed)}; left to the user: ${shortList(kept)}`);
+    }
   }
 
   /** Get count of pending/failed operations */

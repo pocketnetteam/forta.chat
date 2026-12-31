@@ -644,8 +644,9 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
         _connectivityUnsub = null;
       }
       _connectivityUnsub = onConnectivityChange((change) => {
-        chatDbKit.syncEngine.setOnline(change.connected);
-        if (isNetworkSwitch(change)) matrixService.networkSwitched();
+        const switched = isNetworkSwitch(change);
+        chatDbKit.syncEngine.setOnline(change.connected, switched);
+        if (switched) matrixService.networkSwitched();
       });
       // Only transitions are reported above. An app that starts online must
       // still tell the engine, or sends that failed last time stay failed.
@@ -676,6 +677,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
         onSync: (state, info) => {
           const wasDisconnected = _lastSyncState === "ERROR" || _lastSyncState === "RECONNECTING";
           _lastSyncState = state;
+          chatDbKit.syncEngine.noteSyncState(state, info?.fromCache);
 
           if (state === "PREPARED" || state === "SYNCING") {
             chatStore.refreshRooms(state);

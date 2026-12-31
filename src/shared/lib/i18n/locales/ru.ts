@@ -378,6 +378,7 @@ export const ru: Record<TranslationKey, string> = {
   "message.failedToLoadImage": "Не удалось загрузить",
   "message.tapToRetry": "Нажмите для повтора",
   "message.cancelSend": "Отменить",
+  "message.retryTransferNotice": "PKOIN отправлены, сообщение о них — нет. Нажмите, чтобы отправить сообщение ещё раз",
   "message.deleteFailedSend": "Удалить",
   "message.sendErrorShow": "Показать ошибку отправки",
   "message.sendErrorTitle": "Ошибка отправки",

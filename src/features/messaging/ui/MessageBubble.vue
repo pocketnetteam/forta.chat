@@ -1755,6 +1755,11 @@ const replyPreviewSender = computed(() => {
           class="select-text whitespace-pre-wrap break-words text-chat-base"
           data-testid="transfer-note"
         >{{ message.transferInfo.message }}</p>
+        <!-- The payment itself is done: only the message about it is repeated. -->
+        <div v-if="isFailed && props.isOwn" class="mt-1 flex flex-wrap gap-x-3 text-[11px] font-medium">
+          <button type="button" data-testid="retry-transfer-notice" class="text-left underline" @click.stop="emit('retryMessage', message)">{{ t('message.retryTransferNotice') }}</button>
+          <button type="button" class="underline" @click.stop="emit('cancelMessage', message)">{{ t('message.deleteFailedSend') }}</button>
+        </div>
         <div v-if="themeStore.showTimestamps" class="mt-1 flex items-center justify-end gap-1" :class="props.isOwn ? 'text-white/60' : 'text-text-on-main-bg-color'">
           <span class="text-[10px]">{{ time }}</span>
           <MessageStatusIcon v-if="props.isOwn" :status="msgStatus" clickable-error @failed-click="toggleSendError" />

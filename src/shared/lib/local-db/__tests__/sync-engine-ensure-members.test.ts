@@ -152,12 +152,13 @@ describe("SyncEngine — participants complete before the encrypt decision", () 
     expect(mockMatrix.sendEncryptedText).not.toHaveBeenCalled();
   });
 
-  it("eventually burns retries after the soft key-wait budget is exhausted", async () => {
+  it("keeps waiting for the keys however long they take, then sends", async () => {
+    let keysLoaded = false;
     h = makeHarness(async () => {
-      throw new Error("participant keys not loaded");
+      if (!keysLoaded) throw new Error("participant keys not loaded");
     });
     Object.assign(h.roomCrypto, {
-      getKeysLoadState: () => "failed",
+      getKeysLoadState: () => (keysLoaded ? "loaded" : "failed"),
       prepare: vi.fn(async () => h.roomCrypto),
     });
     await h.db.open();
@@ -168,22 +169,19 @@ describe("SyncEngine — participants complete before the encrypt decision", () 
       maxRetries: 1,
     });
 
-    // Soft budget is 20; drive past it by re-running with nextAttemptAt=0.
-    let finalStatus = "pending";
-    for (let i = 0; i < 25; i++) {
-      await h.db.pendingOps.toCollection().modify((row) => {
-        if (row.status === "failed") return;
-        row.nextAttemptAt = 0;
-        row.status = "pending";
-      });
+    // 25 polls add up to more than a minute of waiting.
+    const pollNow = async () => {
+      await h.db.pendingOps.toCollection().modify({ nextAttemptAt: 0 });
       await h.engine.processQueue();
       await waitTicks(5);
-      const op = await h.db.pendingOps.toCollection().first();
-      finalStatus = op?.status ?? "missing";
-      if (finalStatus === "failed") break;
-    }
+    };
+    for (let i = 0; i < 25; i++) await pollNow();
+    expect(await h.db.pendingOps.toCollection().first()).toMatchObject({ status: "pending", retries: 0 });
+    expect(mockMatrix.sendEncryptedText).not.toHaveBeenCalled();
 
-    expect(finalStatus).toBe("failed");
+    keysLoaded = true;
+    await pollNow();
+    await vi.waitFor(() => expect(mockMatrix.sendEncryptedText).toHaveBeenCalledTimes(1));
   });
 
   it("does not burn retries while a prior SDK send is still in flight", async () => {

@@ -16,16 +16,18 @@ import type {
   DecryptionJob,
 } from "../schema";
 
-/** Drain micro/macrotask queues so in-flight SyncEngine bookkeeping settles. */
-export function waitTicks(n = 5): Promise<void> {
-  return new Promise((resolve) => {
-    let remaining = n;
-    function next() {
-      if (remaining-- <= 0) resolve();
-      else setTimeout(next, 0);
-    }
-    next();
-  });
+/** fake-indexeddb answers one request per real turn of the event loop. */
+async function dbTurns(n: number): Promise<void> {
+  for (let turn = 0; turn < n; turn++) await new Promise(resolve => setImmediate(resolve));
+}
+
+/** Let due timers fire and the SyncEngine work they start settle, `n` times over.
+ *  One send takes about 30 DB turns; on a busy machine a timer brings only one. */
+export async function waitTicks(n = 5): Promise<void> {
+  for (let i = 0; i < n; i++) {
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await dbTurns(20);
+  }
 }
 
 /** Stop the engine, drain async work, then tear down the test Dexie DB safely. */
@@ -345,6 +347,19 @@ export function deferred<T>(): {
     reject = rej;
   });
   return { promise, resolve, reject };
+}
+
+/** Fake the clock but not setImmediate: fake-indexeddb runs on it. */
+export function useFakeClock(): void {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+}
+
+/** Let fake time pass in steps. Dexie work started in a step gets turns to finish. */
+export async function pass(ms: number, stepMs = 1000): Promise<void> {
+  for (let passed = 0; passed < ms; passed += stepMs) {
+    await vi.advanceTimersByTimeAsync(stepMs);
+    await dbTurns(40);
+  }
 }
 
 /** Pull a pending op due immediately and kick the engine (skip real backoff). */
