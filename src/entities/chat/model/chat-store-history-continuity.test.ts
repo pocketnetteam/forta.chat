@@ -324,6 +324,92 @@ describe("older history of the chat being opened", () => {
     expect((await room())?.paginationToken).toBe("b2");
   });
 
+  it("asks for a short first page as soon as the stored rows are read, and uses it once", async () => {
+    await db.messages.bulkAdd([storedRow("$n1", 1_000)]);
+    liveEvents = [text("$n1", 1_000)];
+    liveBackToken = "b0";
+    pages = {
+      b0: { chunk: [text("$h2", 500)], end: "b1" },
+      b1: { chunk: [text("$h1", 400)], end: null },
+    };
+
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(() => expect(fetchMessagesPage).toHaveBeenCalledWith(ROOM, "b0", 20));
+    expect(await storedIds()).toEqual(["$n1"]); // stored after the chat is on screen
+
+    await store.prefetchNextBatch(ROOM);
+    expect(await storedIds()).toEqual(["$h1", "$h2", "$n1"]);
+    expect(fetchMessagesPage.mock.calls.map(([, from, limit]) => [from, limit])).toEqual([["b0", 20], ["b1", 50]]);
+  });
+
+  it("asks again when the early request failed", async () => {
+    await db.messages.bulkAdd([storedRow("$n1", 1_000)]);
+    liveEvents = [text("$n1", 1_000)];
+    liveBackToken = "b0"; // no such page yet: the request fails
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(() => expect(fetchMessagesPage).toHaveBeenCalledTimes(1));
+
+    pages = { b0: { chunk: [text("$h1", 500)], end: null } };
+    await store.prefetchNextBatch(ROOM);
+    expect(await storedIds()).toEqual(["$h1", "$n1"]);
+  });
+
+  /** The store reads the rooms into memory once; later changes arrive with a delay. */
+  const reloadRooms = async (...rows: LocalRoom[]) => {
+    await db.rooms.bulkPut(rows);
+    store.setChatDbKit({ ...store.chatDbKitRef! });
+    await vi.waitFor(() => expect(store.dexieRoomsReady).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  };
+
+  it("asks for the hole after the newest messages first, before anything older or of other chats", async () => {
+    await reloadRooms(
+      roomRow({ gapToken: "t0", gapBeforeTs: 1_000, gapAnchorTs: 100, paginationToken: "p0" }),
+      roomRow({ id: OTHER, gapToken: "o0", gapBeforeTs: 1_000, gapAnchorTs: 100 }),
+    );
+    await db.messages.bulkAdd([storedRow("$old", 100), storedRow("$n1", 1_000)]);
+    let release = () => {};
+    pages = {
+      t0: { chunk: [text("$g1", 500), text("$old", 100)], end: "t1", after: new Promise((resolve) => { release = resolve; }) },
+      o0: { chunk: [{ ...text("$o1", 100), room_id: OTHER }], end: null },
+      p0: { chunk: [text("$h1", 50)], end: null },
+    };
+    const requests = () => fetchMessagesPage.mock.calls.map(([, from, limit]) => [from, limit]);
+
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(() => expect(requests()).toEqual([["t0", 20]]));
+    store.endRoomOpenQuiet();
+    store.backfillRoom(OTHER);
+    const older = store.prefetchNextBatch(ROOM);
+    await store.refreshOpenedRoom(ROOM);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(requests()).toEqual([["t0", 20]]);
+
+    release();
+    await older;
+    await vi.waitFor(async () => {
+      expect((await room())?.gapToken).toBe(null);
+      expect((await db.rooms.get(OTHER))?.gapToken).toBe(null);
+    });
+    expect(requests().sort()).toEqual([["o0", 50], ["p0", 50], ["t0", 20]]);
+    expect(await storedIds()).toEqual(["$g1", "$h1", "$n1", "$old"]);
+  });
+
+  it.each([
+    ["has a screen of rows", 20, {}],
+    ["is complete", 1, { hasMoreHistory: false }],
+    ["has a screen of rows after its hole", 20, { gapToken: "t0", gapBeforeTs: 1_000 }],
+    ["is only an invitation", 0, { membership: "invite" as const }],
+  ])("asks for no first page when the chat %s", async (_why, count, extra) => {
+    await reloadRooms(roomRow(extra));
+    await db.messages.bulkAdd(Array.from({ length: count }, (_, i) => storedRow(`$n${i}`, 1_000 + i)));
+    liveBackToken = "b0";
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(() => expect(store.activeMessagesRoomId).toBe(ROOM));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fetchMessagesPage).not.toHaveBeenCalled();
+  });
+
   it("loads while the previous chat is still loading, and asks for a page only once", async () => {
     await db.rooms.bulkPut([roomRow({ paginationToken: "pa" }), roomRow({ id: OTHER, paginationToken: "pb" })]);
     let release = () => {};

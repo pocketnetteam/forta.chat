@@ -643,7 +643,7 @@ const triggerImageDownload = () => {
     props.message.fileInfo &&
     !feedThumbnailSrc.value
   ) {
-    download(props.message);
+    download(props.message, undefined, { automatic: true });
   }
 };
 
