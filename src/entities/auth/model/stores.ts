@@ -70,6 +70,7 @@ import {
 } from "../lib";
 import { connectMatrixWithRetry } from "../lib/connect-matrix-with-retry";
 import { runDeleteAccount, type DeleteAccountStep } from "../lib/delete-account";
+import { collectSenderNames } from "../lib/sender-names";
 import { removePeertubeAccount } from "@/shared/lib/peertube/remove-peertube-account";
 import { logCatch } from "@/shared/lib/log-catch";
 import { armMatrixReconnect, matrixReconnectDelayMs, onForeground } from "../lib/matrix-reconnect";
@@ -1088,31 +1089,19 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
             });
 
             pushService.setAllSenderNamesGetter(() => {
-              const senders: Record<string, string> = {};
               const client = matrixService.client;
-              if (!client) return senders;
-              for (const room of client.getRooms()) {
-                for (const member of room.getJoinedMembers()) {
-                  const userId = member.userId;
-                  const name = member.name;
-                  if (name && name !== userId && !senders[userId]) {
-                    senders[userId] = name;
-                  }
-                }
-              }
-              // Lazy-loaded members leave peers out of the SDK lists; the
-              // stored rooms and the profile cache still name them.
+              if (!client) return {};
               const users = useUserStore().users;
-              for (const room of chatStore.rooms) {
-                for (const hexId of room.members) {
-                  const userId = matrixService.matrixId(hexId);
-                  if (senders[userId]) continue;
+              return collectSenderNames({
+                sdkRooms: client.getRooms(),
+                chatRooms: chatStore.rooms,
+                matrixId: (hexId) => matrixService.matrixId(hexId),
+                profileName: (hexId) => {
                   const addr = hexDecode(hexId);
                   const name = users[addr]?.name;
-                  if (name && looksLikeProperName(name, addr)) senders[userId] = name;
-                }
-              }
-              return senders;
+                  return name && looksLikeProperName(name, addr) ? name : "";
+                },
+              });
             });
 
             pushService.setSenderNameGetter((userId) => {
