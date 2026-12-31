@@ -7,8 +7,9 @@ export function useLazyLoad(targetRef: Ref<HTMLElement | undefined>, rootMargin 
   onMounted(() => {
     if (!targetRef.value) return;
     observer = new IntersectionObserver(
-      ([entry]) => {
-        if (entry.isIntersecting) {
+      (entries) => {
+        // It may report several changes at once, the last one is how it is now.
+        if (entries[entries.length - 1].isIntersecting) {
           isVisible.value = true;
           observer?.disconnect();
         }

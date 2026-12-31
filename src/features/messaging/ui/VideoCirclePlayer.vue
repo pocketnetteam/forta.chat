@@ -59,7 +59,7 @@ const setupObserver = () => {
   if (!containerEl.value) return;
   observer = new IntersectionObserver(
     (entries) => {
-      const entry = entries[0];
+      const entry = entries[entries.length - 1];
       if (!entry || !videoEl.value || !isLoaded.value) return;
       if (entry.isIntersecting) {
         videoEl.value.play().then(() => { isPlaying.value = true; showPlayIcon.value = false; }).catch(() => {});
