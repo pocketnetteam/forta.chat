@@ -152,12 +152,9 @@ describe("SyncEngine — non-blocking backoff (head-of-line isolation)", () => {
     // Wait for ops 2 and 3 to have been processed.
     await vi.waitFor(
       async () => {
-        const remaining = await h.db.pendingOps
-          .where("status")
-          .equals("pending")
-          .count();
         // op_1 stays pending (scheduled for retry), op_2 and op_3 should be gone.
-        expect(remaining).toBeLessThanOrEqual(1);
+        const remaining = await h.db.pendingOps.toArray();
+        expect(remaining.map((op) => [op.clientId, op.status])).toEqual([["op_1", "pending"]]);
       },
       { timeout: 2000, interval: 10 },
     );

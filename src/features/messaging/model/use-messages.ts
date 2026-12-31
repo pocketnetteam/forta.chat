@@ -143,7 +143,7 @@ async function handleUploadCancelled(
     // Remove the cancelled message after user sees the feedback
     setTimeout(async () => {
       try {
-        await dbKit.db.messages.where("clientId").equals(clientId).delete();
+        await dbKit.eventWriter.deleteUnsentMessage(clientId, true);
       } catch { /* already deleted */ }
       cancellingSet.delete(clientId);
     }, 3000);
@@ -1246,12 +1246,14 @@ export function useMessages() {
     if (isServerEventId(messageId) || !isChatDbReady()) return false;
     const dbKit = getChatDb();
     if (await dbKit.eventWriter.deleteUnsentMessage(messageId, forEveryone)) {
+      abortUpload(messageId);
       await dbKit.syncEngine.cancelMediaUpload(messageId);
       return true;
     }
     // Confirmed between the tap and now: delete it by its server ID.
     const msg = await dbKit.messages.getByClientId(messageId);
     if (!msg?.eventId) return false;
+    await dbKit.eventWriter.writeRedaction({ redactedEventId: msg.eventId, roomId: msg.roomId });
     if (forEveryone) await dbKit.syncEngine.enqueue("delete_message", msg.roomId, { eventId: msg.eventId });
     return true;
   };

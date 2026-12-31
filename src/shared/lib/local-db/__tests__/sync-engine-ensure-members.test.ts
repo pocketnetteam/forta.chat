@@ -225,18 +225,15 @@ describe("SyncEngine — participants complete before the encrypt decision", () 
     });
 
     // Soft budget is 30; drive past it.
-    let finalStatus = "pending";
-    for (let i = 0; i < 35; i++) {
-      await h.db.pendingOps.toCollection().modify((row) => {
-        if (row.status === "failed") return;
-        row.nextAttemptAt = 0;
-        row.status = "pending";
-      });
+    let finalStatus: string | undefined;
+    for (let attempt = 1; attempt <= 35 && finalStatus !== "failed"; attempt++) {
+      await h.db.pendingOps.toCollection().modify({ nextAttemptAt: 0 });
       await h.engine.processQueue();
-      await waitTicks(5);
-      const op = await h.db.pendingOps.toCollection().first();
-      finalStatus = op?.status ?? "missing";
-      if (finalStatus === "failed") break;
+      await vi.waitFor(async () => {
+        expect(mockMatrix.sendEncryptedText).toHaveBeenCalledTimes(attempt);
+        finalStatus = (await h.db.pendingOps.toCollection().first())?.status;
+        expect(finalStatus).not.toBe("syncing");
+      }, { interval: 5 });
     }
 
     expect(finalStatus).toBe("failed");

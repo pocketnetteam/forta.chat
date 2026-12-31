@@ -1,5 +1,5 @@
 import { matrixSenderId, storedEventSender } from "@/shared/lib/matrix/event-sender";
-import type { ChatDatabase, LocalMessage } from "./schema";
+import { mayHaveArrived, type ChatDatabase, type LocalMessage } from "./schema";
 import type { MessageRepository } from "./message-repository";
 import type { RoomRepository } from "./room-repository";
 import type { UserRepository } from "./user-repository";
@@ -838,33 +838,31 @@ export class EventWriter {
   }
 
   /** Discard an own message whose send failed («Отменить» on the failed
-   *  bubble). The server never saw it, so it is removed outright: no
-   *  redaction, no «Сообщение удалено» placeholder. Its queued send ops go
-   *  too, and a chat-list preview that still shows it rolls back to the
-   *  newest remaining message (a local send never sets lastMessageEventId,
-   *  so writeRedaction's rollback can't find it).
+   *  bubble): no «Сообщение удалено» placeholder, see discardUnsent.
    *  Returns false, touching nothing, unless the message is failed and local-only
    *  with no op mid-send. */
   async discardFailedMessage(clientId: string): Promise<boolean> {
-    return this.discardUnsent(clientId, ["failed"]);
+    const inFlight = await this.db.pendingOps.where("clientId").equals(clientId)
+      .filter((op) => op.status === "syncing").count();
+    return inFlight === 0 && this.discardUnsent(clientId, ["failed"], true);
   }
 
-  /** Delete an own message the server has not confirmed yet. Waiting or failed:
-   *  removed together with its send ops, so it never goes out. Already in
-   *  flight: hidden here, and with `forEveryone` marked so that SyncEngine
-   *  deletes it on the server once the event ID is known. Returns false when
-   *  `clientId` is not an unconfirmed message. */
+  /** Delete an own message the server has not confirmed yet, see discardUnsent.
+   *  Returns false when `clientId` is not such a message (any more). */
   async deleteUnsentMessage(clientId: string, forEveryone: boolean): Promise<boolean> {
-    if (await this.discardUnsent(clientId, ["failed", "pending", "syncing"])) return true;
-    const msg = await this.messageRepo.getByClientId(clientId);
-    if (!msg?.localId) return false;
-    await this.db.messages.update(msg.localId, { redactWhenConfirmed: forEveryone && !msg.eventId });
-    await this.writeRedaction({ redactedEventId: clientId, roomId: msg.roomId });
-    if (forEveryone && msg.eventId) return false; // confirmed meanwhile: the caller redacts by event ID
-    return true;
+    return this.discardUnsent(clientId, ["failed", "pending", "syncing", "cancelled"], forEveryone);
   }
 
-  private async discardUnsent(clientId: string, statuses: LocalMessage["status"][]): Promise<boolean> {
+  /** Take an own message without a server ID out of the chat and the outbox: it
+   *  is not sent (again). If the server may have it although no answer came, the
+   *  row stays, hidden, to recognise the echo: the bubble does not come back, and
+   *  SyncEngine deletes the event there (`forEveryone`). The chat-list preview
+   *  that still shows the message rolls back to the newest remaining one (a local
+   *  send never sets lastMessageEventId, so writeRedaction's rollback can't find
+   *  it). */
+  private async discardUnsent(
+    clientId: string, statuses: LocalMessage["status"][], forEveryone: boolean,
+  ): Promise<boolean> {
     let roomId: string | undefined;
     const discarded = await this.db.transaction(
       "rw",
@@ -873,10 +871,15 @@ export class EventWriter {
         const msg = await this.messageRepo.getByClientId(clientId);
         if (!msg || !statuses.includes(msg.status) || msg.eventId || msg.localId == null) return false;
         const ops = await this.db.pendingOps.where("clientId").equals(clientId).toArray();
-        if (ops.some((op) => op.status === "syncing")) return false;
 
         roomId = msg.roomId;
-        await this.db.messages.delete(msg.localId);
+        if (msg.redactWhenConfirmed || ops.some(mayHaveArrived)) {
+          await this.messageRepo.softDelete(clientId);
+          await this.messageRepo.markReplyDeleted(clientId);
+          await this.db.messages.update(msg.localId, { status: "failed", redactWhenConfirmed: forEveryone || undefined });
+        } else {
+          await this.db.messages.delete(msg.localId);
+        }
         await this.db.pendingOps.bulkDelete(ops.map((op) => op.id!));
 
         const room = await this.roomRepo.getRoom(msg.roomId);

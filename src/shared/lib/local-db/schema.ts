@@ -148,8 +148,8 @@ export interface LocalMessage {
   lastEditTs?: number;           // origin_server_ts of last applied edit (out-of-order guard)
   softDeleted: boolean;          // true = marked for deletion, pending sync
   deletedAt?: number;            // When soft-delete happened
-  /** Deleted for everyone while the send was already in flight: SyncEngine
-   *  deletes it on the server as soon as its event ID is known. */
+  /** Deleted for everyone when it may already have reached the server:
+   *  SyncEngine deletes it there as soon as the event ID is known. */
   redactWhenConfirmed?: boolean;
 
   /** Upload progress 0-100 (only during media upload) */
@@ -199,8 +199,8 @@ export interface PendingOperation {
   softWaitMs?: number;
   /** The part of softWaitMs spent on participant keys. */
   keyWaitMs?: number;
-  /** An attempt got far enough that the server may have the event, even if no
-   *  answer arrived. Missing on rows of older builds, see mayHaveArrived. */
+  /** The event was handed to the network at least once, see SyncEngine.handOver.
+   *  Missing on rows of older builds, see mayHaveArrived. */
   attempted?: boolean;
   clientId: string;              // Links to LocalMessage.clientId for dedup
   /**
@@ -209,6 +209,12 @@ export interface PendingOperation {
    * backoff scheduler so that a delayed op does not hold up the queue.
    */
   nextAttemptAt?: number;
+}
+
+/** Whether the server may already have the event of this op: a request can
+ *  arrive although its answer is lost. */
+export function mayHaveArrived(op: PendingOperation): boolean {
+  return op.attempted ?? (op.status === "syncing" || op.retries > 0 || !!op.softWaitMs);
 }
 
 /** Key-value store for sync metadata */

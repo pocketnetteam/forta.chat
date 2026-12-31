@@ -159,6 +159,10 @@ function isLocalOnlyPhantom(m: LocalMessage): boolean {
 }
 
 export class MessageRepository {
+  /** Set by SyncEngine. The server has a message that was deleted here before it
+   *  was confirmed (redactWhenConfirmed). Called inside the writing transaction. */
+  onLateEcho?: (clientId: string) => void;
+
   constructor(private db: ChatDatabase, private owner?: { address: string; getMatrixId: () => string | null }) {}
 
   private localSender(address: string): string | undefined {
@@ -353,6 +357,7 @@ export class MessageRepository {
         await this.db.messages.update(row.localId, { eventId: echo.eventId, senderMatrixId: echo.senderMatrixId });
       }
       if (row.status !== "synced" || row.localBlobUrl) await this.finishOwnEcho(row, eventId);
+      if (row.redactWhenConfirmed) this.onLateEcho?.(row.clientId);
       return true;
     });
   }
@@ -428,6 +433,7 @@ export class MessageRepository {
             ...repair,
           });
         }
+        if (existing.redactWhenConfirmed) this.onLateEcho?.(existing.clientId);
         return "updated";
       }
     }
@@ -517,6 +523,7 @@ export class MessageRepository {
             });
           }
         }
+        if (e.redactWhenConfirmed) this.onLateEcho?.(e.clientId);
       }
     }
 

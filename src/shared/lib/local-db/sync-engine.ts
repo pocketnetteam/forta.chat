@@ -1,5 +1,6 @@
+import Dexie from "dexie";
 import { buildEditContent } from "./edit-content";
-import type { ChatDatabase, PendingOperation, LocalMessage, LocalAttachment } from "./schema";
+import { mayHaveArrived, type ChatDatabase, type PendingOperation, type LocalMessage, type LocalAttachment } from "./schema";
 import type { MessageRepository } from "./message-repository";
 import type { RoomRepository } from "./room-repository";
 import { getMatrixClientService } from "@/entities/matrix";
@@ -127,12 +128,6 @@ const REPEATABLE_OPS: ReadonlySet<PendingOperation["type"]> = new Set([
   "delete_message",
   "remove_reaction",
 ]);
-
-/** Whether the server may already have the event of this op: a request can
- *  arrive although its answer is lost. */
-export function mayHaveArrived(op: PendingOperation): boolean {
-  return op.attempted ?? (op.retries > 0 || !!op.softWaitMs);
-}
 
 /** Why a failed op waits for the user's Retry, or null when it may go again on
  *  its own. An edit has no age limit: it offers no Retry, and the sender's chat
@@ -367,6 +362,12 @@ export class SyncEngine {
   ) {
     this.getRoomCrypto = getRoomCrypto;
     this.onChange = onChange;
+    messageRepo.onLateEcho = (clientId) => {
+      // Reported from inside the transaction that stores the echo.
+      Dexie.ignoreTransaction(() => this.redactLateArrival(clientId)).catch((e) => {
+        if (!this.disposed && !isDbClosedError(e)) console.warn("[SyncEngine] late echo not handled:", e);
+      });
+    };
     this.startWatchdog();
   }
 
@@ -480,7 +481,7 @@ export class SyncEngine {
       await this.db.pendingOps.update(op.id!, {
         status: "pending",
         retries: 0,
-        attempted: true, // rows of older builds do not say so themselves
+        attempted: mayHaveArrived(op),
       });
       // Only the op is claimed. The message remains pending, or a concurrent
       // /sync has already confirmed it. Never revert that acknowledgement.
@@ -671,6 +672,7 @@ export class SyncEngine {
         await this.db.pendingOps.update(op.id!, {
           status: "pending",
           nextAttemptAt: Date.now(),
+          attempted: mayHaveArrived(op),
         });
       } catch (e) {
         if (this.disposed || isDbClosedError(e)) return;
@@ -813,12 +815,7 @@ export class SyncEngine {
     // Deleted (or replaced by a newer edit) between the claim and now, or while
     // an earlier attempt was failing: do not send it.
     const startedAt = Date.now();
-    if (await this.canDropUnsent(op)) {
-      await this.db.pendingOps.delete(op.id!);
-      this.trace(op, "dropped, deleted or replaced", startedAt);
-      this.onChange?.(op.roomId);
-      return;
-    }
+    if (await this.dropIfObsolete(op, startedAt)) return;
 
     // Matrix-readiness gate (WEE-85): during the boot / re-init window the
     // client object isn't ready (`isReady()` false). Sending now would throw
@@ -836,7 +833,6 @@ export class SyncEngine {
         await this.db.pendingOps.update(op.id!, {
           status: "pending",
           nextAttemptAt: Date.now() + MATRIX_NOT_READY_RETRY_MS,
-          attempted: op.attempted,
         });
       } catch (e) {
         if (this.disposed || isDbClosedError(e)) return;
@@ -854,7 +850,7 @@ export class SyncEngine {
       // A late echo can arrive during backoff or while the app was closed.
       if (!(await this.finishConfirmedSend(op))) await this.executeOperation(op);
       if (this.disposed) return;
-      await this.redactIfDeletedMidSend(op);
+      await this.redactLateArrival(op.clientId);
       await this.db.pendingOps.delete(op.id!);
       this.loggedWaits.delete(op.roomId);
       this.trace(op, "done", startedAt);
@@ -864,7 +860,7 @@ export class SyncEngine {
 
       // A confirmed echo wins even over an SDK "still sending" result.
       if (await this.finishConfirmedSend(op)) {
-        await this.redactIfDeletedMidSend(op);
+        await this.redactLateArrival(op.clientId);
         await this.db.pendingOps.delete(op.id!);
         this.loggedWaits.delete(op.roomId);
         this.trace(op, "done, confirmed by /sync", startedAt);
@@ -872,6 +868,7 @@ export class SyncEngine {
         return;
       }
 
+      if (await this.dropIfObsolete(op, startedAt)) return;
       if (await this.waitWithoutAttempt(op, e)) return;
 
       try {
@@ -900,12 +897,7 @@ export class SyncEngine {
         // 413 / auth / quota: retrying the same bytes against the same
         // nginx limit only prolongs the upload spinner. Fail the op and
         // the bubble on the first hit.
-        const giveUp = isSpent || isNonRetryableUploadError(e);
-        if (giveUp && await this.isObsolete(op)) {
-          await this.db.pendingOps.delete(op.id!);
-          this.trace(op, "dropped, deleted or replaced", startedAt);
-          this.onChange?.(op.roomId);
-        } else if (giveUp) {
+        if (isSpent || isNonRetryableUploadError(e)) {
           console.error("[SyncEngine] op failed, giving up:", logCtx, e);
           this.trace(op, `gave up after ${retries} attempts (${errorKind(e)})`, startedAt);
           await this.db.pendingOps.update(op.id!, {
@@ -941,20 +933,31 @@ export class SyncEngine {
     }
   }
 
-  /** The user deleted the message for everyone while this op was already in
-   *  flight, so it could not be recalled. Now that the server ID is known,
-   *  delete it there too. */
-  private async redactIfDeletedMidSend(op: PendingOperation): Promise<void> {
-    if (!SEND_OPS.has(op.type) || !op.clientId) return;
-    const msg = await this.messageRepo.getByClientId(op.clientId);
-    if (!msg?.redactWhenConfirmed || !msg.eventId || !msg.localId) return;
-    await this.enqueue("delete_message", op.roomId, { eventId: msg.eventId });
-    await this.db.messages.update(msg.localId, { redactWhenConfirmed: undefined });
+  /** The user deleted a message for everyone that could not be recalled any
+   *  more. Its event ID is known now: delete it on the server too. */
+  private async redactLateArrival(clientId: string): Promise<void> {
+    if (!(await this.messageRepo.getByClientId(clientId))?.redactWhenConfirmed) return;
+    await this.db.transaction("rw", [this.db.messages, this.db.pendingOps], async () => {
+      const msg = await this.messageRepo.getByClientId(clientId);
+      if (!msg?.redactWhenConfirmed || !msg.eventId || !msg.localId) return;
+      console.info(`[SyncEngine] deleted here, but it arrived: room=${msg.roomId} event=${msg.eventId}`);
+      await this.enqueue("delete_message", msg.roomId, { eventId: msg.eventId });
+      await this.db.messages.update(msg.localId, { redactWhenConfirmed: undefined });
+    });
   }
 
-  /** An op nobody wants any more: its message was deleted, or the text of this
-   *  edit has been replaced since, here or on another device. */
+  private async dropIfObsolete(op: PendingOperation, startedAt: number): Promise<boolean> {
+    if (!(await this.isObsolete(op))) return false;
+    await this.db.pendingOps.delete(op.id!);
+    this.trace(op, "dropped, deleted or replaced", startedAt);
+    this.onChange?.(op.roomId);
+    return true;
+  }
+
+  /** An op nobody wants any more: it was taken back, its message was deleted, or
+   *  the text of this edit has been replaced since, here or on another device. */
   private async isObsolete(op: PendingOperation): Promise<boolean> {
+    if (!(await this.db.pendingOps.get(op.id!))) return true;
     if (SEND_OPS.has(op.type) && op.clientId) {
       return !!(await this.messageRepo.getByClientId(op.clientId))?.softDeleted;
     }
@@ -965,15 +968,6 @@ export class SyncEngine {
     if (!target) return false;
     return target.softDeleted || !!target.deleted
       || (target.content !== newContent && (target.lastEditTs ?? 0) > op.createdAt);
-  }
-
-  /** An obsolete op that may be dropped without telling the server. After an
-   *  attempt the event may have arrived without an answer; a message deleted for
-   *  everyone then goes on (same transaction ID) to learn the event ID to delete. */
-  private async canDropUnsent(op: PendingOperation): Promise<boolean> {
-    if (!(await this.isObsolete(op))) return false;
-    if (!mayHaveArrived(op)) return true;
-    return !(op.clientId && (await this.messageRepo.getByClientId(op.clientId))?.redactWhenConfirmed);
   }
 
   private newerEdit(op: PendingOperation): Promise<PendingOperation | undefined> {
@@ -1016,8 +1010,7 @@ export class SyncEngine {
     await this.db.pendingOps.update(op.id!, {
       status: "pending", nextAttemptAt: now + delay,
       softWaitMs: (op.softWaitMs ?? 0) + waited,
-      // Without the keys nothing has left the device.
-      ...(isKeyWait ? { keyWaitMs: (op.keyWaitMs ?? 0) + waited, attempted: op.attempted } : {}),
+      ...(isKeyWait ? { keyWaitMs: (op.keyWaitMs ?? 0) + waited } : {}),
     });
     this.logWait(op, reason, delay);
   }
@@ -1119,10 +1112,8 @@ export class SyncEngine {
       await this.db.pendingOps.update(head.id!, {
         status: "syncing",
         lastAttemptAt: claimedAt,
-        attempted: true,
+        attempted: mayHaveArrived(head),
       });
-      // `attempted` as it was before this claim: a release that sent nothing
-      // puts it back, and canDropUnsent asks about the attempts before.
       return { ...head, status: "syncing", lastAttemptAt: claimedAt };
     });
   }
@@ -1205,6 +1196,14 @@ export class SyncEngine {
     return prepared;
   }
 
+  /** The last step before an event leaves the device. Fetching keys or uploading
+   *  can take minutes, and until here the user may take the message back. From
+   *  here on the server may have it, whatever the answer says. */
+  private async handOver(op: PendingOperation): Promise<void> {
+    const isWanted = await this.db.pendingOps.where("id").equals(op.id!).modify({ attempted: true });
+    if (!isWanted) throw new Error("Taken back before it was sent");
+  }
+
   private async syncSendMessage(op: PendingOperation): Promise<void> {
     const payload = op.payload as {
       content: string;
@@ -1212,75 +1211,39 @@ export class SyncEngine {
       forwardedFrom?: { senderId: string; senderName?: string };
       noPreview?: boolean;
     };
-    const matrixService = getMatrixClientService();
     const roomCrypto = await this.prepareRoom(op.roomId);
-
-    let serverEventId: string;
-    if (roomCrypto?.canBeEncrypt()) {
-      // Bounded: a silently dead crypto worker must surface as a retryable
-      // failure, not an eternal "sending" spinner (see MESSAGE_ENCRYPT_TIMEOUT_MS).
-      const encrypted = await withTimeout(
-        roomCrypto.encryptEvent(payload.content),
-        MESSAGE_ENCRYPT_TIMEOUT_MS,
-        "Message encrypt",
-      );
-
-      // Add reply relation if present
-      if (payload.replyToEventId) {
-        (encrypted as Record<string, unknown>)["m.relates_to"] = {
-          "m.in_reply_to": { event_id: payload.replyToEventId },
-        };
-      }
-      // Add forward metadata
-      if (payload.forwardedFrom) {
-        (encrypted as Record<string, unknown>)["forwarded_from"] = {
-          sender_id: payload.forwardedFrom.senderId,
-          sender_name: payload.forwardedFrom.senderName,
-        };
-      }
-      // Signal that sender explicitly dismissed the preview
-      if (payload.noPreview) {
-        (encrypted as Record<string, unknown>).no_preview = true;
-      }
-
-      serverEventId = await withTimeout(
-        matrixService.sendEncryptedText(op.roomId, encrypted, op.clientId),
-        SEND_EVENT_TIMEOUT_MS,
-        "Send event",
-      );
-    } else {
-      // Defense in depth: refuse to leak plaintext into a private room.
-      // UI already blocks the compose via peerKeysOk, but a stale op in
-      // the queue (e.g. background retry after peer lost keys) must not
-      // silently downgrade. Public / "open channel" rooms fall through.
-      if (roomCrypto?.requiresEncryption()) {
-        throw new Error(`${ENCRYPTION_REQUIRED_NO_KEYS} — syncSendMessage`);
-      }
-
-      const content: Record<string, unknown> = {
-        msgtype: "m.text",
-        body: payload.content,
-      };
-      if (payload.replyToEventId) {
-        content["m.relates_to"] = {
-          "m.in_reply_to": { event_id: payload.replyToEventId },
-        };
-      }
-      if (payload.forwardedFrom) {
-        content["forwarded_from"] = {
-          sender_id: payload.forwardedFrom.senderId,
-          sender_name: payload.forwardedFrom.senderName,
-        };
-      }
-      if (payload.noPreview) {
-        content.no_preview = true;
-      }
-      serverEventId = await withTimeout(
-        matrixService.sendEncryptedText(op.roomId, content, op.clientId),
-        SEND_EVENT_TIMEOUT_MS,
-        "Send event",
-      );
+    const canEncrypt = !!roomCrypto?.canBeEncrypt();
+    // Defense in depth: refuse to leak plaintext into a private room.
+    // UI already blocks the compose via peerKeysOk, but a stale op in
+    // the queue (e.g. background retry after peer lost keys) must not
+    // silently downgrade. Public / "open channel" rooms fall through.
+    if (!canEncrypt && roomCrypto?.requiresEncryption()) {
+      throw new Error(`${ENCRYPTION_REQUIRED_NO_KEYS} — syncSendMessage`);
     }
+    await this.handOver(op);
+
+    // Bounded: a silently dead crypto worker must surface as a retryable
+    // failure, not an eternal "sending" spinner (see MESSAGE_ENCRYPT_TIMEOUT_MS).
+    const content: Record<string, unknown> = canEncrypt
+      ? { ...await withTimeout(roomCrypto!.encryptEvent(payload.content), MESSAGE_ENCRYPT_TIMEOUT_MS, "Message encrypt") }
+      : { msgtype: "m.text", body: payload.content };
+    if (payload.replyToEventId) {
+      content["m.relates_to"] = { "m.in_reply_to": { event_id: payload.replyToEventId } };
+    }
+    if (payload.forwardedFrom) {
+      content["forwarded_from"] = {
+        sender_id: payload.forwardedFrom.senderId,
+        sender_name: payload.forwardedFrom.senderName,
+      };
+    }
+    // Signal that sender explicitly dismissed the preview
+    if (payload.noPreview) content.no_preview = true;
+
+    const serverEventId = await withTimeout(
+      getMatrixClientService().sendEncryptedText(op.roomId, content, op.clientId),
+      SEND_EVENT_TIMEOUT_MS,
+      "Send event",
+    );
 
     // Update local message: pending → synced
     await this.messageRepo.confirmSent(op.clientId, serverEventId, op.roomId);
@@ -1371,6 +1334,7 @@ export class SyncEngine {
         };
       }
 
+      await this.handOver(op);
       const serverEventId = await withTimeout(
         matrixService.sendEncryptedText(op.roomId, content, op.clientId),
         SEND_EVENT_TIMEOUT_MS,
@@ -1589,6 +1553,7 @@ export class SyncEngine {
       body: text,
     }));
 
+    await this.handOver(op);
     await matrixService.sendPollStart(op.roomId, {
       "org.matrix.msc3381.poll.start": {
         kind: "org.matrix.msc3381.poll.disclosed",
@@ -1643,6 +1608,7 @@ export class SyncEngine {
         MESSAGE_ENCRYPT_TIMEOUT_MS,
         "Message encrypt",
       );
+      await this.handOver(op);
       serverEventId = await withTimeout(
         matrixService.sendEncryptedText(op.roomId, encrypted, op.clientId),
         SEND_EVENT_TIMEOUT_MS,
@@ -1654,6 +1620,7 @@ export class SyncEngine {
       if (roomCrypto?.requiresEncryption()) {
         throw new Error(`${ENCRYPTION_REQUIRED_NO_KEYS} — syncSendTransfer`);
       }
+      await this.handOver(op);
       serverEventId = await withTimeout(
         matrixService.sendText(op.roomId, transferBody, op.clientId),
         SEND_EVENT_TIMEOUT_MS,
@@ -1800,6 +1767,7 @@ export class SyncEngine {
     await this.db.pendingOps.where("status").equals("pending")
       .filter(op => op.retries > 0 || !!op.nextAttemptAt)
       .modify(op => {
+        op.attempted = mayHaveArrived(op); // the fields it falls back on are reset
         op.nextAttemptAt = 0;
         op.softWaitMs = op.keyWaitMs = 0;
         // Not for uploads, see isSpent in processClaimedOp.
@@ -1904,7 +1872,7 @@ export class SyncEngine {
           continue;
         }
         await this.db.pendingOps.update(op.id!, {
-          status: "pending", retries: 0, softWaitMs: 0, keyWaitMs: 0, attempted: true,
+          status: "pending", retries: 0, softWaitMs: 0, keyWaitMs: 0, attempted: mayHaveArrived(op),
           errorMessage: undefined, nextAttemptAt: 0,
           // Kept over automatic repeats: they end AUTO_RETRY_MAX_AGE_MS after the first failure.
           failedAt: isByUser ? undefined : op.failedAt,
@@ -1927,21 +1895,26 @@ export class SyncEngine {
   /**
    * Cancel an in-flight media upload by clientId. Aborts the signal so the
    * Matrix SDK tears down the XHR, then removes the pending op so the
-   * scheduler does not resume it after restart. The message row itself
-   * stays untouched — the caller (use-messages cancelMediaUpload) owns
-   * flipping status to "cancelled" / revoking the preview blob URL.
+   * scheduler does not resume it after restart. The caller (use-messages
+   * cancelMediaUpload) owns flipping status to "cancelled" / revoking the
+   * preview blob URL.
    */
   async cancelMediaUpload(clientId: string): Promise<void> {
     this.activeUploads.get(clientId)?.abort();
     this.activeUploads.delete(clientId);
-    // Narrow the delete to send_file ops. clientId is not unique across
-    // op types (a send_message op could share it), so a broad delete
-    // could clobber unrelated queued sends.
-    await this.db.pendingOps
-      .where("clientId")
-      .equals(clientId)
-      .filter((op) => op.type === "send_file")
-      .delete();
+    await this.db.transaction("rw", [this.db.messages, this.db.pendingOps], async () => {
+      // Narrow the delete to send_file ops. clientId is not unique across
+      // op types (a send_message op could share it), so a broad delete
+      // could clobber unrelated queued sends.
+      const ops = await this.db.pendingOps.where("clientId").equals(clientId)
+        .filter((op) => op.type === "send_file").toArray();
+      // The upload may be over and its event on the way, or there already.
+      if (ops.some(mayHaveArrived)) {
+        await this.db.messages.where("clientId").equals(clientId)
+          .filter(msg => !msg.eventId && !msg.softDeleted).modify({ redactWhenConfirmed: true });
+      }
+      await this.db.pendingOps.bulkDelete(ops.map(op => op.id!));
+    });
     this.kickScheduler(0);
   }
 

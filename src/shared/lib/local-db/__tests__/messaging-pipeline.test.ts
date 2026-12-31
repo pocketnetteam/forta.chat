@@ -239,6 +239,7 @@ describe("messaging pipeline — outbound send / encrypt / network", () => {
     await vi.waitFor(async () => {
       const op = await h.db.pendingOps.where("clientId").equals(local.clientId).first();
       expect(op?.status).toBe("syncing");
+      expect(mockMatrix.sendEncryptedText).toHaveBeenCalledOnce();
     });
 
     // /sync echo confirms delivery while the SDK call is still hanging.

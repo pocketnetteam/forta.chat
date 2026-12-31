@@ -4,7 +4,7 @@ import { MessageType } from "@/entities/chat/model/types";
 import { MISSING_ATTACHMENT_ERROR } from "../upload-error";
 import {
   createOutboundHarness, DEFAULT_ROOM_ID, DEFAULT_SENDER, deferred,
-  disposeSyncEngineHarness, kickOpDue, networkFault, seedRoom, sendTextViaQueue,
+  disposeSyncEngineHarness, kickOpDue, networkFault, pass, seedRoom, sendTextViaQueue,
   waitUntilMessageStatus, waitUntilOpGone, waitUntilOpStatus, type OutboundHarness,
 } from "./sync-engine-test-helpers";
 
@@ -151,7 +151,7 @@ describe("SyncEngine — interrupted voice sends", () => {
     const first = await voice();
     const next = await sendTextViaQueue(h, "next");
     for (let i = 0; i < 300; i++) {
-      await vi.advanceTimersByTimeAsync(500);
+      await pass(500, 500);
       if ((await h.messages.getByClientId(next.clientId))?.status === "synced") break;
     }
     expect((await h.messages.getByClientId(first.clientId))?.status).toBe("failed");
