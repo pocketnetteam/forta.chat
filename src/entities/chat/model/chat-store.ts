@@ -57,6 +57,7 @@ import { beginOpenTrace, openSpan } from "@/shared/lib/open-trace";
 import { perfMark, perfMeasure, perfCount } from "@/shared/lib/perf-markers";
 import { signalChatsInteractive } from "@/shared/lib/boot-signals";
 import { yieldToMain, yieldEveryN } from "@/shared/lib/yield-to-main";
+import { openChatFirst } from "@/shared/lib/open-chat-first";
 import { afterMessages, loadMessagesFirst } from "@/shared/lib/network/open-chat-line";
 import { runInBatches } from "@/shared/lib/run-in-batches";
 import { focusCryptoRoom, isCryptoWorkerSupported, pendingCryptoRequests } from "@/shared/lib/crypto-worker/bridge";
@@ -2389,7 +2390,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     const waiters = quietWaiters.splice(0);
     for (const run of waiters) run();
   };
-  const beginRoomOpenQuiet = () => {
+  const beginRoomOpenQuiet = (roomId: string) => {
     roomOpenQuietUntil = Date.now() + ROOM_OPEN_QUIET_MS;
     if (quietEndTimer) clearTimeout(quietEndTimer);
     quietEndTimer = setTimeout(() => {
@@ -2400,6 +2401,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       roomOpenQuietUntil = 0;
       releaseQuietWaiters();
     }, ROOM_OPEN_QUIET_MS);
+    // The SDK's reading of the saved account waits too, unless this chat is
+    // still to come from it.
+    if (hasSdkRoom(roomId)) openChatFirst(new Promise<void>((resolve) => { quietWaiters.push(resolve); }));
   };
   /** The opened room is on screen: background work may resume. */
   const endRoomOpenQuiet = () => {
@@ -4349,7 +4353,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     if (roomId !== previousRoomId) {
       traceRoomOpen(roomId);
       focusCryptoRoom(roomId);
-      if (roomId) beginRoomOpenQuiet();
+      if (roomId) beginRoomOpenQuiet(roomId);
       else endRoomOpenQuiet();
       // Pins of the room being entered — a Dexie read, no longer tied to the
       // history reload a cached open now skips.
@@ -7017,7 +7021,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       () => dbKit.messages.getOldestServerMessage(roomId, dbKit.eventWriter.getClearedAtTs(roomId)),
     ));
     if (!page) return page;
-    await ingestRawHistory(roomId, page.chunk);
+    const ingest = ingestRawHistory(roomId, page.chunk);
+    if (asked && roomId === activeRoomId.value) openChatFirst(ingest); // it fills the screen
+    await ingest;
     await dbKit.rooms.setPaginationToken(roomId, page.end ?? undefined, !!page.end);
     // Replies on screen whose quoted message came with this page (or is older).
     if (roomId === activeRoomId.value) {

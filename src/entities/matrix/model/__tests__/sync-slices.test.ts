@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import * as sdk from "matrix-js-sdk-bastyon/lib/browser-index.js";
 import type { ISyncResponse } from "matrix-js-sdk-bastyon/lib/sync-accumulator";
+import { afterOpenChat, openChatFirst } from "@/shared/lib/open-chat-first";
 import { ROOMS_PER_SLICE, sliceLargeSyncs, sliceSyncResponse } from "../sync-slices";
 
 const ME = "@me:hs.test";
@@ -144,6 +145,34 @@ describe("sliceLargeSyncs with the real SDK", () => {
     expect(seen.some((n) => n > 0 && n < JOINED + INVITED)).toBe(true);
     expect(client.getRooms()[0].roomId).toBe("!r59:hs.test");
     expect(loading).toEqual([true, false]);
+  });
+
+  it("goes on with the saved account once an opened chat has what it needs", async () => {
+    let finish!: () => void;
+    openChatFirst(new Promise<void>((resolve) => { finish = resolve; }));
+    const { client, prepared } = savedAccount({ sliced: true });
+    await client.startClient({ initialSyncLimit: 4 });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(client.getRooms()).toHaveLength(0);
+    finish();
+    await prepared;
+    expect(client.getRooms()).toHaveLength(JOINED + INVITED);
+  });
+
+  it("does not hold back what comes after hours offline: it may be for the opened chat", async () => {
+    let finish!: () => void;
+    let isOpening = true;
+    openChatFirst(new Promise<void>((resolve) => { finish = resolve; }));
+    void afterOpenChat().then(() => { isOpening = false; });
+    const handled: string[] = [];
+    const api = { processSyncResponse: async (_state: unknown, part: ISyncResponse) => { handled.push(...idsOf(part)); } };
+    const client = {} as { syncApi: typeof api };
+    sliceLargeSyncs(client as unknown as sdk.MatrixClient, () => {});
+    client.syncApi = api;
+    await api.processSyncResponse({ oldSyncToken: "s0", nextSyncToken: "s1" }, account());
+    expect(handled).toHaveLength(JOINED + INVITED);
+    expect(isOpening).toBe(true);
+    finish();
   });
 
   it("stops when the client is stopped, without calling the list complete first", async () => {

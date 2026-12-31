@@ -21,6 +21,7 @@ import { MessageType } from "./types";
 import { useAuthStore } from "@/entities/auth/model/stores";
 import { hexEncode } from "@/shared/lib/matrix/functions";
 import { withSendId } from "@/shared/lib/matrix/event-sender";
+import { afterOpenChat } from "@/shared/lib/open-chat-first";
 
 const ROOM = "!a:s";
 type Raw = Record<string, unknown>;
@@ -497,6 +498,56 @@ describe("a chat opened before the SDK has read it", () => {
     await expect(older).resolves.toBe(false);
     await new Promise((resolve) => setTimeout(resolve, 150));
     expect(fetchMessagesPage).not.toHaveBeenCalled();
+  });
+});
+
+describe("the rest of the saved account waits for the opened chat", () => {
+  beforeEach(() => afterOpenChat()); // of the tests before
+
+  const isWaiting = async () => {
+    let over = false;
+    void afterOpenChat().then(() => { over = true; });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return !over;
+  };
+
+  it("until that is on screen, and again while the messages that fill the screen are stored", async () => {
+    await db.messages.bulkAdd([storedRow("$n1", 1_000)]);
+    liveEvents = [text("$n1", 1_000)];
+    liveBackToken = "b0";
+    let arrive = () => {};
+    pages = {
+      b0: { chunk: [text("$h2", 500)], end: "b1", after: new Promise((resolve) => { arrive = resolve; }) },
+      b1: { chunk: [text("$h1", 400)], end: null },
+    };
+    const writeMessages = writer.writeMessages.bind(writer);
+    const writes: Array<() => void> = [];
+    vi.spyOn(writer, "writeMessages").mockImplementation(async (parsed) => {
+      await new Promise<void>((resolve) => { writes.push(resolve); });
+      return writeMessages(parsed);
+    });
+
+    store.setActiveRoom(ROOM);
+    expect(await isWaiting()).toBe(true);
+    await vi.waitFor(() => expect(fetchMessagesPage).toHaveBeenCalledWith(ROOM, "b0", 20));
+    store.endRoomOpenQuiet();
+    const older = store.prefetchNextBatch(ROOM);
+    expect(await isWaiting()).toBe(false); // the page is still on its way
+
+    arrive();
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    expect(await isWaiting()).toBe(true);
+    writes[0]();
+    await vi.waitFor(() => expect(writes).toHaveLength(2));
+    expect(await isWaiting()).toBe(false); // the page after it lies above the screen
+    writes[1]();
+    await older;
+  });
+
+  it("but not when the chat itself is still to come", async () => {
+    isInSdk = false;
+    store.setActiveRoom(ROOM);
+    expect(await isWaiting()).toBe(false);
   });
 });
 
