@@ -12,6 +12,7 @@ import { useBugReport } from "@/features/bug-report";
 import { tRaw } from "@/shared/lib/i18n";
 import { useToast } from "@/shared/lib/use-toast";
 import { useVideoStatePreservation } from "@/shared/lib/composables/use-video-state-preservation";
+import { useViewportSize } from "@/shared/lib/composables/use-viewport-size";
 import { formatVideoDuration, extractVideoFrameThumbnail } from "../model/video-thumbnail";
 import {
   videoPlaybackErrorFromMediaError,
@@ -33,7 +34,7 @@ import ReactionRow from "./ReactionRow.vue";
 import VoiceMessage from "./VoiceMessage.vue";
 import VideoCirclePlayer from "./VideoCirclePlayer.vue";
 import MediaDownloadProgress from "./MediaDownloadProgress.vue";
-import { ref, shallowRef, inject, onMounted, onBeforeUnmount } from "vue";
+import { ref, shallowRef, inject, onBeforeUnmount } from "vue";
 import { getMediaCache } from "@/shared/lib/media-cache";
 import { useLongPress, useSwipeGesture } from "@/shared/lib/gestures";
 import { useThemeStore } from "@/entities/theme";
@@ -43,11 +44,8 @@ import { getUserDisplayNameForUI } from "@/entities/chat";
 import { BLANK_VIDEO_POSTER } from "@/shared/lib/video-poster";
 
 // Responsive max image width: clamp to ~78% of viewport on small screens
-const viewportW = ref(typeof window !== "undefined" ? window.innerWidth : 800);
-const onResizeBubble = () => { viewportW.value = window.innerWidth; };
-onMounted(() => window.addEventListener("resize", onResizeBubble));
-onBeforeUnmount(() => window.removeEventListener("resize", onResizeBubble));
-const imageMaxW = computed(() => Math.min(420, Math.round(viewportW.value * 0.78)));
+const viewport = useViewportSize();
+const imageMaxW = computed(() => Math.min(420, Math.round(viewport.width * 0.78)));
 
 const { t } = useI18n();
 const openUserProfile = inject<((address: string) => void) | null>("openUserProfile", null);
@@ -324,7 +322,7 @@ const isVideoCardDark = computed(() =>
   !props.message.fileInfo?.caption && !props.message.replyTo && !props.message.forwardedFrom,
 );
 const videoBubbleStyle = computed(() => ({
-  width: computeVideoBubbleWidth(videoDimensions.value, viewportW.value >= MD_BREAKPOINT_PX),
+  width: computeVideoBubbleWidth(videoDimensions.value, viewport.width >= MD_BREAKPOINT_PX),
 }));
 // Tracks whether this component instance is still alive: the virtual scroller
 // recycles bubbles aggressively, so an in-flight `extractVideoFrameThumbnail`

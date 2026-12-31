@@ -28,8 +28,28 @@ function intlLocale(locale?: string): string | undefined {
   return isSupportedLocale(locale) ? locale : undefined;
 }
 
+const formatters = new Map<string, Intl.DateTimeFormat>();
+
+/**
+ * What toLocaleTimeString() and toLocaleDateString() say, with formatters that are
+ * kept: those two build a new one on every call, and the times of 50 messages
+ * cost as much as the rest of their bubbles. A formatter works in UTC and gets
+ * the local time as if it were UTC, so the phone may change its time zone.
+ */
+function formatLocal(date: Date, locale: string | undefined, options: Intl.DateTimeFormatOptions): string {
+  const local = date.getTime() - date.getTimezoneOffset() * 60_000;
+  if (Number.isNaN(local)) return String(date);
+  const key = JSON.stringify([locale, options]);
+  let formatter = formatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, { ...options, timeZone: "UTC" });
+    formatters.set(key, formatter);
+  }
+  return formatter.format(local);
+}
+
 export function formatTime(date: Date): string {
-  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return formatLocal(date, undefined, { hour: "2-digit", minute: "2-digit" });
 }
 
 export function formatDate(date: Date, locale?: string): string {
@@ -40,7 +60,7 @@ export function formatDate(date: Date, locale?: string): string {
   if (isSameDay(date, today)) return dateLabel("date.today", locale);
   if (isSameDay(date, yesterday)) return dateLabel("date.yesterday", locale);
 
-  return date.toLocaleDateString(intlLocale(locale), {
+  return formatLocal(date, intlLocale(locale), {
     day: "numeric",
     month: "short",
     year: date.getFullYear() !== today.getFullYear() ? "numeric" : undefined
@@ -75,11 +95,11 @@ export function formatRelativeTime(date: Date, locale?: string): string {
   // Within same week: day name
   const diffMs = now.getTime() - date.getTime();
   if (diffMs < 7 * 24 * 60 * 60 * 1000) {
-    return date.toLocaleDateString(intlLocale(locale), { weekday: "short" });
+    return formatLocal(date, intlLocale(locale), { weekday: "short" });
   }
 
   // Older: date
-  return date.toLocaleDateString(intlLocale(locale), {
+  return formatLocal(date, intlLocale(locale), {
     day: "numeric",
     month: "short",
     year: date.getFullYear() !== now.getFullYear() ? "numeric" : undefined,

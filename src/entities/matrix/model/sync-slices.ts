@@ -14,6 +14,8 @@
 import type { MatrixClient } from "matrix-js-sdk-bastyon/lib/browser-index.js";
 import type { ISyncResponse } from "matrix-js-sdk-bastyon/lib/sync-accumulator";
 import type { ISyncStateData } from "matrix-js-sdk-bastyon/lib/sync";
+import { afterOpenChat } from "@/shared/lib/open-chat-first";
+import { letOthersWork } from "@/shared/lib/yield-to-main";
 
 export const ROOMS_PER_SLICE = 5;
 /** Others wait this long at most, plus one slice: less than a frame. */
@@ -57,16 +59,6 @@ export function sliceSyncResponse(data: ISyncResponse): ISyncResponse[] {
   return slices as ISyncResponse[];
 }
 
-/** A turn for everybody else, database answers included. Not yieldToMain():
- *  scheduler.yield() comes back before them. */
-function letOthersWork(): Promise<void> {
-  return new Promise((resolve) => {
-    const { port1, port2 } = new MessageChannel();
-    port1.onmessage = () => { port1.close(); resolve(); };
-    port2.postMessage(null);
-  });
-}
-
 /**
  * Call before startClient(), which creates the SyncApi and starts it at once.
  *
@@ -89,6 +81,9 @@ export function sliceLargeSyncs(client: MatrixClient, onWholeAccount: (loading: 
         for (const [i, part] of slices.entries()) {
           if (performance.now() - turn > TURN_MS) {
             await letOthersWork();
+            // Not with what comes after hours offline: that may be the news of
+            // the opened chat itself.
+            if (!state.oldSyncToken) await afterOpenChat();
             // Signed out or replaced meanwhile. The SDK saves the whole answer
             // itself, so the next client misses nothing.
             if (current !== api) return;

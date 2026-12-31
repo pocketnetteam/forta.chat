@@ -43,6 +43,69 @@ export function needsSystemPreviewRepair(
     && update.lastMessageEventId === prev.lastMessageEventId;
 }
 
+/** A room as the last sync has it, for bulkSyncRooms. */
+export interface RoomSyncUpdate {
+  id: string;
+  name?: string;
+  avatar?: string;
+  isGroup?: boolean;
+  members?: string[];
+  membership?: "join" | "invite" | "leave";
+  topic?: string;
+  syncedAt?: number;
+  updatedAt?: number;
+  lastMessageTimestamp?: number;
+  // Cross-device unread reconciliation: server-reported unread count.
+  // If serverUnreadCount is 0 but local Dexie has >0, another device read them.
+  serverUnreadCount?: number;
+  // Full insert fields (only for genuinely new rooms)
+  unreadCount?: number;
+  hasMoreHistory?: boolean;
+  lastReadInboundTs?: number;
+  lastReadOutboundTs?: number;
+  lastMessagePreview?: string;
+  lastMessageSenderId?: string;
+  lastMessageType?: MessageType;
+  lastMessageEventId?: string;
+  lastMessageLocalStatus?: LocalMessageStatus;
+  lastMessageReaction?: LocalRoom["lastMessageReaction"];
+  lastMessageCallInfo?: LocalRoom["lastMessageCallInfo"];
+  lastMessageSystemMeta?: LocalRoom["lastMessageSystemMeta"];
+  isDeleted?: boolean;
+  deletedAt?: number | null;
+  deleteReason?: "left" | "kicked" | "banned" | "removed" | null;
+  historyVisibility?: string | null;
+}
+
+/** The room's date after `update`. It only moves forward, and never to a message
+ *  the user has cleared away. */
+function syncedMessageTimestamp(prev: LocalRoom, update: RoomSyncUpdate): number {
+  const stored = prev.lastMessageTimestamp ?? 0;
+  const ts = update.lastMessageTimestamp ?? 0;
+  return prev.clearedAtTs && ts <= prev.clearedAtTs ? stored : Math.max(stored, ts);
+}
+
+/** What `update` changes in the stored row. Nothing for most rooms: the chat
+ *  list asks this first, or it would store thousands of them again. */
+export function roomSyncChanges(prev: LocalRoom, update: RoomSyncUpdate): string[] {
+  const changes: string[] = [];
+  const check = (what: string, isChanged: boolean) => { if (isChanged) changes.push(what); };
+  check("name", update.name !== undefined && update.name !== prev.name);
+  check("avatar", update.avatar !== undefined && update.avatar !== prev.avatar);
+  check("membership", update.membership !== undefined && update.membership !== prev.membership);
+  check("topic", update.topic !== undefined && update.topic !== (prev.topic ?? ""));
+  check("visibility", update.historyVisibility !== undefined && update.historyVisibility !== (prev.historyVisibility ?? null));
+  check("date", syncedMessageTimestamp(prev, update) > (prev.lastMessageTimestamp ?? 0)
+    || (update.updatedAt ?? 0) > (prev.updatedAt ?? 0));
+  // The server's count is the truth: EventWriter does not touch unreadCount.
+  check("unread", update.serverUnreadCount !== undefined && update.serverUnreadCount !== (prev.unreadCount ?? 0));
+  check("preview", needsSystemPreviewRepair(prev, update));
+  check("deleted", !!prev.isDeleted);
+  return changes;
+}
+
+const ROOMS_PER_READ = 500;
+
 /** A change of one row, made from the row as it is then. Nothing = no change. */
 type RoomPatch = (room: LocalRoom) => Partial<LocalRoom> | undefined;
 interface PatchBatch {
@@ -146,13 +209,21 @@ export class RoomRepository {
   }
 
   /** Get all active rooms (joined + invited, non-tombstoned). Returns UNSORTED.
-   *  Caller (chat-store) is responsible for sorting. */
+   *  Caller (chat-store) is responsible for sorting.
+   *
+   *  Whole pages, sorted out here: a query with several values or a filter gets
+   *  its rows one by one, each as a task of its own. Thousands of them ran beside
+   *  the start of a large account for seconds, and until the last one no other
+   *  transaction got its turn — no stored message could be read. */
   async getAllRooms(): Promise<LocalRoom[]> {
-    const rooms = await this.db.rooms
-      .where("membership")
-      .anyOf(["join", "invite"])
-      .and(r => !r.isDeleted)
-      .toArray();
+    const rooms = await this.db.transaction("r", this.db.rooms, async () => {
+      const all: LocalRoom[] = [];
+      for (let page: LocalRoom[], last = ""; ; last = page[page.length - 1].id) {
+        page = await this.db.rooms.where("id").above(last).limit(ROOMS_PER_READ).toArray();
+        all.push(...page.filter((r) => (r.membership === "join" || r.membership === "invite") && !r.isDeleted));
+        if (page.length < ROOMS_PER_READ) return all;
+      }
+    });
     return this.healUpdatedAt(rooms);
   }
 
@@ -182,40 +253,7 @@ export class RoomRepository {
    *  - Tombstoned rooms: revive + update metadata
    *  - New rooms: full insert with initial state
    *  One transaction = one liveQuery notification (instead of N). */
-  async bulkSyncRooms(
-    roomUpdates: Array<{
-      id: string;
-      name?: string;
-      avatar?: string;
-      isGroup?: boolean;
-      members?: string[];
-      membership?: "join" | "invite" | "leave";
-      topic?: string;
-      syncedAt?: number;
-      updatedAt?: number;
-      lastMessageTimestamp?: number;
-      // Cross-device unread reconciliation: server-reported unread count.
-      // If serverUnreadCount is 0 but local Dexie has >0, another device read them.
-      serverUnreadCount?: number;
-      // Full insert fields (only for genuinely new rooms)
-      unreadCount?: number;
-      hasMoreHistory?: boolean;
-      lastReadInboundTs?: number;
-      lastReadOutboundTs?: number;
-      lastMessagePreview?: string;
-      lastMessageSenderId?: string;
-      lastMessageType?: MessageType;
-      lastMessageEventId?: string;
-      lastMessageLocalStatus?: LocalMessageStatus;
-      lastMessageReaction?: LocalRoom["lastMessageReaction"];
-      lastMessageCallInfo?: LocalRoom["lastMessageCallInfo"];
-      lastMessageSystemMeta?: LocalRoom["lastMessageSystemMeta"];
-      isDeleted?: boolean;
-      deletedAt?: number | null;
-      deleteReason?: "left" | "kicked" | "banned" | "removed" | null;
-      historyVisibility?: string | null;
-    }>,
-  ): Promise<void> {
+  async bulkSyncRooms(roomUpdates: RoomSyncUpdate[]): Promise<void> {
     if (roomUpdates.length === 0) return;
 
     this.closeBatch();
@@ -234,23 +272,8 @@ export class RoomRepository {
 
         if (prev) {
           // ── Existing room: skip if nothing display-relevant changed ──
-          const tsAdvanced = (update.lastMessageTimestamp ?? 0) > (prev.lastMessageTimestamp ?? 0)
-            || (update.updatedAt ?? 0) > (prev.updatedAt ?? 0);
-          const metaChanged = (update.name !== undefined && update.name !== prev.name)
-            || (update.avatar !== undefined && update.avatar !== prev.avatar)
-            || (update.membership !== undefined && update.membership !== prev.membership)
-            || (update.topic !== undefined && update.topic !== prev.topic)
-            || (update.historyVisibility !== undefined && update.historyVisibility !== (prev.historyVisibility ?? null));
-          // Unread reconciliation: Matrix SDK is the single source of truth.
-          // EventWriter does NOT touch unreadCount — so serverUnreadCount is always authoritative.
-          const unreadChanged = update.serverUnreadCount !== undefined
-            && (prev.unreadCount ?? 0) !== update.serverUnreadCount;
-          const needsRevive = prev.isDeleted;
-          const needsSystemRepair = needsSystemPreviewRepair(prev, update);
-
-          if (!tsAdvanced && !metaChanged && !unreadChanged && !needsRevive && !needsSystemRepair) {
-            continue; // Skip unchanged room — avoid unnecessary Dexie write
-          }
+          const changes = roomSyncChanges(prev, update);
+          if (changes.length === 0) continue;
 
           // ── Update metadata ──
           const patched: LocalRoom = { ...prev };
@@ -269,17 +292,10 @@ export class RoomRepository {
             patched.updatedAt = Math.max(prev.updatedAt ?? 0, update.updatedAt);
           }
           if (update.lastMessageTimestamp !== undefined) {
-            // Clear-history guard: never restore a timestamp that predates the clear marker
-            const effectiveTs = prev.clearedAtTs && update.lastMessageTimestamp <= prev.clearedAtTs
-              ? prev.lastMessageTimestamp ?? 0
-              : update.lastMessageTimestamp;
-            patched.lastMessageTimestamp = Math.max(
-              prev.lastMessageTimestamp ?? 0,
-              effectiveTs,
-            );
+            patched.lastMessageTimestamp = syncedMessageTimestamp(prev, update);
           }
 
-          if (needsSystemRepair) {
+          if (changes.includes("preview")) {
             patched.lastMessageSystemMeta = update.lastMessageSystemMeta;
             if (!prev.lastMessageCallInfo && update.lastMessageCallInfo) {
               patched.lastMessageCallInfo = update.lastMessageCallInfo;
@@ -287,7 +303,7 @@ export class RoomRepository {
           }
 
           // Revive tombstoned rooms
-          if (needsRevive) {
+          if (prev.isDeleted) {
             patched.isDeleted = false;
             patched.deletedAt = null;
             patched.deleteReason = null;
@@ -295,7 +311,7 @@ export class RoomRepository {
 
           // Matrix SDK is the single source of truth for unread counts.
           // Always overwrite local count with server value.
-          if (unreadChanged) {
+          if (changes.includes("unread")) {
             patched.unreadCount = update.serverUnreadCount!;
             // When server says 0, advance watermark so local state stays consistent
             if (update.serverUnreadCount === 0) {
@@ -583,6 +599,22 @@ export class RoomRepository {
         gapBeforeTs: earliest(room.gapBeforeTs, bounds.beforeTs),
         gapAnchorTs: earliest(room.gapAnchorTs, bounds.anchorTs),
       };
+    });
+  }
+
+  /** Mark a hole unless one is marked: that may be a newer one, of a sync that
+   *  came meanwhile. Returns false when nothing was marked. */
+  async markFirstGap(
+    roomId: string,
+    gapToken: string,
+    bounds: { beforeTs: number; anchorTs: number | undefined },
+  ): Promise<boolean> {
+    this.closeBatch();
+    return this.db.transaction("rw", this.db.rooms, async () => {
+      const room = await this.db.rooms.get(roomId);
+      if (!room || room.gapToken) return false;
+      await this.db.rooms.update(roomId, { gapToken, gapBeforeTs: bounds.beforeTs, gapAnchorTs: bounds.anchorTs });
+      return true;
     });
   }
 

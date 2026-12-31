@@ -6,6 +6,7 @@ import {
   releaseSyncStoreWorker,
   trackSyncStoreWorker,
 } from "./sync-store-worker";
+import { ROOMS_PER_PART, splitReply } from "./sync-store-parts";
 
 type Reply = { command: string; seq: number };
 
@@ -193,16 +194,46 @@ describe("GuardedStoreWorker", () => {
 
   const flushReplies = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
 
-  it("passes commands and replies through", () => {
+  it("passes commands and replies through", async () => {
     guarded.postMessage({ command: "getSavedSync", seq: 0 });
     raw.reply({ command: "cmd_success", seq: 0 });
     expect(raw.posted).toEqual([{ command: "getSavedSync", seq: 0 }]);
-    expect(replies).toEqual([{ command: "cmd_success", seq: 0 }]);
+    await vi.waitFor(() => expect(replies).toEqual([{ command: "cmd_success", seq: 0 }]));
+  });
+
+  it("unpacks a large saved account part by part and hands it over as one reply", async () => {
+    const join: Record<string, unknown> = {};
+    for (let i = 0; i < 2 * ROOMS_PER_PART; i++) join[`!${i}:s`] = { i };
+    const saved = { command: "cmd_success", seq: 0, result: { nextBatch: "s1", roomsData: { join, invite: {}, leave: {} } } };
+
+    const read: number[] = [];
+    guarded.postMessage({ command: "getSavedSync", seq: 0 });
+    for (const [i, message] of splitReply(saved).entries()) {
+      raw.onmessage?.({ get data() { if (!read.includes(i)) read.push(i); return message; } } as unknown as MessageEvent);
+    }
+    expect(read).toEqual([]); // reading is what takes the time
+    const readAtTurn: number[] = [];
+    while (replies.length === 0) {
+      await new Promise((resolve) => setImmediate(resolve));
+      readAtTurn.push(read.length);
+    }
+    expect(readAtTurn).toContain(1); // somebody else had a turn after the first
+    expect(replies).toEqual([saved]);
+  });
+
+  it("goes on after a reply that could not be handled", async () => {
+    guarded.onmessage = () => { throw new Error("SDK"); };
+    raw.reply({ command: "cmd_success", seq: 0 });
+    await vi.waitFor(() => expect(console.error).toHaveBeenCalled());
+    guarded.onmessage = (e) => replies.push(e.data as Reply);
+    raw.reply({ command: "cmd_success", seq: 1 });
+    await vi.waitFor(() => expect(replies).toHaveLength(1));
   });
 
   it("fails pending and later commands when the worker dies, so the SDK store degrades instead of hanging", async () => {
     guarded.postMessage({ command: "setSyncData", seq: 0 });
     guarded.postMessage({ command: "syncToDatabase", seq: 1 });
+    raw.reply({ command: "cmd_success", seq: 0 }); // not read yet, fails with the rest
     raw.fail("out of memory");
     guarded.postMessage({ command: "clearDatabase", seq: 2 });
     await flushReplies();
@@ -218,14 +249,14 @@ describe("GuardedStoreWorker", () => {
     expect(raw.posted).toHaveLength(2);
   });
 
-  it("terminate() waits for an in-flight save before stopping the worker", () => {
+  it("terminate() waits for an in-flight save before stopping the worker", async () => {
     guarded.postMessage({ command: "syncToDatabase", seq: 0 });
     guarded.terminate();
     expect(raw.terminate).not.toHaveBeenCalled();
 
     raw.reply({ command: "cmd_success", seq: 0 });
+    await vi.waitFor(() => expect(raw.terminate).toHaveBeenCalledTimes(1));
     expect(replies).toHaveLength(1);
-    expect(raw.terminate).toHaveBeenCalledTimes(1);
   });
 
   it("terminate() gives up waiting after the drain timeout", () => {

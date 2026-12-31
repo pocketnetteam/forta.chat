@@ -34,7 +34,7 @@ const VoiceMessage = (await import("../VoiceMessage.vue")).default;
 const VideoCirclePlayer = (await import("../VideoCirclePlayer.vue")).default;
 
 /** Every observer of the page, with the distance at which it reports. */
-let observers: { margin: string; report: (isIntersecting: boolean) => void }[] = [];
+let observers: { margin: string; report: (...isIntersecting: boolean[]) => void }[] = [];
 const bubble = (over: Partial<Message> = {}) => ({
   id: "$v", _key: "v", roomId: "!a:s", senderId: "peer", content: "", timestamp: 1, status: "sent",
   fileInfo: { name: "v.ogg", type: "audio/ogg", size: 10, url: "mxc://s/v", duration: 3 }, ...over,
@@ -46,7 +46,10 @@ beforeEach(() => {
   seedLocalUrl.mockClear();
   vi.stubGlobal("IntersectionObserver", class {
     constructor(callback: (entries: { isIntersecting: boolean }[]) => void, options: { rootMargin?: string } = {}) {
-      observers.push({ margin: options.rootMargin ?? "0px", report: (isIntersecting) => callback([{ isIntersecting }]) });
+      observers.push({
+        margin: options.rootMargin ?? "0px",
+        report: (...states) => callback(states.map((isIntersecting) => ({ isIntersecting }))),
+      });
     }
     observe() {}
     disconnect() {}
@@ -69,9 +72,20 @@ describe.each([["voice", VoiceMessage], ["video circle", VideoCirclePlayer]])("a
   });
 });
 
+it("a video circle goes by the last of several changes reported at once", async () => {
+  const wrapper = mount(VideoCirclePlayer, { props: { message: bubble(), isOwn: false } });
+  const video = wrapper.find("video");
+  const play = vi.spyOn(video.element, "play").mockResolvedValue();
+  await video.trigger("canplay");
+  observers.find((o) => o.margin === "0px")!.report(false, true);
+  expect(play).toHaveBeenCalledOnce();
+  wrapper.unmount();
+});
+
 it("a voice being sent plays from its local file and is not downloaded", async () => {
   const message = bubble({ status: "sending", fileInfo: { name: "v.ogg", type: "audio/ogg", size: 10, url: "blob:local" } } as Partial<Message>);
   const wrapper = mount(VoiceMessage, { props: { message, isOwn: true } });
+  await wrapper.vm.$nextTick();
   observers.find((o) => o.margin === "400px")!.report(true);
   await wrapper.vm.$nextTick();
   expect(seedLocalUrl).toHaveBeenCalledWith("v", "blob:local");

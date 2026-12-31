@@ -62,7 +62,15 @@ describe("[open] lines", () => {
     await store;
     vi.advanceTimersByTime(OPEN_TRACE_TAIL_MS);
     expect(lines).toHaveLength(2);
-    expect(lines[1]).toBe("[open] !a:s 5000 ms after the tap, 4 messages | store 0+90");
+    expect(lines[1]).toBe("[open] !a:s last step done after 90 ms, 4 messages | store 0+90");
+  });
+
+  it("names a wait that has not ended when the second line is written", async () => {
+    beginOpenTrace(ROOM);
+    openShown(ROOM, () => 4);
+    void openSpan(ROOM, "page", wait(20_000, undefined));
+    vi.advanceTimersByTime(OPEN_TRACE_TAIL_MS);
+    expect(lines[1]).toBe("[open] !a:s last step done after 0 ms, 4 messages | page 0+?");
   });
 
   it("leaves other rooms out, and a wait that ends after the user moved on", async () => {
@@ -75,7 +83,7 @@ describe("[open] lines", () => {
     await old;
     openShown("!c:s", () => 1);
     expect(lines).toEqual([
-      "[open] !a:s left after 0 ms, no messages shown; tapWait=0",
+      "[open] !a:s left after 0 ms, no messages shown; tapWait=0 | page 0+?",
       "[open] !c:s shown after 500 ms, 1 messages; tapWait=0",
     ]);
   });

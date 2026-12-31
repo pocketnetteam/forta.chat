@@ -1694,12 +1694,12 @@ export class MatrixClientService {
   }
 
   /** One page of a room's history, newest first, backwards from `fromToken`
-   *  (plan 2026-09-28, stage 3). Unlike scrollback it does not grow the
-   *  SDK's in-memory timeline. Throws on network errors; `end: null` means
-   *  the start of the room. */
+   *  (null: from the newest message; plan 2026-09-28, stage 3). Unlike
+   *  scrollback it does not grow the SDK's in-memory timeline. Throws on network
+   *  errors; `end: null` means the start of the room. */
   async fetchMessagesPage(
     roomId: string,
-    fromToken: string,
+    fromToken: string | null,
     limit: number,
   ): Promise<{ chunk: Record<string, unknown>[]; end: string | null }> {
     if (!this.client) throw new Error("Client not initialized");

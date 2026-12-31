@@ -18,7 +18,7 @@ const matrix = vi.hoisted(() => ({
   isReady: () => matrix.ready,
   sendReaction: vi.fn<(room: string, id: string, emoji: string) => Promise<string>>(),
   redactEvent: vi.fn<(room: string, id: string) => Promise<void>>(),
-  getRoom: () => null, getUserId: () => "@me:s", getRooms: () => [], getRoomAccountData: () => null,
+  getRoom: () => null, getUserId: () => "@me:s", getSyncState: () => "SYNCING", getRooms: () => [], getRoomAccountData: () => null,
   getIgnoredMatrixUserIds: () => [], matrixId: (id: string) => id, isMe: () => false,
 }));
 const toast = vi.hoisted(() => vi.fn());

@@ -12,6 +12,7 @@ let sdkRoom: unknown = null;
 const mockMatrixService = {
   getUserId: vi.fn(() => "@me:server"),
   getRoom: vi.fn(() => sdkRoom),
+  getSyncState: () => "SYNCING",
   isReady: vi.fn(() => false),
   getRoomAccountData: vi.fn(() => undefined),
   sendReadReceipt: vi.fn(async () => true),
@@ -86,6 +87,7 @@ function makeKit(rooms: unknown[]) {
       bulkSyncRooms: vi.fn(async () => {}),
       getRoom: vi.fn(async () => undefined),
       updateOutboundWatermark: vi.fn(async () => {}),
+      markAsRead: vi.fn(async () => true),
     },
     messages: {
       getMessages: vi.fn(async () => []),
@@ -283,6 +285,20 @@ describe("active room recovers once the SDK materializes it", () => {
     await waitFor(() => store.peerKeysStatus.get(ROOM_ID) === "available");
   }, 20_000);
 
+  it("tells the server that the chat was read once the SDK knows the chat", async () => {
+    await waitFor(() => store.sortedRooms.length === 1);
+    mockMatrixService.sendReadReceipt.mockClear();
+    store.setActiveRoom(ROOM_ID);
+    await store.advanceInboundWatermark(ROOM_ID, 1_000);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(mockMatrixService.sendReadReceipt).not.toHaveBeenCalled();
+
+    const event = { getId: () => "$e1", getTs: () => 1_000 };
+    sdkRoom = { ...makeSdkRoom(), getLiveTimeline: () => ({ getEvents: () => [event] }) };
+    await waitFor(() => mockMatrixService.sendReadReceipt.mock.calls.length > 0);
+    expect(mockMatrixService.sendReadReceipt).toHaveBeenCalledExactlyOnceWith(event);
+  }, 20_000);
+
   it("does not replay for a room the user already left", async () => {
     await waitFor(() => store.sortedRooms.length === 1);
 
@@ -290,21 +306,20 @@ describe("active room recovers once the SDK materializes it", () => {
     store.setActiveRoom(null);
 
     sdkRoom = makeSdkRoom();
-    // Past the watcher's 4s head start plus a poll tick, so a watcher that
-    // ignored the room switch would have fired by now.
-    await new Promise((r) => setTimeout(r, 6_000));
+    // Several polls: a watcher that ignored the room switch would have fired by now.
+    await new Promise((r) => setTimeout(r, 500));
 
     expect(pcrypto.addRoom).not.toHaveBeenCalled();
-  }, 20_000);
+  });
 
   it("does not start a watcher when the room is already in the SDK", async () => {
     await waitFor(() => store.sortedRooms.length === 1);
     sdkRoom = makeSdkRoom();
 
     store.setActiveRoom(ROOM_ID);
-    await new Promise((r) => setTimeout(r, 6_000));
+    await new Promise((r) => setTimeout(r, 500));
 
     // The normal open path owns this case; the watcher must stay out of it.
     expect(pcrypto.addRoom).not.toHaveBeenCalled();
-  }, 20_000);
+  });
 });

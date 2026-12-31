@@ -46,6 +46,7 @@ import { registerDeepLinkHandlers } from "@/app/providers/initializers/deep-link
 import { setNotificationClickHandler } from "@/shared/lib/notifications/web-notifier";
 import { JOIN_ROOM_REQUEST_EVENT } from "@/shared/lib/join-room-request";
 import { OPEN_LINK_EVENT } from "@/shared/lib/open-link-request";
+import { openWhenListed } from "./model/open-when-listed";
 import { AppPages, AppRoutes, EAppProviders } from "./providers";
 
 const { t } = useI18n();
@@ -204,21 +205,7 @@ const processPushOpenRoom = (roomId: string) => {
     }
   };
 
-  // Wait for rooms to load before navigating (on cold-start, sync may not have finished)
-  if (chatStore.roomsInitialized) {
-    navigateToChat();
-  } else {
-    const unwatch = watch(
-      () => chatStore.roomsInitialized,
-      (ready) => {
-        if (ready) {
-          unwatch();
-          navigateToChat();
-        }
-      },
-      { immediate: true },
-    );
-  }
+  openWhenListed(chatStore, roomId, navigateToChat);
 };
 
 const processPendingPushRoom = () => {

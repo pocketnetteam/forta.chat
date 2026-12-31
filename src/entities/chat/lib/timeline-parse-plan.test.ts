@@ -6,6 +6,7 @@ import {
   needsReparse,
   newestFirst,
   pageEventIds,
+  readableBeforeSync,
   selectEventIdsToParse,
 } from "./timeline-parse-plan";
 
@@ -26,6 +27,28 @@ describe("newestFirst", () => {
 
   it("keeps ids the timeline does not list", () => {
     expect(newestFirst(raws, new Set(["$x", "$6", "$7"]), 2)[1]).toEqual(new Set(["$x"]));
+  });
+});
+
+describe("readableBeforeSync", () => {
+  const message = (id: string, content: Record<string, unknown> = {}) =>
+    ({ type: "m.room.message", content: { msgtype: "m.encrypted", ...content }, event_id: id });
+  const joined = (id: string) => ({ type: "m.room.member", content: {}, state_key: "x", event_id: id });
+  const readable = (events: Record<string, unknown>[]) =>
+    readableBeforeSync(events, (e) => (e.content as { hash?: string }).hash === "known").map((e) => e.event_id);
+
+  it("ends in a private chat before the first message after a change of its members", () => {
+    expect(readable([message("$5"), message("$4"), joined("$3"), message("$2"), message("$1")])).toEqual(["$3", "$2", "$1"]);
+  });
+
+  it("ends in a group before the first message whose key is not there yet", () => {
+    const known = { hash: "known" };
+    expect(readable([message("$5", known), message("$4", { hash: "new" }), message("$3", known), joined("$2"), message("$1", known)]))
+      .toEqual(["$3", "$2", "$1"]);
+  });
+
+  it("is everything where nothing is encrypted", () => {
+    expect(readable([message("$3", { msgtype: "m.text" }), joined("$2"), message("$1", { msgtype: "m.image" })])).toEqual(["$3", "$2", "$1"]);
   });
 });
 

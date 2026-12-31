@@ -14,6 +14,7 @@ import { dedupeCallEvents, isGhostMessage, planCallRecordDeletion, timelineAncho
 import { useFileDownload } from "../model/use-file-download";
 import { useScrollToMessage, toMessage } from "../model/use-scroll-to-message";
 import { useHistoryPagination } from "../model/use-history-pagination";
+import { useFirstPicture } from "../model/use-first-picture";
 import { isCacheLikelyStale, type RoomOpenBranch } from "../model/room-open-plan";
 import { runRoomOpenLoad, ROOM_OPEN_BANNER_BUDGET_MS, type RoomOpenLoadResult } from "../model/room-open-load";
 import { createRoomOpenTrace } from "../model/room-open-trace";
@@ -460,6 +461,8 @@ const reversedItems = computed<VirtualItem[]>(() => virtualItems.value.slice().r
  *  Cached so per-frame scroll handlers don't repeat the linear scan. */
 const bannerIdx = computed(() => reversedItems.value.findIndex(item => item.type === "unread-banner"));
 
+const { drawnRows, isFirstPicture, startFirstPicture } = useFirstPicture(reversedItems, bannerIdx);
+
 /** Get the actual scroll container element from the scroller component. */
 const getScrollContainer = (): HTMLElement | null => {
   return scrollerRef.value?.getContainerEl?.() ?? listRef.value ?? null;
@@ -512,17 +515,19 @@ const { scrollToMessage, scrollTarget } = useScrollToMessage(
 );
 
 // A jump requested from outside the chat (voice mini-player): run it once the
-// target chat is open and its first page has settled.
+// target chat is open and its first page has settled. "post": the scroller can
+// only go to a row it has.
 watch(
-  [pendingScroll, settled, switching, () => chatStore.activeRoomId],
+  [pendingScroll, settled, switching, isFirstPicture, () => chatStore.activeRoomId],
   () => {
-    // `settled` may still describe the previous room right after a switch.
-    if (!settled.value || switching.value) return;
+    // `settled` may still describe the previous room right after a switch, and
+    // the first picture lacks the older rows.
+    if (!settled.value || switching.value || isFirstPicture.value) return;
     if (chatStore.activeMessages[0]?.roomId !== chatStore.activeRoomId) return;
     const messageId = takePendingScroll(chatStore.activeRoomId);
     if (messageId) void scrollToMessage(messageId);
   },
-  { immediate: true },
+  { immediate: true, flush: "post" },
 );
 
 const handleReturnToLatest = async () => {
@@ -738,6 +743,7 @@ const openRoom = async (roomId: string | null) => {
   if (roomId !== lastRoomIdSeen) {
     roomOpenedAt = performance.now();
     lastRoomIdSeen = roomId;
+    startFirstPicture();
   }
   readTracker.stopTracking();
 
@@ -834,7 +840,11 @@ const openRoom = async (roomId: string | null) => {
       // on login / after logout).
       hasClearedHistory: () => isChatDbReady() && !!getChatDb().eventWriter.getClearedAtTs(roomId),
       waitForFirstEmission: (ms) => waitForFirstEmission(roomId, ms),
-      loadFromMemory: () => chatStore.loadRoomMessages(roomId, { scrollback: false }),
+      loadFromMemory: async () => {
+        // Just after a start the SDK may not have read this chat yet.
+        await chatStore.waitForSdkRoom(roomId);
+        return chatStore.loadRoomMessages(roomId, { scrollback: false });
+      },
       needsOlder: () => isBannerMissing(),
       loadOlder: () => Promise.race([
         chatStore.prefetchNextBatch(roomId),
@@ -1444,7 +1454,7 @@ defineExpose({ scrollToMessage, setSearchQuery });
     <!-- Virtualized Messages (custom inverted scroller — column-reverse eliminates prepend scroll jumps) -->
     <ChatVirtualScroller
       ref="scrollerRef"
-      :items="reversedItems"
+      :items="drawnRows"
       class="h-full overscroll-contain px-4 py-3"
       :style="{ opacity: settled ? 1 : 0, transition: settled ? 'opacity 0.1s ease-out' : 'none' }"
       @scroll="onScrollerScroll"

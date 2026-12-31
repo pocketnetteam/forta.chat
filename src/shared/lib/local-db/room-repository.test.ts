@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import Dexie from "dexie";
 import "fake-indexeddb/auto";
-import { RoomRepository, needsSystemPreviewRepair } from "./room-repository";
+import { RoomRepository, needsSystemPreviewRepair, roomSyncChanges, type RoomSyncUpdate } from "./room-repository";
 import type { LocalRoom } from "./schema";
 import { MessageType } from "@/entities/chat/model/types";
 
@@ -325,6 +325,44 @@ describe("RoomRepository", () => {
     });
   });
 
+  describe("roomSyncChanges", () => {
+    const stored = makeLocalRoom({
+      id: "!r:s", name: "Chat", avatar: "a.png", unreadCount: 2,
+      updatedAt: 5_000, lastMessageTimestamp: 5_000, syncedAt: 1,
+    });
+    const same: RoomSyncUpdate = {
+      id: "!r:s", name: "Chat", avatar: "a.png", membership: "join", topic: "", historyVisibility: null,
+      updatedAt: 5_000, lastMessageTimestamp: 5_000, serverUnreadCount: 2, syncedAt: 2,
+    };
+    const system = { lastMessageType: MessageType.system, lastMessageEventId: "$left" };
+    const cases: Array<[what: string, row: Partial<LocalRoom>, update: Partial<RoomSyncUpdate>, changes: string[]]> = [
+      ["the same room", {}, {}, []],
+      ["a new name", {}, { name: "New name" }, ["name"]],
+      ["a new avatar", {}, { avatar: "b.png" }, ["avatar"]],
+      ["an avatar the SDK does not have now", {}, { avatar: undefined }, []],
+      ["an accepted invitation", { membership: "invite" }, {}, ["membership"]],
+      ["a new topic", {}, { topic: "News" }, ["topic"]],
+      ["a topic taken away", { topic: "News" }, {}, ["topic"]],
+      ["a new history rule", {}, { historyVisibility: "world_readable" }, ["visibility"]],
+      ["a new message", {}, { lastMessageTimestamp: 6_000, updatedAt: 6_000, serverUnreadCount: 3 }, ["date", "unread"]],
+      ["a newer message on the phone than in the SDK", {}, { lastMessageTimestamp: 4_000, updatedAt: 4_000 }, []],
+      ["a message the user has cleared away", { clearedAtTs: 6_000 }, { lastMessageTimestamp: 6_000 }, []],
+      ["read on another device", {}, { serverUnreadCount: 0 }, ["unread"]],
+      ["a system line without its text", system, { ...system, lastMessageSystemMeta: { template: "system.left", senderAddr: "PA" } }, ["preview"]],
+      ["a chat that was removed", { isDeleted: true }, {}, ["deleted"]],
+    ];
+
+    it.each(cases)("%s: says what is stored, and just that is", async (_what, row, update, changes) => {
+      const before = { ...stored, ...row };
+      await db.rooms.put(before);
+      expect(roomSyncChanges(before, { ...same, ...update })).toEqual(changes);
+      await repo.bulkSyncRooms([{ ...same, ...update }]);
+      const after = await db.rooms.get("!r:s");
+      expect(after!.syncedAt).toBe(changes.length > 0 ? 2 : 1);
+      expect(roomSyncChanges(after!, { ...same, ...update })).toEqual([]);
+    });
+  });
+
   describe("needsSystemPreviewRepair", () => {
     const meta = { template: "system.left", senderAddr: "PAddr" };
     const broken = { lastMessageType: MessageType.system, lastMessageEventId: "$e" };
@@ -364,6 +402,20 @@ describe("RoomRepository", () => {
       const rooms = await repo.getAllRooms();
       expect(rooms).toHaveLength(2);
       expect(rooms.map((r) => r.id).sort()).toEqual(["!invite:s", "!joined:s"]);
+    });
+
+    it("of a large account come in pages, not one by one", async () => {
+      const rooms = Array.from({ length: 1_203 }, (_, i) => makeLocalRoom({
+        id: `!r${i}:s`, membership: (["join", "invite", "join", "leave"] as const)[i % 4], isDeleted: i % 10 === 0,
+      }));
+      await db.rooms.bulkPut(rooms);
+      const pages = vi.spyOn(IDBObjectStore.prototype, "getAll");
+      const steps = [vi.spyOn(IDBObjectStore.prototype, "openCursor"), vi.spyOn(IDBIndex.prototype, "openCursor")];
+      const expected = rooms.filter((r) => r.membership !== "leave" && !r.isDeleted).map((r) => r.id).sort();
+      expect((await repo.getAllRooms()).map((r) => r.id).sort()).toEqual(expected);
+      expect(pages).toHaveBeenCalledTimes(3);
+      for (const step of steps) expect(step).not.toHaveBeenCalled();
+      vi.restoreAllMocks();
     });
 
     it("excludes tombstoned rooms", async () => {

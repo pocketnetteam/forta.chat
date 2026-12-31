@@ -41,8 +41,8 @@ export {
   localMessageTimelineId,
   sortLocalMessagesTimelineAsc,
 } from "./timeline-sort";
-export { RoomRepository, needsSystemPreviewRepair } from "./room-repository";
-export type { RoomChange } from "./room-repository";
+export { RoomRepository, roomSyncChanges } from "./room-repository";
+export type { RoomChange, RoomSyncUpdate } from "./room-repository";
 export { ChannelRepository } from "./channel-repository";
 export { UserRepository } from "./user-repository";
 export { SyncEngine } from "./sync-engine";

@@ -23,7 +23,7 @@ describe("MessageBubble — video bubble size", () => {
     const head = source.slice(start, source.indexOf("<!-- Forwarded indicator -->", start));
     expect(head).toContain(':style="videoBubbleStyle"');
     expect(head).not.toContain("imageBubbleStyle");
-    expect(source).toMatch(/width: computeVideoBubbleWidth\(videoDimensions\.value, viewportW\.value >= MD_BREAKPOINT_PX\)/);
+    expect(source).toMatch(/width: computeVideoBubbleWidth\(videoDimensions\.value, viewport\.width >= MD_BREAKPOINT_PX\)/);
   });
 
   it("an own video stays right-aligned inside the wider row", () => {

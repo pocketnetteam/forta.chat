@@ -464,14 +464,19 @@ export class MessageRepository {
     return "inserted";
   }
 
-  /** Bulk insert messages (e.g., initial room load / pagination) */
+  /** Bulk insert messages (e.g., initial room load / pagination). One transaction:
+   *  a page of history and the sync can bring the same message at the same
+   *  moment, and neither may look for it before the other has stored it. */
   async bulkInsert(messages: LocalMessage[], clearedAtTs?: number): Promise<void> {
     // Write-guard: skip events that predate the clear-history marker
     if (clearedAtTs) {
       messages = messages.filter(m => m.timestamp > clearedAtTs);
     }
     if (messages.length === 0) return;
+    await this.db.transaction("rw", this.db.messages, () => this.insertMissing(messages));
+  }
 
+  private async insertMissing(messages: LocalMessage[]): Promise<void> {
     const eventIds = messages
       .map((m) => m.eventId)
       .filter((id): id is string => id !== null);

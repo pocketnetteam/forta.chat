@@ -300,8 +300,8 @@ export function useFeedVideoPlayer(options: FeedPlayerOptions) {
     if (!container) return;
 
     preloadObserver = new IntersectionObserver(
-      ([entry]) => {
-        if (entry.isIntersecting && state.value === "idle" && src.value) {
+      (entries) => {
+        if (entries[entries.length - 1].isIntersecting && state.value === "idle" && src.value) {
           attachSource();
         }
       },
@@ -310,7 +310,8 @@ export function useFeedVideoPlayer(options: FeedPlayerOptions) {
     preloadObserver.observe(container);
 
     visibilityObserver = new IntersectionObserver(
-      ([entry]) => {
+      (entries) => {
+        const entry = entries[entries.length - 1];
         isInViewport = entry.isIntersecting;
         if (!entry.isIntersecting && state.value === "playing") {
           pause();
