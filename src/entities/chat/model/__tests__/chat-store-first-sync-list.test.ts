@@ -1,0 +1,153 @@
+// @vitest-environment happy-dom
+/**
+ * The chat list when the first /sync of a big account lands. The SDK reports
+ * PREPARED and SYNCING in the same tick, and turning thousands of rooms into the
+ * list takes tens of seconds.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setActivePinia } from "pinia";
+import { createTestingPinia } from "@pinia/testing";
+import { hexEncode } from "@/shared/lib/matrix/functions";
+
+const ME = `@${hexEncode("Meaddr")}:s`;
+const makeRooms = (count: number) => Array.from({ length: count }, (_, i) => ({
+  roomId: `!r${i}:s`,
+  name: `Room ${i}`,
+  selfMembership: "join",
+  currentState: { getStateEvents: () => [] },
+  getLiveTimeline: () => ({ getEvents: () => [] }),
+  getUnreadNotificationCount: () => 0,
+}));
+const ROOMS = 120; // more than two of the 50-room steps
+let sdkRooms = makeRooms(0);
+const retryFirstSync = vi.fn();
+const kit = {
+  client: { getUserId: () => ME },
+  isTetatetChat: () => true,
+  getRoomMembers: () => [{ userId: ME, membership: "join", rawDisplayName: "Me" }],
+};
+vi.mock("@/entities/matrix", () => ({
+  getMatrixClientService: () => ({
+    getUserId: () => ME,
+    getRoom: (id: string) => sdkRooms.find((r) => r.roomId === id),
+    getRooms: () => sdkRooms,
+    isReady: () => true,
+    getRoomAccountData: () => null,
+    getIgnoredMatrixUserIds: () => [],
+    matrixId: (id: string) => id,
+    isMe: () => false,
+    getSyncState: () => "SYNCING",
+    client: { pushRules: undefined },
+    retryFirstSync,
+  }),
+}));
+/** Holds the build between two steps. */
+let gate: Promise<void> | null = null;
+vi.mock("@/shared/lib/yield-to-main", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/shared/lib/yield-to-main")>()),
+  yieldToMain: () => gate ?? Promise.resolve(),
+}));
+
+import { useChatStore } from "../chat-store";
+
+describe("the chat list after the first sync of a big account", () => {
+  let store: ReturnType<typeof useChatStore>;
+  const signIn = () => store.setHelpers(kit as never, { rooms: {} } as never);
+  const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+  const firstSyncLands = async () => {
+    sdkRooms = makeRooms(ROOMS);
+    store.refreshRooms("PREPARED");
+    store.refreshRooms("SYNCING");
+    await pass(200);
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    for (const m of ["log", "warn", "error", "info", "debug"] as const) vi.spyOn(console, m).mockImplementation(() => {});
+    sdkRooms = [];
+    gate = null;
+    setActivePinia(createTestingPinia({ stubActions: false }));
+    store = useChatStore();
+  });
+  afterEach(() => {
+    store.cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("is there after a load of minutes", async () => {
+    signIn();
+    await pass(200_000);
+    await firstSyncLands();
+    expect(store.sortedRooms).toHaveLength(ROOMS);
+    expect(store.isRoomListLoading).toBe(false);
+    expect(store.firstSyncProgress).toBeNull();
+  });
+
+  it("is loading, not empty, while it is being built", async () => {
+    signIn();
+    store.setFirstSyncProgress({ phase: "preparing", bytes: 1 });
+    let release!: () => void;
+    gate = new Promise((r) => { release = r; });
+    await pass(200_000);
+    await firstSyncLands();
+    await pass(30_000);
+    expect(store.isRoomListAuthoritativeEmpty).toBe(false);
+    expect(store.isRoomListLoading).toBe(true);
+    expect(store.firstSyncProgress?.phase).toBe("preparing");
+    release();
+    await pass(200);
+    expect(store.sortedRooms).toHaveLength(ROOMS);
+    expect(store.isRoomListLoading).toBe(false);
+    expect(store.firstSyncProgress).toBeNull();
+  });
+
+  it("is empty at once for an account without chats", async () => {
+    signIn();
+    store.refreshRooms("PREPARED");
+    store.refreshRooms("SYNCING");
+    await pass(200);
+    expect(store.isRoomListAuthoritativeEmpty).toBe(true);
+    expect(store.isRoomListLoading).toBe(false);
+  });
+
+  it("is built for the next account too, minutes after the one before it", async () => {
+    signIn();
+    await firstSyncLands();
+    await pass(120_000);
+    store.cleanup(); // sign-out or account switch
+    sdkRooms = [];
+
+    signIn();
+    await pass(340_000);
+    await firstSyncLands();
+    expect(store.sortedRooms).toHaveLength(ROOMS);
+  });
+
+  it("a chat opened during the first sync does not end it", async () => {
+    signIn();
+    await pass(60_000);
+    store.setFirstSyncProgress({ phase: "waiting", bytes: 0 });
+    sdkRooms = makeRooms(1);
+    store.refreshRooms();
+    await pass(200);
+    expect(store.initialSyncStatus).not.toBe("ready");
+    expect(store.firstSyncProgress?.phase).toBe("waiting");
+    await firstSyncLands();
+    expect(store.initialSyncStatus).toBe("ready");
+    expect(store.sortedRooms).toHaveLength(ROOMS);
+  });
+
+  it("the steps of a later first sync stay in the background, unless it needs the user", async () => {
+    signIn();
+    await firstSyncLands();
+    store.setFirstSyncProgress({ phase: "waiting", bytes: 0 });
+    expect(store.firstSyncProgress).toBeNull();
+    store.setFirstSyncProgress({ phase: "failed", bytes: 0 });
+    expect(store.firstSyncProgress?.phase).toBe("failed");
+    store.retryFirstSync();
+    expect(retryFirstSync).toHaveBeenCalledTimes(1);
+    store.setFirstSyncProgress({ phase: "preparing", bytes: 0 });
+    expect(store.firstSyncProgress).toBeNull();
+  });
+});

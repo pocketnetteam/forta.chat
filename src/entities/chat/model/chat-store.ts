@@ -658,6 +658,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   let preparedEmptyTimer: ReturnType<typeof setTimeout> | null = null;
   /** True once the PREPARED empty-list grace timer has fired. */
   const roomListEmptyAccepted = ref(false);
+  /** The rooms of a sync are being turned into the list, tens of seconds on a
+   *  big account: until then an empty list means nothing. */
+  const roomListBuilding = ref(false);
 
   const clearInitialSyncTimer = () => {
     if (initialSyncTimer) {
@@ -2262,6 +2265,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   // escape: an empty cache keeps the (slow) skeleton, never a false "no chats".
   const isRoomListAuthoritativeEmpty = computed(() =>
     sortedRooms.value.length === 0
+    && !roomListBuilding.value
     && (
       (initialSyncStatus.value === "ready" && syncState.value === "SYNCING")
       || roomListEmptyAccepted.value
@@ -2772,6 +2776,10 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   ) => {
     if (fullRefreshInFlight) return;
     fullRefreshInFlight = true;
+    // Signed out or switched while this waits: its rooms are not the new account's.
+    const session = postSyncSession;
+    const accountGone = () => session !== postSyncSession;
+    const startedAt = Date.now();
     _suppressDexieRecompute = true;
     try {
     perfMark("fullRoomRefresh-start");
@@ -2800,9 +2808,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     const prevActiveRoom = activeRoomId.value ? getRoomById(activeRoomId.value) : undefined;
 
     const interactiveRooms = filterInteractiveRooms(matrixRooms);
-    if (import.meta.env.DEV) {
-      console.log(`[perf] fullRoomRefresh: ${interactiveRooms.length} rooms to process`);
-    }
+    console.info(`[sync] chat list: building, ${interactiveRooms.length} rooms`);
     const prevActiveIsExternal = prevActiveRoom && !interactiveRooms.some((r: any) => (r.roomId as string) === prevActiveRoom.id);
 
     const ROOM_CHUNK = 50;
@@ -2839,6 +2845,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       // Publishing per-chunk caused 4-6 intermediate re-sorts on large accounts.
       if (i + ROOM_CHUNK < interactiveRooms.length) {
         await yieldToMain();
+        if (accountGone()) return;
       }
     }
 
@@ -2864,7 +2871,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     }
 
     perfMark("fullRoomRefresh-allBuilt");
-    console.info(`[chat-store] room list built: ${newRooms.length} rooms`);
+    console.info(`[sync] chat list: ${newRooms.length} rooms built in ${Date.now() - startedAt} ms`);
     perfMeasure("fullRoomRefresh:allBuilt", "fullRoomRefresh-start", "fullRoomRefresh-allBuilt");
 
     // Dual-write: sync room metadata to Dexie in a single transaction.
@@ -2956,7 +2963,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         if (i + DB_CHUNK < updates.length) {
           await yieldToMain();
         }
+        if (accountGone()) return;
       }
+      console.info(`[sync] chat list: ${updates.length} changed rooms stored, ${Date.now() - startedAt} ms in all`);
     }
 
     // Build user display name cache from room members (sync — no API calls)
@@ -2994,24 +3003,27 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     perfMeasure("fullRoomRefresh", "fullRoomRefresh-start", "fullRoomRefresh-end");
     debouncedCacheRooms();
     } finally {
-      fullRefreshInFlight = false;
-      _suppressDexieRecompute = false;
-      // Apply accumulated delta changes: incremental patch if few, full rebuild if many
-      if (_deferredChanges.length > 0) {
-        const deferred = _deferredChanges;
-        _deferredChanges = [];
-        dexieRooms.value = Array.from(dexieRoomMap.values());
-        if (deferred.length > 100) {
-          scheduleFullSortedRebuild();
-        } else {
-          patchSortedRooms(deferred);
+      // Otherwise cleanup() has reset all this, and it is the next account's.
+      if (!accountGone()) {
+        fullRefreshInFlight = false;
+        _suppressDexieRecompute = false;
+        // Apply accumulated delta changes: incremental patch if few, full rebuild if many
+        if (_deferredChanges.length > 0) {
+          const deferred = _deferredChanges;
+          _deferredChanges = [];
+          dexieRooms.value = Array.from(dexieRoomMap.values());
+          if (deferred.length > 100) {
+            scheduleFullSortedRebuild();
+          } else {
+            patchSortedRooms(deferred);
+          }
         }
-      }
-      // Flush any room changes that accumulated while the chunked refresh was running.
-      // Without this, changedRoomIds pile up because refreshRoomsImmediate() returns
-      // early during fullRefreshInFlight, and no subsequent trigger may arrive to drain them.
-      if (changedRoomIds.size > 0) {
-        refreshRooms();
+        // Flush any room changes that accumulated while the chunked refresh was running.
+        // Without this, changedRoomIds pile up because refreshRoomsImmediate() returns
+        // early during fullRefreshInFlight, and no subsequent trigger may arrive to drain them.
+        if (changedRoomIds.size > 0) {
+          refreshRooms();
+        }
       }
     }
   };
@@ -3562,11 +3574,14 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     // account the full rebuild takes tens of seconds, and tasks started on a
     // fixed delay from here competed with it.
     let refreshDone: Promise<void> = Promise.resolve();
+    const session = postSyncSession;
     if (isInitial || forceFullRefresh) {
+      if (lastSyncState) lastSyncState = "SYNCING";
       lastFullRefresh = Date.now();
       // Full refresh needs all rooms from SDK
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const matrixRooms = matrixService.getRooms() as any[];
+      roomListBuilding.value = matrixRooms.length > 0;
       refreshDone = fullRoomRefresh(matrixRooms, kit, myUserId).catch((e) => {
         console.warn("[chat-store] fullRoomRefresh failed:", e);
       });
@@ -3579,28 +3594,29 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     // WEE-55: gate the one-time post-sync side effects on initialSyncStatus
     // rather than roomsInitialized, because the degraded watchdog may have
     // already flipped roomsInitialized=true before the first real sync landed.
-    const firstSyncComplete = initialSyncStatus.value !== "ready";
+    // A new chat refreshes the list too, also while the first sync still runs.
+    const firstSyncComplete = initialSyncStatus.value !== "ready" && lastSyncState !== null;
     if (!roomsInitialized.value) roomsInitialized.value = true;
     // WEE-97: release deferred boot work (recovery scans, Tor, telemetry).
     // Idempotent — safe to call on every refresh after the first.
     signalChatsInteractive();
     if (firstSyncComplete) {
       initialSyncStatus.value = "ready";
-      firstSyncProgress.value = null;
       clearInitialSyncTimer();
 
       // History continuity (stage 3): rooms with holes or unwritten events
       // go to the backfill queue, which may run from now on.
       historyBackfill.kick();
-
-      // The list is on screen now (roomsInitialized above); the follow-up
-      // passes start once the room rebuild has finished.
-      const session = postSyncSession;
-      void refreshDone.then(() => {
-        if (session !== postSyncSession) return; // logged out meanwhile
-        schedulePostSyncTasks();
-      });
     }
+    // The list is on screen now (roomsInitialized above); the follow-up
+    // passes start once the room rebuild has finished.
+    void refreshDone.then(() => {
+      if (session !== postSyncSession) return; // logged out meanwhile
+      roomListBuilding.value = false;
+      if (!firstSyncComplete) return;
+      firstSyncProgress.value = null;
+      schedulePostSyncTasks();
+    });
   };
 
   /** One-time tasks after the first sync, timed from the end of the first
@@ -3631,7 +3647,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   /** Debounced refresh: batches multiple rapid calls into one (150ms window) */
   const refreshRooms = (state?: "PREPARED" | "SYNCING") => {
     if (state) {
-      lastSyncState = state;
+      // PREPARED stays until its full rebuild: on a first sync the SDK reports
+      // SYNCING in the same tick, and the list was only patched, from nothing.
+      if (lastSyncState !== "PREPARED") lastSyncState = state;
       syncState.value = state;
     }
     if (refreshDebounceTimer) clearTimeout(refreshDebounceTimer);
@@ -8842,6 +8860,14 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     _sortedRoomsRef.value = [];
     messageWindowSize.value = 50;
     lastReadReceiptSentTs.clear();
+    // The next account's first sync must build its own list, whatever the
+    // rebuild of this one is doing (it stops at its next step).
+    lastSyncState = null;
+    lastFullRefresh = 0;
+    fullRefreshInFlight = false;
+    roomListBuilding.value = false;
+    _suppressDexieRecompute = false;
+    _deferredChanges = [];
 
     // Clear localStorage account data
     localStorage.removeItem(_pinnedKey);
