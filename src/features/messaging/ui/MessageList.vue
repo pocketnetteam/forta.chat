@@ -4,6 +4,7 @@ import { useChatStore, MessageType } from "@/entities/chat";
 import { useAuthStore } from "@/entities/auth";
 import { useThemeStore } from "@/entities/theme";
 import { isConsecutiveMessage } from "@/entities/chat/lib/message-utils";
+import { isPairingTemplate } from "@/shared/lib/bastywin-pair";
 import { cleanMatrixIds, resolveSystemText } from "@/entities/chat/lib/chat-helpers";
 import { formatDate } from "@/shared/lib/format";
 import { formatMessageForCopy } from "@/shared/lib/message-format";
@@ -1495,11 +1496,14 @@ defineExpose({ scrollToMessage, setSearchQuery });
           </div>
         </div>
 
-        <!-- System message (join/leave/kick/name change) — not tracked for read watermark -->
+        <!-- System message (join/leave/kick/name change) — not tracked for read watermark,
+             except the lines that stand for a real message the server counts as unread -->
         <div
           v-else-if="item.type === 'message' && item.message && item.message.type === MessageType.system"
+          v-track-read
           class="mx-auto flex max-w-6xl justify-center py-2"
           :data-message-id="item.message.id"
+          :data-message-ts="isPairingTemplate(item.message.systemMeta?.template) && item.message.senderId !== authStore.address ? item.message.timestamp : undefined"
         >
           <span class="rounded-full bg-neutral-grad-0/60 px-3 py-1 text-center text-[11px] text-text-on-main-bg-color">
             {{ resolveSystemMsg(item.message) }}

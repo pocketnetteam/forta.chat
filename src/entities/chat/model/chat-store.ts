@@ -7,6 +7,7 @@ import { getmatrixid, hexEncode, hexDecode } from "@/shared/lib/matrix/functions
 import { matrixIdToAddress, messageTypeFromMime, parseFileInfo, cleanMatrixIds, looksLikeProperName, isVideoNoteInfo, isVoiceAudioMessage } from "../lib/chat-helpers";
 import { buildLastMessage, lastMessageFromMessage, resolveLastMessagePreview } from "../lib/last-message-builder";
 import { parseEditBody } from "../lib/parse-edit";
+import { buildPairingLine, previewOfDecrypted } from "../lib/pairing-line";
 import { countUnreadRoomsForTab } from "../lib/room-visibility";
 import {
   mutedRoomIdsFromPushRules,
@@ -3676,7 +3677,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
           try {
             const decrypted = await roomCrypto.decryptEvent(raw);
-            if (decrypted.body) return { roomId, eventId: (raw.event_id as string) ?? "", body: decrypted.body };
+            if (decrypted.body) return { roomId, eventId: (raw.event_id as string) ?? "", body: previewOfDecrypted(decrypted.body) };
           } catch {
             decryptFailedRooms.set(roomId, { count: (decryptFailedRooms.get(roomId)?.count ?? 0) + 1, lastAttempt: Date.now() });
           }
@@ -5912,6 +5913,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       } catch { /* not valid transfer JSON, continue as text */ }
     }
 
+    const pairingLine = buildPairingLine(raw, roomId, body, getMatrixClientService().isMe(raw.sender as string));
+    if (pairingLine) return pairingLine;
+
     // Detect external call-link messages encoded as JSON (WEE-57)
     {
       const callLinkInfo = parseCallLinkBody(body);
@@ -8055,6 +8059,14 @@ export const useChatStore = defineStore(NAMESPACE, () => {
           }
           return;
         } catch { /* not valid transfer JSON, continue as text */ }
+      }
+
+      const pairingLine = buildPairingLine(raw, roomId, body, matrixService.isMe(raw.sender as string));
+      if (pairingLine) {
+        addMessage(roomId, pairingLine);
+        dexieWriteMessage(pairingLine, roomId, raw);
+        if (roomId === activeRoomId.value) advanceInboundWatermark(roomId, pairingLine.timestamp);
+        return;
       }
 
       // Detect external call-link messages encoded as JSON (WEE-57)

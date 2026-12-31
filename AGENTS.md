@@ -88,6 +88,7 @@ Do not commit until all checks pass. There is no separate `lint` script.
 |-------|-------------|------|
 | device-ai-loop | On-device iteration on local-ai bugs via Capacitor/Android (Forta Chat as the consumer). | `.claude/skills/device-ai-loop/SKILL.md` |
 | next-step-qr-login | Continue the QR private-key login mini-project from its roadmap. | `.agents/skills/next-step-qr-login/SKILL.md` |
+| next-step-qr-connect | Continue the mini-project on QR codes for people and for Bastywin on a computer. | `.agents/skills/next-step-qr-connect/SKILL.md` |
 
 ## Docs index
 

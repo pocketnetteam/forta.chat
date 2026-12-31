@@ -51,6 +51,15 @@ Detail reference for [AGENTS.md](../../AGENTS.md). See also [local-first-archite
 - `features/qr-login/` lazily loads local QR generation and camera/image scanning. Entry points: the login page (`LoginForm.vue`) and the add-account modal (`AddAccountModal.vue`) get `ScanLoginQrModal`; Profile Edit (`UserEditForm.vue`, also embedded in the settings content panel) gets `AccountLoginQrModal`. The login QR encodes `private:<WIF>` from the active session; `entities/auth/lib/login-qr.ts` validates prefixed WIF/hex/mnemonic imports before the existing login/addAccount handles the session.
 - No QR service or extra credential storage. The displayed canvas is cleared on close, account changes and background (document visibility + native App state); the scanner releases media tracks and destroys its worker on disposal. The profile page has a separate **public** QR (`ShareProfileQrButton` → `ProfileQrModal` in `features/user-profile/`) encoding the invite URL `https://forta.chat/invite?ref=<address>` — no secret, safe to share. Device checks and the roadmap live in `docs/plans/2026-12-15-qr-login-roadmap.md`.
 
+### QR connect: Bastywin on a computer
+
+- `features/qr-connect/` is what a QR code or a link from outside opens. There is one way in: `useQrConnectStore().openText(text)` — the `forta:open-link` window event carries a link there as `detail` — or `openPairing(target)` for a deep link `parse-invite-url.ts` has read already. Opening shows a screen; creating a chat, inviting and sending wait for a tap. `lib/classify-scan.ts` treats the text as hostile and drops keys and sign-in codes first. The screens load on demand (`QrConnectHost`).
+- Before sign-in, or while an app lock is closed, the store holds the link in memory and opens it afterwards. A lock connects itself with `useQrConnectStore().waitWhile(isAppLocked)` before the app is mounted; the getter must read a ref.
+- The pairing format (`https://forta.chat/invite?ref=…&bw=1&pair=<code>`, `bastywin-pair*` texts) is agreed with the Bastywin side and lives only in `shared/lib/bastywin-pair/`. `model/pairing-session.ts` is one attempt: private chat → code through the outbox → the computer's answer in the same chat.
+- **The code is a secret.** It exists in the closure of the session and in the outbox operation. `hidePairingCode` removes it where a text is decrypted (`matrix-crypto.ts`), so no message row, preview, quote, search or notification has it. Never put it into `view`, a log or a storage.
+- The outbox operation carries `encryptedOnly` (waits for keys, never goes out plain) and `expiresAt` (gives the text up in time and removes the message). `entities/chat/lib/pairing-line.ts` turns the technical texts into system lines; "Connected to Bastywin" only in a chat where this account asked.
+- Format, decisions and open stages: `docs/plans/2026-12-31-qr-connect-roadmap.md`.
+
 ## Data flow
 
 - **Server state (Matrix):** Pinia stores in `entities/` (auth, chat, user, call, channel, ...) on top of the Dexie SSOT

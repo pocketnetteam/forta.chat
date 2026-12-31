@@ -1,6 +1,7 @@
 import { ref, computed, watch, onScopeDispose, type Ref } from "vue";
 import { getMatrixClientService } from "@/entities/matrix";
 import type { LinkPreview } from "@/entities/chat";
+import { hasPairingLink } from "@/shared/lib/bastywin-pair";
 
 /** Simple LRU cache for URL previews */
 class LRUCache<K, V> {
@@ -43,6 +44,8 @@ export function detectUrl(text: string): string | null {
 
 /** Fetch preview for a URL (cached, deduplicated) */
 export async function fetchPreview(url: string): Promise<LinkPreview | null> {
+  // The server would get the one-time code with the address.
+  if (hasPairingLink(url)) return null;
   if (cache.has(url)) return cache.get(url)!;
 
   if (inflight.has(url)) return inflight.get(url)!;

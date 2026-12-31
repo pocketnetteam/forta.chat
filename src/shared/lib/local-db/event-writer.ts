@@ -48,7 +48,7 @@ export interface ParsedMessage {
   /** Sender explicitly dismissed link preview — receiver should not generate one */
   noPreview?: boolean;
   deleted?: boolean;
-  systemMeta?: { template: string; senderAddr: string; targetAddr?: string };
+  systemMeta?: LocalMessage["systemMeta"];
   /** Raw encrypted event JSON — stored for decryption retry when content is "[encrypted]" */
   encryptedRaw?: Record<string, unknown>;
   /** Reactions parsed from timeline — written to Dexie during bulk load */

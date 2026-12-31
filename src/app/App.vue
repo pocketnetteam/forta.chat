@@ -28,6 +28,7 @@ import RegistrationStepper from "@/features/auth/ui/RegistrationStepper.vue";
 import { AppDownloadBanner } from "@/features/app-download-banner";
 import { WebUpdateBanner } from "@/features/web-update-banner";
 import { ProxyLocalOfferDialog } from "@/features/settings";
+import { OPEN_LINK_EVENT, QrConnectHost, useQrConnectStore } from "@/features/qr-connect";
 import {
   BugReportStatusSheet,
   useBugReportStatus,
@@ -58,6 +59,7 @@ provide(EAppProviders.AppPages, AppPages);
 const authStore = useAuthStore();
 authStore.setSyncStatusCallback(handleSdkSync);
 const chatStore = useChatStore();
+const qrConnect = useQrConnectStore();
 const router = useRouter();
 
 // On resume after >60s background, return to chat list (unless in a call or already there).
@@ -398,10 +400,16 @@ const onJoinRoomRequest = (e: Event) => {
   if (roomId) requestJoin(roomId);
 };
 
+const onOpenLink = (e: Event) => {
+  const link = (e as CustomEvent<unknown>).detail;
+  if (typeof link === "string") qrConnect.openText(link);
+};
+
 onMounted(async () => {
   window.addEventListener("resize", onResize);
   window.addEventListener("keydown", handleGlobalKeydown);
   window.addEventListener(JOIN_ROOM_REQUEST_EVENT, onJoinRoomRequest);
+  window.addEventListener(OPEN_LINK_EVENT, onOpenLink);
 
   // Deep-link handlers: Capacitor's appUrlOpen / Electron deep-link:open are
   // already wired from main.ts. Now that the router is mounted, install the
@@ -417,8 +425,9 @@ onMounted(async () => {
       }
     },
     onJoin: ({ roomId }) => requestJoin(roomId),
-    onMalformed: (rawUrl) => {
-      console.warn("[App] malformed forta deep-link:", rawUrl);
+    onPairing: (target) => qrConnect.openPairing(target),
+    onMalformed: () => {
+      console.warn("[App] malformed forta deep-link");
       showToast(t("invite.malformed"), "error");
     },
   });
@@ -494,6 +503,7 @@ onMounted(async () => {
 onUnmounted(() => {
   window.removeEventListener("resize", onResize);
   window.removeEventListener(JOIN_ROOM_REQUEST_EVENT, onJoinRoomRequest);
+  window.removeEventListener(OPEN_LINK_EVENT, onOpenLink);
   window.removeEventListener("keydown", handleGlobalKeydown);
   setNotificationClickHandler(null);
 });
@@ -551,6 +561,7 @@ onUnmounted(() => {
       @close="handleBugStatusSheetClose"
     />
     <ProxyLocalOfferDialog />
+    <QrConnectHost v-if="qrConnect.isPairingOpen" />
   </div>
 </template>
 

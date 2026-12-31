@@ -16,8 +16,18 @@
  *
  *   forta://room/<matrixRoomId>
  *   https://forta.chat/room/<matrixRoomId>
+ *
+ * An invite link with `bw=1&pair=<code>` is the QR code of Bastywin on a computer:
+ * a kind of its own, never an ordinary invite (see bastywin-pair).
+ *
+ * The text may come from any QR code or app: only `https:` and `forta:` count, and
+ * nothing before the host (`https://forta.chat@evil.example`) or behind it (a port).
  */
 
+import { readPairingParams } from "./bastywin-pair";
+
+/** Longer than any link we make (a join link with an encoded room ID: ~150). */
+const MAX_URL_LENGTH = 1024;
 const INVITE_HOSTS = ["forta.chat", "www.forta.chat"];
 const CUSTOM_SCHEME = "forta:";
 
@@ -40,8 +50,16 @@ export interface JoinTarget {
   roomId: string;
 }
 
+export interface PairingTarget {
+  /** The account Bastywin uses on the computer. */
+  address: string;
+  /** One-time secret: straight to the pairing screen, no log and no storage. */
+  code: string;
+}
+
 export type DeepLinkTarget =
   | ({ kind: "invite" } & InviteTarget)
+  | ({ kind: "pairing" } & PairingTarget)
   | ({ kind: "join" } & JoinTarget);
 
 interface NormalizedUrl {
@@ -53,7 +71,7 @@ interface NormalizedUrl {
 }
 
 function normalizeUrl(raw: string): NormalizedUrl | null {
-  if (!raw || typeof raw !== "string") return null;
+  if (!raw || typeof raw !== "string" || raw.length > MAX_URL_LENGTH) return null;
 
   let url: URL;
   try {
@@ -63,8 +81,8 @@ function normalizeUrl(raw: string): NormalizedUrl | null {
   }
 
   const isCustomScheme = url.protocol === CUSTOM_SCHEME;
-  const isForta = isCustomScheme || INVITE_HOSTS.includes(url.hostname);
-  if (!isForta) return null;
+  const isForta = isCustomScheme || (url.protocol === "https:" && INVITE_HOSTS.includes(url.hostname));
+  if (!isForta || url.username || url.password || url.port) return null;
 
   // Hash-based routing: `https://forta.chat/#/invite?ref=X`
   // The URL constructor leaves everything after `#` in `hash`, so we need a
@@ -106,7 +124,7 @@ function normalizeUrl(raw: string): NormalizedUrl | null {
   };
 }
 
-export function parseInviteUrl(raw: string): InviteTarget | null {
+function parseInviteOrPairing(raw: string): DeepLinkTarget | null {
   const normalized = normalizeUrl(raw);
   if (!normalized) return null;
   if (normalized.path !== "invite") return null;
@@ -114,7 +132,14 @@ export function parseInviteUrl(raw: string): InviteTarget | null {
   const ref = normalized.params.get("ref");
   if (!ref || !BASTYON_ADDRESS_RE.test(ref)) return null;
 
-  return { address: ref };
+  const pairing = readPairingParams(normalized.params);
+  if (pairing === "damaged") return null;
+  return pairing ? { kind: "pairing", address: ref, code: pairing.code } : { kind: "invite", address: ref };
+}
+
+export function parseInviteUrl(raw: string): InviteTarget | null {
+  const target = parseInviteOrPairing(raw);
+  return target?.kind === "invite" ? { address: target.address } : null;
 }
 
 export function parseJoinUrl(raw: string): JoinTarget | null {
@@ -150,8 +175,8 @@ export function parseJoinUrl(raw: string): JoinTarget | null {
 }
 
 export function parseDeepLink(raw: string): DeepLinkTarget | null {
-  const invite = parseInviteUrl(raw);
-  if (invite) return { kind: "invite", ...invite };
+  const invite = parseInviteOrPairing(raw);
+  if (invite) return invite;
 
   const join = parseJoinUrl(raw);
   if (join) return { kind: "join", ...join };

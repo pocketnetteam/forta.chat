@@ -279,6 +279,7 @@ export class MessageRepository {
     linkPreview?: LocalMessage["linkPreview"];
     localBlobUrl?: string;
     uploadProgress?: number;
+    systemMeta?: LocalMessage["systemMeta"];
   }): Promise<LocalMessage> {
     const clientId = params.clientId ?? crypto.randomUUID();
     const now = Date.now();
@@ -305,6 +306,7 @@ export class MessageRepository {
       linkPreview: params.linkPreview,
       localBlobUrl: params.localBlobUrl,
       uploadProgress: params.uploadProgress,
+      systemMeta: params.systemMeta,
     };
 
     await this.db.transaction("rw", [this.db.messages, this.db.rooms], async () => {
@@ -324,7 +326,7 @@ export class MessageRepository {
         // callInfo behind and the sent text showed in the list as a red
         // missed call (the server echo often loses the monotonic guard).
         lastMessageCallInfo: undefined,
-        lastMessageSystemMeta: undefined,
+        lastMessageSystemMeta: params.systemMeta,
         lastMessageDecryptionStatus: undefined,
         updatedAt: now,
       });

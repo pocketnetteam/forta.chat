@@ -46,6 +46,9 @@ function writeDeletedUsers(addresses: Set<string>): void {
   } catch { /* storage blocked — asked again next start */ }
 }
 
+/** `unavailable`: the server could not be asked, so nothing is known. */
+export type UserLookup = "found" | "missing" | "deleted" | "unavailable";
+
 /** Shared app initializer instance for loading user profiles on demand */
 let _appInit: ReturnType<typeof createAppInitializer> | null = null;
 function getAppInit() {
@@ -398,6 +401,33 @@ export const useUserStore = defineStore(NAMESPACE, () => {
     });
   };
 
+  /** Is there an account with this address? For somebody who waits for the answer:
+   *  asks the server now, also when it had none a moment ago, and says so when
+   *  nobody could be asked. */
+  const lookUpUser = async (address: string): Promise<UserLookup> => {
+    if (!isEmptyUserProfile(users.value[address])) {
+      loadUserIfMissing(address); // refreshed in the background when it is old
+      return "found";
+    }
+    if (deletedProfiles.has(address)) return "deleted";
+    try {
+      const appInit = getAppInit();
+      await appInit.initApi();
+      await appInit.loadUsersInfo([address], { update: true, requireVerified: true });
+      const userData = appInit.getUserData(address);
+      noteLoadResult(address, userData);
+      if (userData && applyFetchedProfile(address, users.value, userData)) {
+        triggerRef(users);
+        scheduleUsersCache(users.value);
+        return "found";
+      }
+      return deletedProfiles.has(address) ? "deleted" : "missing";
+    } catch (e) {
+      console.warn("[UserStore] lookUpUser failed:", e);
+      return "unavailable";
+    }
+  };
+
   /** Max stale addresses to revalidate in one cycle.
    *  Stale profiles already have names visible in UI — revalidation is cosmetic.
    *  Cap prevents network saturation when 500+ profiles expire simultaneously
@@ -546,6 +576,7 @@ export const useUserStore = defineStore(NAMESPACE, () => {
     getUser,
     loadUserIfMissing,
     loadUsersBatch,
+    lookUpUser,
     setUser,
     setUsers,
     upsertCryptoKeys,

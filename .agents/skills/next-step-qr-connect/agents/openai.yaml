@@ -1,0 +1,4 @@
+interface:
+  display_name: "QR Connect: следующий этап"
+  short_description: "Продолжить roadmap QR-кодов для людей и Bastywin"
+  default_prompt: "Используй $next-step-qr-connect и выполни следующий незавершённый этап мини-проекта."

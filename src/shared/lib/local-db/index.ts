@@ -170,6 +170,7 @@ export function initChatDb(
   const searchCache = new SearchCacheRepository(db);
   const syncEngine = new SyncEngine(db, messages, rooms, getSendRoomCrypto, onChange);
   const eventWriter = new EventWriter(db, messages, rooms, users, onChange, fetchPreviewFn);
+  syncEngine.onExpired = (clientId) => eventWriter.deleteUnsentMessage(clientId, true);
   const decryptionWorker = new DecryptionWorker(db, async (roomId: string) => {
     const crypto = await getRoomCrypto(roomId);
     if (!crypto) return undefined;
@@ -177,7 +178,7 @@ export function initChatDb(
       decryptEvent: (raw: unknown) => crypto.decryptEvent(raw as Record<string, unknown>),
       getKeysLoadState: () => crypto.getKeysLoadState?.() ?? "idle",
     };
-  }, rooms, fetchRawEventFromServer, preloadKeysFn);
+  }, rooms, fetchRawEventFromServer, preloadKeysFn, userId);
 
   // --- Event-driven decryption retry triggers ---
   // Every start reports the keys of hundreds of rooms within seconds. They are

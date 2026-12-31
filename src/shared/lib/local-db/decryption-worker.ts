@@ -1,6 +1,7 @@
 import type { ChatDatabase, DecryptionJob, LocalMessage } from "./schema";
 import type { RoomRepository } from "./room-repository";
 import { MessageType } from "@/entities/chat/model/types";
+import { PAIRING_LINE_CONTENT, pairingSystemMeta } from "@/shared/lib/bastywin-pair";
 import { cryptoDebug } from "@/shared/lib/utils/crypto-debug";
 import { eventKeyAddresses } from "@/shared/lib/matrix/pcrypto-recipients";
 
@@ -94,6 +95,7 @@ export class DecryptionWorker {
     private roomRepo?: RoomRepository,
     private fetchRawEvent?: FetchRawEvent,
     private preloadKeys?: PreloadKeys,
+    private myAddress?: string,
   ) {}
 
   /** Enqueue a failed decryption for retry. Idempotent — skips if eventId already queued. */
@@ -157,16 +159,7 @@ export class DecryptionWorker {
       if (!roomCrypto) return false;
 
       const result = await roomCrypto.decryptEvent(raw);
-      await this.db.messages.update(msg.localId!, {
-        content: result.body,
-        decryptionStatus: "ok",
-        encryptedBody: undefined,
-      });
-      if (this.roomRepo) {
-        await this.updateRoomPreviewIfLatest(
-          msg.roomId, eventId, result.body, msg.senderId, msg.type, msg.timestamp,
-        );
-      }
+      await this.writeDecrypted(msg, eventId, result.body);
       const job = await this.db.decryptionQueue.where("eventId").equals(eventId).first();
       if (job && job.status !== "processing") await this.db.decryptionQueue.delete(job.id!);
       return true;
@@ -600,6 +593,26 @@ export class DecryptionWorker {
     }
   }
 
+  /** Put the plaintext on the row, and in the chat list if this is the room's
+   *  latest message. A Bastywin pairing message becomes a small system line. */
+  private async writeDecrypted(msg: LocalMessage, eventId: string, body: string): Promise<void> {
+    const systemMeta = pairingSystemMeta({
+      roomId: msg.roomId, senderId: msg.senderId, isOwn: msg.senderId === this.myAddress, body,
+    }) ?? undefined;
+    const line = systemMeta && { content: PAIRING_LINE_CONTENT, type: MessageType.system, systemMeta };
+    await this.db.messages.update(msg.localId!, {
+      content: body,
+      decryptionStatus: "ok",
+      encryptedBody: undefined,
+      ...line,
+    });
+    if (this.roomRepo) {
+      await this.updateRoomPreviewIfLatest(
+        msg.roomId, eventId, line?.content ?? body, msg.senderId, line?.type ?? msg.type, msg.timestamp, systemMeta,
+      );
+    }
+  }
+
   /** Commit a successful decrypt — runs inside the tick's commit transaction. */
   private async commitSuccess(job: DecryptionJob, body: string): Promise<void> {
     // Update message content in DB
@@ -614,16 +627,7 @@ export class DecryptionWorker {
       return;
     }
 
-    await this.db.messages.update(msg.localId!, {
-      content: body,
-      decryptionStatus: "ok",
-      encryptedBody: undefined,
-    });
-
-    // Update room preview if this is the latest message
-    if (this.roomRepo) {
-      await this.updateRoomPreviewIfLatest(msg.roomId, msg.eventId!, body, msg.senderId, msg.type, msg.timestamp);
-    }
+    await this.writeDecrypted(msg, msg.eventId!, body);
 
     // Clear room-level decryption status
     try {
@@ -704,6 +708,7 @@ export class DecryptionWorker {
     senderId: string,
     type: MessageType,
     timestamp: number,
+    systemMeta?: LocalMessage["systemMeta"],
   ): Promise<void> {
     if (!this.roomRepo) return;
     try {
@@ -724,7 +729,7 @@ export class DecryptionWorker {
         else if (type === MessageType.audio) preview = "[voice message]";
         else if (type === MessageType.file) preview = "[file]";
         else if (type === MessageType.poll) preview = "[poll]";
-        await this.roomRepo.updateLastMessage(roomId, preview, timestamp, senderId, type, eventId);
+        await this.roomRepo.updateLastMessage(roomId, preview, timestamp, senderId, type, eventId, undefined, systemMeta);
       }
     } catch {
       // Non-critical — preview will be stale but messages still visible

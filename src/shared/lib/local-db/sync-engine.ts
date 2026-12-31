@@ -107,6 +107,15 @@ function isKeysNotReady(e: unknown): boolean {
   );
 }
 
+/** A text can carry limits in its payload, so that they outlive a restart (a
+ *  Bastywin pairing code has both):
+ *  `expiresAt` — of no use later: it leaves the outbox and the chat, unsent;
+ *  `encryptedOnly` — waits for the keys in every room, whatever the room allows. */
+function hasExpired(op: PendingOperation): boolean {
+  const { expiresAt } = op.payload;
+  return typeof expiresAt === "number" && Date.now() >= expiresAt;
+}
+
 /** Outbound message-creating ops whose transport status is mirrored onto the
  *  room's `lastMessageLocalStatus` (chat-list preview, WEE-64). Edit/reaction/
  *  delete/vote ops mutate an existing message and must never overwrite the
@@ -353,6 +362,8 @@ export class SyncEngine {
   private loggedWaits = new Map<string, { what: string; at: number }>();
   private getRoomCrypto: GetRoomCryptoFn;
   private onChange?: OnChangeCallback;
+  /** Takes the row of a text whose time is over out of the chat: EventWriter's part. */
+  onExpired?: (clientId: string) => Promise<unknown>;
 
   constructor(
     private db: ChatDatabase,
@@ -952,9 +963,11 @@ export class SyncEngine {
   }
 
   private async dropIfObsolete(op: PendingOperation, startedAt: number): Promise<boolean> {
-    if (!(await this.isObsolete(op))) return false;
+    const isLate = hasExpired(op);
+    if (!isLate && !(await this.isObsolete(op))) return false;
+    if (isLate) await this.onExpired?.(op.clientId);
     await this.db.pendingOps.delete(op.id!);
-    this.trace(op, "dropped, deleted or replaced", startedAt);
+    this.trace(op, isLate ? "dropped, its time is over" : "dropped, deleted or replaced", startedAt);
     this.onChange?.(op.roomId);
     return true;
   }
@@ -1206,6 +1219,7 @@ export class SyncEngine {
    *  change its text. From here on the server may have it, whatever the answer
    *  says. Returns the payload as it is now. */
   private async handOver(op: PendingOperation): Promise<PendingOperation["payload"]> {
+    if (hasExpired(op)) throw new Error("Its time was over before it was sent");
     let payload: PendingOperation["payload"] | undefined;
     await this.db.pendingOps.where("id").equals(op.id!).modify((row) => {
       row.attempted = true;
@@ -1239,7 +1253,7 @@ export class SyncEngine {
     // UI already blocks the compose via peerKeysOk, but a stale op in
     // the queue (e.g. background retry after peer lost keys) must not
     // silently downgrade. Public / "open channel" rooms fall through.
-    if (!canEncrypt && roomCrypto?.requiresEncryption()) {
+    if (!canEncrypt && (op.payload.encryptedOnly || roomCrypto?.requiresEncryption())) {
       throw new Error(`${ENCRYPTION_REQUIRED_NO_KEYS} — syncSendMessage`);
     }
     const replyToEventId = await this.replyTarget(op);
@@ -1852,6 +1866,9 @@ export class SyncEngine {
   private async resetFailedOps(reason: string, opId?: number, isByUser = opId !== undefined): Promise<void> {
     const rearmed: string[] = [];
     const kept: string[] = [];
+    for (const op of await this.db.pendingOps.where("status").equals("failed").filter(hasExpired).toArray()) {
+      await this.dropIfObsolete(op, Date.now());
+    }
     await this.db.transaction("rw", [this.db.pendingOps, this.db.messages, this.db.rooms, this.db.attachments], async () => {
       const failed = await this.db.pendingOps.where("status").equals("failed")
         .filter(op => opId === undefined || op.id === opId).toArray();

@@ -128,6 +128,35 @@ describe("deep-link-handler", () => {
     expect(onInvite2).not.toHaveBeenCalled();
   });
 
+  describe("the code of Bastywin on a computer", () => {
+    const CODE = "Ab3_-fGh1jKlMnOpQrStUw";
+    const query = `invite?ref=${VALID_ADDR}&bw=1&pair=${CODE}`;
+
+    it.each([`https://forta.chat/${query}`, `forta://${query}`])("is never an invite: %s", (url) => {
+      const onInvite = vi.fn();
+      const onPairing = vi.fn();
+      onDeepLinkOpen(url); // before the app is ready, as on a cold start
+      registerDeepLinkHandlers({ onInvite, onJoin: vi.fn(), onPairing });
+      expect(onPairing).toHaveBeenCalledTimes(1);
+      expect(onPairing).toHaveBeenCalledWith({ address: VALID_ADDR, code: CODE });
+      expect(onInvite).not.toHaveBeenCalled();
+    });
+
+    it("is reported when it is cut, and never logged", () => {
+      const logged: unknown[] = [];
+      const spies = (["log", "info", "warn", "error"] as const)
+        .map((level) => vi.spyOn(console, level).mockImplementation((...args) => { logged.push(...args); }));
+      const handlers = { onInvite: vi.fn(), onJoin: vi.fn(), onPairing: vi.fn(() => { throw new Error("no screen"); }), onMalformed: vi.fn() };
+      registerDeepLinkHandlers(handlers);
+      onDeepLinkOpen(`https://forta.chat/${query}`);
+      onDeepLinkOpen(`https://forta.chat/${query.slice(0, -1)}`);
+      expect(handlers.onMalformed).toHaveBeenCalledTimes(1);
+      expect(handlers.onInvite).not.toHaveBeenCalled();
+      expect(logged.map(String).join()).not.toContain(CODE.slice(0, -1));
+      spies.forEach((spy) => spy.mockRestore());
+    });
+  });
+
   it("fires onMalformed for a forta host URL with missing ref", () => {
     const onInvite = vi.fn();
     const onJoin = vi.fn();

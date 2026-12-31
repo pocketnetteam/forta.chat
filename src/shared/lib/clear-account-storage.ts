@@ -1,3 +1,5 @@
+import { PAIRING_ROOMS_KEY } from "./bastywin-pair/asked-rooms";
+
 /**
  * Remove all account-specific localStorage keys.
  * Preserves device settings: theme, locale, call device preferences.
@@ -17,6 +19,7 @@ export function clearAccountLocalStorage(address?: string): void {
   localStorage.removeItem("bastyon-chat-join-room");
   localStorage.removeItem("bastyon-chat-referral");
   localStorage.removeItem("bastyon-chat-deleted-rooms");
+  localStorage.removeItem(PAIRING_ROOMS_KEY);
 
   if (address) {
     localStorage.removeItem(`chat_pinned_rooms:${address}`);
