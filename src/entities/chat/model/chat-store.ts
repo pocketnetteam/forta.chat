@@ -59,7 +59,7 @@ import { perfMark, perfMeasure, perfCount } from "@/shared/lib/perf-markers";
 import { signalChatsInteractive } from "@/shared/lib/boot-signals";
 import { yieldToMain, yieldEveryN } from "@/shared/lib/yield-to-main";
 import { runInBatches } from "@/shared/lib/run-in-batches";
-import { isCryptoWorkerSupported, pendingCryptoRequests } from "@/shared/lib/crypto-worker/bridge";
+import { focusCryptoRoom, isCryptoWorkerSupported, pendingCryptoRequests } from "@/shared/lib/crypto-worker/bridge";
 import { createPatchScheduler } from "@/shared/lib/patch-scheduler";
 import { createBurstCoalescer } from "@/shared/lib/burst-coalescer";
 import { isNative } from "@/shared/lib/platform";
@@ -4428,6 +4428,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     }
     if (roomId !== previousRoomId) {
       traceRoomOpen(roomId);
+      focusCryptoRoom(roomId);
       if (roomId) beginRoomOpenQuiet();
       else endRoomOpenQuiet();
       // Pins of the room being entered — a Dexie read, no longer tied to the

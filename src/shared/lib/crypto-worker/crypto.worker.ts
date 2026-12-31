@@ -170,6 +170,8 @@ function evictCachedKeys(users: CryptoUser[], myId: string, block: number): void
 export interface DecryptRequest {
   id: number;
   type: "decrypt";
+  /** The chat the message belongs to, see FocusRequest. */
+  room: string;
   users: CryptoUser[];
   myId: string;
   privateKeys: string[];
@@ -216,39 +218,65 @@ export type WorkerRequest =
   | ComputeKeysRequest
   | DecryptFileRequest;
 
+/** The chat on screen changed (null: none is open). Its messages are read
+ *  before those of other chats, also the ones that wait already. No answer. */
+export interface FocusRequest {
+  type: "focus";
+  room: string | null;
+}
+
 export interface WorkerResponse {
   id: number;
   result?: unknown;
   error?: string;
 }
 
-/** Text requests wait here and are answered one at a time, sends first.
+interface Waiting {
+  msg: WorkerRequest;
+  done: () => void;
+}
+
+/** Text requests wait here and are answered one at a time: sends first, then
+ *  the chat on screen, then the rest in the order they came.
  *
  *  Each request hands the thread back at every native crypto call. Run side by
  *  side, a page of 50 messages would finish all at once, the newest no earlier
- *  than the oldest — and a message being sent would wait behind the whole page. */
-const sends: Array<() => Promise<void>> = [];
-const reads: Array<() => Promise<void>> = [];
+ *  than the oldest — and a message being sent would wait behind the whole page.
+ *  After hours offline hundreds of messages of other chats wait here. */
+const waiting: Waiting[] = [];
 let answering = false;
+let focus: string | null = null;
 
-function inTurn(queue: Array<() => Promise<void>>, msg: WorkerRequest): Promise<void> {
-  return new Promise((done) => {
-    queue.push(() => handle(msg).finally(done));
-    if (!answering) void answerAll();
-  });
+const isSend = ({ msg }: Waiting) => msg.type === "encrypt";
+const isOnScreen = ({ msg }: Waiting) => msg.type === "decrypt" && msg.room === focus;
+
+function takeNext(): Waiting | undefined {
+  let next = waiting.findIndex(isSend);
+  if (next < 0) next = waiting.findIndex(isOnScreen);
+  return waiting.splice(Math.max(next, 0), 1)[0];
 }
 
 async function answerAll(): Promise<void> {
   answering = true;
-  for (let next; (next = sends.shift() ?? reads.shift()); ) await next();
+  for (let next; (next = takeNext()); ) {
+    await handle(next.msg);
+    next.done();
+  }
   answering = false;
 }
 
-self.onmessage = (e: MessageEvent<WorkerRequest>) => {
+self.onmessage = (e: MessageEvent<WorkerRequest | FocusRequest>) => {
   const msg = e.data;
+  if (msg.type === "focus") {
+    focus = msg.room;
+    return;
+  }
   // Files are decrypted natively, off this thread: they need no turn.
   if (msg.type === "decryptFile") return handle(msg);
-  return inTurn(msg.type === "encrypt" ? sends : reads, msg);
+  return new Promise<void>((done) => {
+    waiting.push({ msg, done });
+    if (!answering) void answerAll();
+  });
 };
 
 /** Never rejects: every outcome is posted back. */

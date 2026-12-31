@@ -159,6 +159,101 @@ describe("bridge — request liveness timeout", () => {
   });
 });
 
+describe("bridge — a long queue is not a dead worker", () => {
+  const { text: _text, ...common } = encryptParams;
+  const decryptParams = { ...common, room: "!a:s", encData: { encrypted: "e", nonce: "n" } };
+
+  /** Sends `count` decrypt requests; `state[i]` tells how each one ended. */
+  async function queueDecrypts(count: number) {
+    const bridge = await loadBridge();
+    const state: string[] = [];
+    for (let i = 0; i < count; i++) {
+      state.push("waiting");
+      void bridge.workerDecrypt(decryptParams).then(
+        (v) => { state[i] = v; },
+        (e: Error) => { state[i] = bridge.isWorkerInfraError(e) ? "main thread" : "error"; },
+      );
+    }
+    const worker = FakeWorker.instances[0];
+    const answer = (i: number) => worker.reply(worker.posted[i].msg.id as number, { result: "m" + i });
+    return { bridge, state, worker, answer };
+  }
+
+  it("lets a decrypt request wait as long as the worker goes on answering", async () => {
+    const { bridge, state, answer } = await queueDecrypts(3);
+    await vi.advanceTimersByTimeAsync(15_000);
+    answer(0);
+    await vi.advanceTimersByTimeAsync(15_000);
+    answer(1);
+    await vi.advanceTimersByTimeAsync(bridge.WORKER_REQUEST_TIMEOUT_MS - 1);
+    expect(state).toEqual(["m0", "m1", "waiting"]);
+    // Silent for the whole cap now: the worker is dead.
+    await vi.advanceTimersByTimeAsync(1);
+    expect(state).toEqual(["m0", "m1", "main thread"]);
+  });
+
+  it("does not take the answers to files for a sign of life of the text queue", async () => {
+    const { bridge, state, worker, answer } = await queueDecrypts(2);
+    answer(0);
+    const file = bridge.workerDecryptFile(new ArrayBuffer(4), "s");
+    await vi.advanceTimersByTimeAsync(15_000);
+    worker.reply(worker.posted[2].msg.id as number, { result: new ArrayBuffer(1) });
+    await file;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(state).toEqual(["m0", "main thread"]);
+  });
+
+  it("gives a message being sent no more than its cap", async () => {
+    const { bridge, answer } = await queueDecrypts(1);
+    const sent = expect(bridge.workerEncrypt(encryptParams)).rejects.toThrow(/encrypt request timed out/);
+    await vi.advanceTimersByTimeAsync(15_000);
+    answer(0);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await sent;
+  });
+
+  it("reads the answers that arrived while the main thread was frozen", async () => {
+    const { bridge, state, answer } = await queueDecrypts(1);
+    // The clock moves on, but no timer and no message is handled.
+    vi.setSystemTime(Date.now() + 60_000);
+    await vi.advanceTimersByTimeAsync(bridge.WORKER_REQUEST_TIMEOUT_MS);
+    expect(state).toEqual(["waiting"]);
+    answer(0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(state).toEqual(["m0"]);
+  });
+
+  it("still gives up on a dead worker after a freeze", async () => {
+    const { bridge, state } = await queueDecrypts(1);
+    vi.setSystemTime(Date.now() + 60_000);
+    await vi.advanceTimersByTimeAsync(bridge.WORKER_REQUEST_TIMEOUT_MS + 1_000);
+    expect(state).toEqual(["main thread"]);
+  });
+});
+
+describe("bridge — the chat on screen", () => {
+  it("tells the worker, also one that is created later", async () => {
+    const bridge = await loadBridge();
+    bridge.focusCryptoRoom("!a:s");
+    expect(FakeWorker.instances).toHaveLength(0);
+    bridge.isCryptoWorkerSupported();
+    const [first] = FakeWorker.instances;
+    bridge.focusCryptoRoom("!a:s");
+    bridge.focusCryptoRoom("!b:s");
+    bridge.focusCryptoRoom(null);
+    expect(first.posted.map((p) => p.msg)).toEqual([
+      { type: "focus", room: "!a:s" },
+      { type: "focus", room: "!b:s" },
+      { type: "focus", room: null },
+    ]);
+    bridge.focusCryptoRoom("!c:s");
+    first.onerror?.({ message: "gone" });
+    bridge.isCryptoWorkerSupported();
+    void bridge.workerEncrypt(encryptParams).catch(() => undefined);
+    expect(FakeWorker.instances[1].posted[0].msg).toEqual({ type: "focus", room: "!c:s" });
+  });
+});
+
 describe("bridge — worker lifetime isolation", () => {
   it("releases every caller of a discarded worker for immediate fallback", async () => {
     const bridge = await loadBridge();
