@@ -834,6 +834,10 @@ export async function getDecryptedBlobForMessage(
     }
   }
 
+  // Opened on this device before: the decrypted bytes are in the media cache.
+  const cached = fileInfo.url ? await getMediaCache()?.get(fileInfo.url).catch(() => null) : null;
+  if (cached) return cached;
+
   // Server-side mxc URL — reuse the full retry + decrypt pipeline.
   return await downloadAndDecrypt(
     fileInfo,

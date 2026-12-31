@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import { FORWARD_SOURCE_LIMIT_MS } from "./forward-source-limit";
 import { sendExternalShareFiles, type ExternalShareSendDeps } from "./send-external-share";
 import type { FileInfo } from "@/entities/chat/model/types";
 
@@ -92,6 +93,43 @@ describe("sendExternalShareFiles", () => {
 
     expect(result.sent).toBe(0);
     expect(result.failedFiles).toHaveLength(2);
+    expect(result.captionUnsent).toBe(true);
     expect(deps.sendText).not.toHaveBeenCalled();
+  });
+
+  it("reports a caption that could not be saved", async () => {
+    const { deps } = makeDeps({ sendText: vi.fn(async () => false) });
+    const result = await sendExternalShareFiles([info("doc.pdf", "application/pdf")], "hello", deps);
+    expect(result).toEqual({ sent: 1, failedFiles: [], captionUnsent: true });
+  });
+
+  it("gives up on a file that never arrives, and goes on with the next one", async () => {
+    vi.useFakeTimers();
+    const cloud = info("cloud.pdf", "application/pdf");
+    const { deps, calls } = makeDeps({
+      readBlob: vi.fn((uri: string) => uri.endsWith("cloud.pdf") ? new Promise<Blob>(() => {}) : Promise.resolve(new Blob(["x"]))),
+    });
+
+    const sending = sendExternalShareFiles([cloud, info("local.pdf", "application/pdf")], "", deps);
+    await vi.advanceTimersByTimeAsync(FORWARD_SOURCE_LIMIT_MS);
+
+    expect(await sending).toEqual({ sent: 1, failedFiles: [cloud] });
+    expect(calls).toEqual(["file:local.pdf"]);
+  });
+
+  it("sends nothing more once it is cancelled", async () => {
+    const cancel = new AbortController();
+    const { deps, calls } = makeDeps();
+    vi.mocked(deps.sendFile).mockImplementation(async (file: File) => {
+      calls.push(`file:${file.name}`);
+      cancel.abort();
+      return true;
+    });
+
+    await sendExternalShareFiles(
+      [info("a.pdf", "application/pdf"), info("b.pdf", "application/pdf")], "two files", deps, cancel.signal,
+    );
+
+    expect(calls).toEqual(["file:a.pdf"]);
   });
 });

@@ -461,6 +461,7 @@ export const en = {
   "forward.searchPlaceholder": "Search chats...",
   "forward.noChats": "No chats found",
   "forward.sending": "Sending...",
+  "forward.waitOrCancel": "The forward is still being prepared. Wait, or cancel it.",
   "forward.message": "Forwarded message",
   "forward.showSender": "Show sender name",
   "forward.hideSender": "Hide sender name",

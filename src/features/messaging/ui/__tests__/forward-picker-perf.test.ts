@@ -38,7 +38,6 @@ const mockChatStore = {
   forwardingMessages: [],
   getRoomMemberCount: vi.fn(() => 5),
   saveForwardDraft: vi.fn(),
-  saveBulkForwardDraft: vi.fn(),
   setActiveRoom: vi.fn(),
   exitSelectionMode: vi.fn(),
   cancelForward: vi.fn(),

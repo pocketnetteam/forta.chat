@@ -39,8 +39,7 @@ import { unreadPeerHangupCount, unreadCountWithoutHangups, hasCallEvent } from "
 import { createHangupGapCounter } from "./hangup-gap-counter";
 import { callHangupRuleSince } from "@/shared/lib/push/call-hangup-push-rule";
 import { callSelectAnswerRuleSince } from "@/shared/lib/push/call-select-answer-push-rule";
-import { buildExternalShareForward } from "../lib/external-share-forward";
-import type { ExternalShareData } from "@/shared/lib/share-target";
+import { createForwardDrafts } from "./forward-drafts";
 import {
   readJoinRule,
   getMyPowerLevel,
@@ -71,8 +70,8 @@ import type { ChatDbKit, ParsedMessage, LocalRoom } from "@/shared/lib/local-db"
 import type { RoomChange } from "@/shared/lib/local-db";
 import { ChatDatabase, useLiveQuery, localToMessage, localToMessages, deriveOutboundStatus, readUserAliases, needsSystemPreviewRepair } from "@/shared/lib/local-db";
 import { logCatch } from "@/shared/lib/log-catch";
-import type { ChatRoom, FileInfo, ForwardingMessage, LinkPreview, Message, PeerKeysStatus, PollInfo, ReplyTo, TransferInfo } from "./types";
-import { MessageStatus, MessageType, POST_SHARE_ROOM_ID } from "./types";
+import type { ChatRoom, FileInfo, LinkPreview, Message, PeerKeysStatus, PollInfo, ReplyTo, TransferInfo } from "./types";
+import { MessageStatus, MessageType } from "./types";
 import { resolveCachedRoomsAddress } from "./cached-rooms-address";
 
 /** How long boot waits for the SDK's own push rules before fetching them. */
@@ -596,20 +595,6 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   const messages = shallowRef<Record<string, Message[]>>({});
   const typing = ref<Record<string, string[]>>({});
   const replyingTo = ref<ReplyTo | null>(null);
-  const forwardingMessage = ref<ForwardingMessage | null>(null);
-  /** True only when initForward is called (context menu) — NOT on draft restore */
-  const forwardPickerRequested = ref(false);
-  const forwardDrafts = new Map<string, ForwardingMessage>();
-  // Bulk forward (additive, sits alongside singular `forwardingMessage`).
-  // Mirrors the singular draft-flow (save per-target, restore on room-switch,
-  // preview bar + composer, send on tap) — NOT immediate dispatch. That matches
-  // the Telegram/Element UX where the user lands in the target room first and
-  // optionally types a caption before shipping the batch.
-  const forwardingMessages = ref<Message[]>([]);
-  const bulkForwardDrafts = new Map<string, Message[]>();
-  // Per-session toggle: if false, forwarded messages are shipped without
-  // the `forwarded_from` attribution (Telegram "hide sender" option).
-  const bulkForwardWithSenderInfo = ref(true);
   const isDetachedFromLatest = ref(false);
   /** Bumped by setActiveRoom whenever the active room changes (leaving and
    *  re-entering the same room included). History work started for the
@@ -1072,103 +1057,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     selectedMessageIds.value = new Set();
   };
 
-  const initForward = (message: Message) => {
-    forwardPickerRequested.value = true;
-    forwardingMessage.value = {
-      id: message.id,
-      roomId: message.roomId,
-      senderId: message.forwardedFrom?.senderId ?? message.senderId,
-      senderName: message.forwardedFrom?.senderName
-        ?? getDisplayName(message.forwardedFrom?.senderId ?? message.senderId),
-      content: message.content,
-      type: message.type,
-      fileInfo: message.fileInfo,
-      forwardedFrom: message.forwardedFrom,
-      withSenderInfo: true,
-      sourceTimestamp: message.timestamp,
-      pollInfo: message.pollInfo,
-      transferInfo: message.transferInfo,
-      callLinkInfo: message.callLinkInfo,
-    };
-  };
-
-  /** Initialize forwarding from an external share (system Share Sheet).
-   *  Creates a synthetic ForwardingMessage and opens the ForwardPicker. */
-  const initExternalShare = (data: ExternalShareData) => {
-    forwardPickerRequested.value = true;
-    forwardingMessage.value = buildExternalShareForward(data);
-  };
-
-  /** Initialize forwarding a channel post link. Opens ForwardPicker. */
-  const initPostForward = (postLink: string, channelName?: string) => {
-    forwardPickerRequested.value = true;
-    forwardingMessage.value = {
-      id: `__post_share_${Date.now()}`,
-      roomId: POST_SHARE_ROOM_ID,
-      senderId: "",
-      senderName: channelName,
-      content: postLink,
-      type: MessageType.text,
-      withSenderInfo: false,
-    };
-  };
-
-  const cancelForward = () => {
-    // Also remove from drafts so it doesn't resurrect on room switch
-    const roomId = activeRoomId.value;
-    if (roomId) forwardDrafts.delete(roomId);
-    forwardingMessage.value = null;
-    // Clear bulk selection too — a single "cancel" should close both modes.
-    forwardingMessages.value = [];
-  };
-
-  /** Start a bulk-forward session with the currently selected messages.
-   *  Does NOT replace the singular flow — legacy single-message forward
-   *  (context menu → ForwardPicker draft → target room input) keeps working. */
-  const initBulkForward = (msgs: Message[]) => {
-    if (msgs.length === 0) return;
-    forwardingMessages.value = [...msgs];
-    forwardPickerRequested.value = true;
-  };
-
-  /** Persist the current bulk selection to drafts keyed by target room so it
-   *  survives the room-switch watcher (same trick the singular flow uses). */
-  const saveBulkForwardDraft = (targetRoomId: string) => {
-    if (forwardingMessages.value.length > 0) {
-      bulkForwardDrafts.set(targetRoomId, [...forwardingMessages.value]);
-    } else {
-      bulkForwardDrafts.delete(targetRoomId);
-    }
-  };
-
-  const restoreBulkForwardDraft = (roomId: string) => {
-    const draft = bulkForwardDrafts.get(roomId);
-    forwardingMessages.value = draft ? [...draft] : [];
-  };
-
-  /** Clear the bulk forward — both the in-flight array and any saved draft
-   *  for the given (or active) room. Use after Send or when user cancels. */
-  const cancelBulkForward = (roomId?: string) => {
-    const key = roomId ?? activeRoomId.value;
-    if (key) bulkForwardDrafts.delete(key);
-    forwardingMessages.value = [];
-    bulkForwardWithSenderInfo.value = true; // reset to default for next session
-  };
-
-  /** Save current forward to drafts for the given room (called on room switch) */
-  const saveForwardDraft = (roomId: string) => {
-    if (forwardingMessage.value) {
-      forwardDrafts.set(roomId, { ...forwardingMessage.value });
-    } else {
-      forwardDrafts.delete(roomId);
-    }
-  };
-
-  /** Restore forward draft for the given room (called on room switch) */
-  const restoreForwardDraft = (roomId: string) => {
-    const draft = forwardDrafts.get(roomId);
-    forwardingMessage.value = draft ? { ...draft } : null;
-  };
+  const { clearForwards, ...forwards } = createForwardDrafts((address) => getDisplayName(address));
 
   // Server-synced pinned messages (m.room.pinned_events state event)
   const pinnedMessages = ref<Message[]>([]);
@@ -8826,8 +8715,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     aliasUpdatedAtCache.value = {};
     selectionMode.value = false;
     selectedMessageIds.value = new Set();
-    forwardingMessage.value = null;
-    forwardingMessages.value = [];
+    clearForwards();
     pinnedMessages.value = [];
     pinnedMessageIndex.value = 0;
     pinnedRoomIds.value = new Set();
@@ -8892,20 +8780,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     enterDetachedMode,
     enterSelectionMode,
     exitSelectionMode,
-    forwardingMessage,
-    forwardingMessages,
-    forwardPickerRequested,
-    bulkForwardWithSenderInfo,
-    initForward,
-    initBulkForward,
-    saveBulkForwardDraft,
-    restoreBulkForwardDraft,
-    cancelBulkForward,
-    initExternalShare,
-    initPostForward,
-    cancelForward,
-    saveForwardDraft,
-    restoreForwardDraft,
+    ...forwards,
     getDisplayName,
     getCanonicalDisplayName,
     /** Read-only: lets name caches track getDisplayName's Matrix-name source. */

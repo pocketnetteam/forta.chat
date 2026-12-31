@@ -463,6 +463,7 @@ export const ru: Record<TranslationKey, string> = {
   "forward.searchPlaceholder": "Поиск чатов...",
   "forward.noChats": "Чаты не найдены",
   "forward.sending": "Отправка...",
+  "forward.waitOrCancel": "Пересылка ещё готовится. Подождите или отмените её.",
   "forward.message": "Пересланное сообщение",
   "forward.showSender": "Показать имя отправителя",
   "forward.hideSender": "Скрыть имя отправителя",

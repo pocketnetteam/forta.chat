@@ -35,7 +35,6 @@ vi.mock("@/entities/chat", () => ({
     forwardingMessage: null,
     getRoomMemberCount: vi.fn(() => 0),
     saveForwardDraft: vi.fn(),
-    saveBulkForwardDraft: vi.fn(),
     setActiveRoom: vi.fn(),
     exitSelectionMode: vi.fn(),
     cancelForward: vi.fn(),

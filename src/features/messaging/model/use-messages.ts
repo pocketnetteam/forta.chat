@@ -14,12 +14,13 @@ import type { QueuedMessage } from "@/shared/lib/offline-queue";
 import { isChatDbReady, getChatDb, isFileTooLargeError } from "@/shared/lib/local-db";
 import { detectUrl, fetchPreview } from "./use-link-preview";
 import { getDecryptedBlobForMessage } from "./use-file-download";
-import { withTimeout } from "@/shared/lib/with-timeout";
+import { withDeadline, withTimeout } from "@/shared/lib/with-timeout";
 import type { LocalMessageStatus } from "@/shared/lib/local-db/schema";
 import { useBugReport } from "@/features/bug-report";
 import { tRaw } from "@/shared/lib/i18n";
 import { useToast } from "@/shared/lib/use-toast";
 import { isServerEventId } from "./redact-target";
+import { createSourceLimit, FORWARD_SOURCE_LIMIT_MS } from "./forward-source-limit";
 import { SendError, sendDiag } from "./send-errors";
 import { reportSendError } from "./send-error-bus";
 import { optimizeChatImage } from "@/shared/lib/upload-image";
@@ -28,10 +29,18 @@ import { isOverUploadLimit } from "@/shared/lib/media-upload-limit";
 /** A GIF or a sticker comes from its own host. Longer than this, the user taps again. */
 const REMOTE_IMAGE_TIMEOUT_MS = 30_000;
 
-/** Bulk forward is sequential (WEE-98) — cap each item so one hung media
- *  download/upload can't block every later message. Covers the worst-case
- *  media chain: download+decrypt source blob, encrypt, upload, send. */
-const FORWARD_ITEM_TIMEOUT_MS = 5 * 60 * 1000;
+/** What forwarding needs of a message. */
+type ForwardSource = Pick<
+  Message,
+  "id" | "content" | "senderId" | "timestamp" | "type" | "fileInfo" | "forwardedFrom" | "roomId"
+>;
+
+interface ForwardLimits {
+  /** Cancels the forward as long as nothing is saved. */
+  signal?: AbortSignal;
+  /** How long the download of the original may take. */
+  downloadMs?: number;
+}
 
 const MIME_EXT_FALLBACK: Record<string, string> = {
   heic: "image/heic",
@@ -312,7 +321,12 @@ export function useMessages() {
    *  preserve the share/forward intent or restore the input). */
   const sendFile = async (
     file: File,
-    options: { forwardedFrom?: { senderId: string; senderName?: string }; roomId?: string } = {},
+    options: {
+      forwardedFrom?: { senderId: string; senderName?: string };
+      roomId?: string;
+      /** Cancels the send as long as nothing is saved. */
+      signal?: AbortSignal;
+    } = {},
   ): Promise<boolean> => {
     sendDiag("file:start", { name: file?.name, size: file?.size });
     const roomId = options.roomId ?? chatStore.activeRoomId;
@@ -331,6 +345,7 @@ export function useMessages() {
     // for non-HEIC inputs, so calling it unconditionally is safe and keeps
     // the two send paths symmetric.
     const processedFile = await convertHeicToJpeg(file);
+    if (options.signal?.aborted) return false;
 
     // Determine message type from MIME (with fallback for HEIC/extension-only files).
     // Audio MIME deliberately routes to MessageType.file: voice recordings have
@@ -424,6 +439,8 @@ export function useMessages() {
       body?: string;
       /** Measured from the file when omitted. */
       dimensions?: { w: number; h: number };
+      /** Cancels the send as long as nothing is saved. */
+      signal?: AbortSignal;
     } = {},
   ): Promise<boolean> => {
     sendDiag("image:start", { name: file?.name, size: file?.size });
@@ -448,6 +465,7 @@ export function useMessages() {
     const processedFile = options.forwardedFrom ? converted : await optimizeChatImage(converted);
 
     const dimensions = options.dimensions ?? await getImageDimensions(processedFile);
+    if (options.signal?.aborted) return false;
     const imageMime = resolveMime(processedFile);
     const localBlobUrl = URL.createObjectURL(processedFile);
 
@@ -1003,13 +1021,14 @@ export function useMessages() {
       sourceTimestamp: number;
     },
     targetRoomId?: string,
+    limits: ForwardLimits = {},
   ): Promise<boolean> => {
     const roomId = targetRoomId ?? chatStore.activeRoomId;
-    if (!roomId) return false;
+    if (!roomId || limits.signal?.aborted) return false;
 
     // Media branch — re-upload the original bytes through the per-type pipeline.
     if (source && source.type !== MessageType.text && source.fileInfo) {
-      return await forwardMediaMessage(content, forwardMeta, source, roomId);
+      return await forwardMediaMessage(forwardMeta, source, roomId, limits);
     }
 
     if (!content.trim()) return false;
@@ -1040,11 +1059,12 @@ export function useMessages() {
         });
         return true;
       } catch (e) {
-        // The transaction rolled back, so no bubble is left behind.
-        console.error("[sendForward] Dexie path failed:", {
+        // The transaction rolled back: no bubble is left behind. Sending it past
+        // the outbox would overtake what waits there.
+        console.error("[sendForward] Could not persist the forward:", {
           roomId, error: (e as Error).message, stack: (e as Error).stack,
         });
-        console.warn("[sendForward] Falling back to legacy path");
+        return false;
       }
     }
 
@@ -1079,14 +1099,13 @@ export function useMessages() {
     }
   };
 
-  /** Re-upload a media message into the active room as part of a forward.
+  /** Re-upload a media message into a room as part of a forward.
    *  Downloads the original blob (or reuses a local blob URL when the source
    *  was sent from this device and is still cached), wraps it in a File, and
    *  dispatches through the per-type send pipeline so the recipient gets a
    *  real m.image / m.file / m.audio event with the attachment — not a text
    *  body «Image» without payload (the pre-fix bug behind #311, #702). */
   const forwardMediaMessage = async (
-    caption: string,
     forwardMeta: { senderId: string; senderName?: string } | undefined,
     source: {
       type: MessageType;
@@ -1099,11 +1118,13 @@ export function useMessages() {
     /** Required: downloading the source takes time, and the user may open
      *  another chat before it is done. */
     targetRoomId: string,
+    { signal, downloadMs = FORWARD_SOURCE_LIMIT_MS }: ForwardLimits,
   ): Promise<boolean> => {
+    const { fileInfo } = source;
     let blob: Blob | null;
     try {
-      blob = await getDecryptedBlobForMessage({
-        fileInfo: source.fileInfo,
+      blob = await withDeadline((stop) => getDecryptedBlobForMessage({
+        fileInfo,
         roomId: source.roomId,
         // Pass the *source* sender + timestamp so downloadAndDecrypt builds
         // the same event shape pcrypto used when the original was sent.
@@ -1111,49 +1132,40 @@ export function useMessages() {
         // sensitive key resolution.
         senderId: source.sourceSenderId,
         timestamp: source.sourceTimestamp,
-      });
+      }, stop), downloadMs, "Forward download", signal);
     } catch (e) {
-      console.error("[sendForward] Failed to fetch source blob:", e);
+      console.error(`[sendForward] Failed to fetch the source of ${source.sourceMessageId}:`, e);
       return false;
     }
     if (!blob) {
-      console.error("[sendForward] forwardMedia: source blob unavailable");
+      console.error(`[sendForward] No source blob for ${source.sourceMessageId}`);
       return false;
     }
 
-    const fileName = source.fileInfo.name || "forwarded";
-    const fileType = source.fileInfo.type || blob.type || "application/octet-stream";
+    const fileName = fileInfo.name || "forwarded";
+    const fileType = fileInfo.type || blob.type || "application/octet-stream";
     const file = new File([blob], fileName, { type: fileType });
-    const trimmedCaption = caption.trim();
+    const target = { forwardedFrom: forwardMeta, roomId: targetRoomId };
 
     switch (source.type) {
-      case MessageType.image:
+      case MessageType.image: {
+        // The caption belongs to the picture; a comment of the user is a message of its own.
+        const caption = fileInfo.caption?.trim();
         return await sendImage(file, {
-          caption: trimmedCaption || undefined,
-          forwardedFrom: forwardMeta,
-          roomId: targetRoomId,
+          ...target,
+          ...(caption ? { caption, captionAbove: fileInfo.captionAbove } : {}),
+          signal,
         });
+      }
       case MessageType.audio:
-        return await sendAudio(file, {
-          duration: source.fileInfo.duration,
-          waveform: source.fileInfo.waveform,
-          forwardedFrom: forwardMeta,
-          roomId: targetRoomId,
-        });
+        return await sendAudio(file, { ...target, duration: fileInfo.duration, waveform: fileInfo.waveform });
       case MessageType.videoCircle:
-        return await sendVideoCircle(file, {
-          duration: source.fileInfo.duration,
-          forwardedFrom: forwardMeta,
-          roomId: targetRoomId,
-        });
+        return await sendVideoCircle(file, { ...target, duration: fileInfo.duration });
       case MessageType.video:
       case MessageType.file:
-        return await sendFile(file, { forwardedFrom: forwardMeta, roomId: targetRoomId });
+        return await sendFile(file, { ...target, signal });
       default:
-        console.warn(
-          "[sendForward] forwardMedia: unsupported source type, falling back to text:",
-          source.type,
-        );
+        console.warn("[sendForward] forwardMedia: unsupported source type:", source.type);
         return false;
     }
   };
@@ -1276,10 +1288,10 @@ export function useMessages() {
     }
   };
 
-  /** Forward multiple messages to a target room in one batch. Additive
-   *  counterpart to singular sendForward — keeps the legacy flow intact.
-   *  Messages are replayed in source-timestamp order, each as its own
-   *  `m.room.message` event with a `forwarded_from` attribution field. */
+  /** Forward several messages to one room, each as its own event, in the order
+   *  they were written. Strictly one after another: the outbox sends in the order
+   *  of enqueueing, and a parallel map scrambled the recipient's order (WEE-98).
+   *  A message that fails does not stop the others. */
   const forwardMessages = async (
     sourceMessageIds: string[],
     targetRoomId: string,
@@ -1292,66 +1304,31 @@ export function useMessages() {
        * `chatStore.messages[source]` is often empty — looking up by id alone
        * silently forwarded nothing.
        */
-      sources?: Array<Pick<Message, "id" | "content" | "senderId" | "timestamp" | "type" | "fileInfo" | "roomId">>;
+      sources?: ForwardSource[];
+      /** Stops before the next message. */
+      signal?: AbortSignal;
+      /** Called for each message as soon as it is in the outbox. */
+      onQueued?: (messageId: string) => void;
     },
   ): Promise<{ succeeded: number; failed: number }> => {
     if (sourceMessageIds.length === 0) return { succeeded: 0, failed: 0 };
     const withSenderInfo = opts?.withSenderInfo ?? true;
 
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) {
-      return { succeeded: 0, failed: sourceMessageIds.length };
-    }
-
-    // Collect source messages across all rooms (selection may span rooms in theory,
-    // though the current UI path feeds us only the active room's selection).
-    // We need type + fileInfo + roomId so media forwards can re-upload through
-    // the per-type pipeline instead of collapsing into a text body «Image»
-    // without attachment (the pre-fix bug behind #311, #702).
-    const idSet = new Set(sourceMessageIds);
-    const collected: Array<{
-      id: string;
-      content: string;
-      senderId: string;
-      timestamp: number;
-      type: MessageType;
-      fileInfo?: FileInfo;
-      roomId: string;
-    }> = [];
-    // Prefer the explicit multi-select snapshot (and the in-flight
-    // forwardingMessages draft) over live room lists. ForwardPicker switches
-    // activeRoom to the target BEFORE Send, so activeMessages no longer holds
-    // the source selection; Dexie also keeps most rooms out of
-    // chatStore.messages until they are opened.
-    const seen = new Set<string>();
-    const pools: Array<Iterable<{
-      id: string;
-      content: string;
-      senderId: string;
-      timestamp: number;
-      type: MessageType;
-      fileInfo?: FileInfo;
-      roomId: string;
-    }>> = [
+    // Prefer the explicit multi-select snapshot over live room lists:
+    // ForwardPicker switches activeRoom to the target BEFORE Send, so
+    // activeMessages no longer holds the source selection; Dexie also keeps most
+    // rooms out of chatStore.messages until they are opened.
+    const missing = new Set(sourceMessageIds);
+    const collected: ForwardSource[] = [];
+    const pools: Iterable<ForwardSource>[] = [
       opts?.sources ?? [],
       chatStore.forwardingMessages ?? [],
       chatStore.activeMessages ?? [],
       ...Object.values(chatStore.messages),
     ];
-    for (const roomMessages of pools) {
-      for (const m of roomMessages) {
-        if (idSet.has(m.id) && !seen.has(m.id)) {
-          seen.add(m.id);
-          collected.push({
-            id: m.id,
-            content: m.content,
-            senderId: m.senderId,
-            timestamp: m.timestamp,
-            type: m.type,
-            fileInfo: m.fileInfo,
-            roomId: m.roomId,
-          });
-        }
+    for (const pool of pools) {
+      for (const m of pool) {
+        if (missing.delete(m.id)) collected.push(m);
       }
     }
     if (collected.length === 0) {
@@ -1361,101 +1338,35 @@ export function useMessages() {
       );
       return { succeeded: 0, failed: sourceMessageIds.length };
     }
-    // Ship in original chronological order so recipients see the conversation flow.
     collected.sort((a, b) => a.timestamp - b.timestamp);
 
-    // Sends ONE forwarded message; throws on failure. Invoked strictly
-    // sequentially below — SyncEngine is FIFO, so enqueue order is send order,
-    // and a parallel map would race the enqueues and scramble the recipient's
-    // order (WEE-98).
-    const sendOne = async (src: (typeof collected)[number]): Promise<void> => {
-      const senderName = chatStore.getDisplayName(src.senderId);
-      const fwdMeta = withSenderInfo ? { senderId: src.senderId, senderName } : undefined;
-
-      // Media branch — reuse the singular forwardMediaMessage path. It
-      // re-uploads the original blob via sendImage/sendFile/sendAudio so
-      // the recipient receives a real attachment, not a text body.
-      if (src.type !== MessageType.text && src.fileInfo) {
-        const ok = await forwardMediaMessage(src.content, fwdMeta, {
+    let succeeded = 0;
+    const sourceLimit = createSourceLimit();
+    for (const src of collected) {
+      if (opts?.signal?.aborted) break;
+      // As for a single forward: a message that was itself forwarded keeps its author.
+      const authorId = src.forwardedFrom?.senderId ?? src.senderId;
+      const author = withSenderInfo
+        ? { senderId: authorId, senderName: src.forwardedFrom?.senderName ?? chatStore.getDisplayName(authorId) }
+        : undefined;
+      try {
+        const isQueued = await sendForward(src.content, author, src.fileInfo && {
           type: src.type,
           fileInfo: src.fileInfo,
           sourceMessageId: src.id,
           roomId: src.roomId,
           sourceSenderId: src.senderId,
           sourceTimestamp: src.timestamp,
-        }, targetRoomId);
-        if (!ok) throw new Error(`forwardMedia failed for ${src.id}`);
-        return;
-      }
-
-      if (isChatDbReady()) {
-        try {
-          const dbKit = getChatDb();
-          const localMsg = await dbKit.messages.createLocal({
-            roomId: targetRoomId,
-            senderId: authStore.address ?? "",
-            content: src.content,
-            type: MessageType.text,
-            forwardedFrom: fwdMeta,
-          });
-          await dbKit.syncEngine.enqueue(
-            "send_message",
-            targetRoomId,
-            fwdMeta
-              ? { content: src.content, forwardedFrom: fwdMeta }
-              : { content: src.content },
-            localMsg.clientId,
-          );
-          return;
-        } catch (e) {
-          console.warn("[use-messages] Dexie bulk forward failed, falling back:", e);
-        }
-      }
-
-      // Legacy fallback — direct encrypted/plaintext send to target room.
-      const roomCrypto = await getSendCrypto(targetRoomId);
-      if (roomCrypto?.canBeEncrypt()) {
-        const encrypted = await roomCrypto.encryptEvent(src.content);
-        if (withSenderInfo) {
-          (encrypted as Record<string, unknown>).forwarded_from = {
-            sender_id: src.senderId,
-            sender_name: senderName,
-          };
-        }
-        await matrixService.sendEncryptedText(targetRoomId, encrypted);
-      } else {
-        // Defense in depth: bulk forward multiplies the leak across N
-        // target rooms — the per-item try/catch in the sequential loop
-        // keeps going so one locked room does not block the others.
-        if (roomCrypto?.requiresEncryption()) {
-          throw new Error(`${ENCRYPTION_REQUIRED_NO_KEYS} — bulk forward to ${targetRoomId}`);
-        }
-        const payload: Record<string, unknown> = {
-          body: src.content,
-          msgtype: "m.text",
-        };
-        if (withSenderInfo) {
-          payload.forwarded_from = { sender_id: src.senderId, sender_name: senderName };
-        }
-        await matrixService.sendEncryptedText(targetRoomId, payload);
-      }
-    };
-
-    // Strictly sequential — one failure logs and moves on (same continue-on-error
-    // semantics the previous Promise.allSettled gave), but order is preserved.
-    // Per-item timeout: a hung send would otherwise block every later message.
-    let succeeded = 0;
-    let failed = 0;
-    for (const src of collected) {
-      try {
-        await withTimeout(sendOne(src), FORWARD_ITEM_TIMEOUT_MS, `bulk forward ${src.id}`);
+        }, targetRoomId, { signal: opts?.signal, downloadMs: sourceLimit.remainingMs() });
+        if (!isQueued) throw new Error("not queued");
+        if (src.fileInfo) sourceLimit.renew();
         succeeded++;
+        opts?.onQueued?.(src.id);
       } catch (e) {
-        failed++;
         console.error("[use-messages] bulk forward failed for", src.id, e);
       }
     }
-    return { succeeded, failed };
+    return { succeeded, failed: collected.length - succeeded };
   };
 
   /** Delete multiple messages in one batch. Continues on individual failures —

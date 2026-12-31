@@ -85,14 +85,14 @@ describe("use-messages legacy path guards plaintext fallback", () => {
     expect(section).toContain("requiresEncryption");
   });
 
-  it("forwardMessages (bulk forward) refuses plaintext when encryption is required", () => {
+  it("forwardMessages (bulk forward) goes through the guarded sendForward path", () => {
     const source = getUseMessagesSource();
-    // Bulk-forward lives inside forwardMessages, identified by the
-    // "Legacy fallback — direct encrypted/plaintext send to target room." marker.
-    const fnIdx = source.indexOf("Legacy fallback — direct encrypted/plaintext send to target room");
+    // Each message is a single forward: no send of its own.
+    const fnIdx = source.indexOf("const forwardMessages = async");
     expect(fnIdx).toBeGreaterThan(-1);
-    const section = source.slice(fnIdx, fnIdx + 2000);
-    expect(section).toContain("requiresEncryption");
+    const section = source.slice(fnIdx, source.indexOf("\n  };", fnIdx));
+    expect(section).toContain("sendForward(");
+    expect(section).not.toMatch(/matrixService\.send/);
   });
 
   it("sendTransferMessage goes through the guarded sendMessage path", () => {
@@ -125,8 +125,8 @@ describe("shared error tag ensures consistent log grep", () => {
     const source = getUseMessagesSource();
     const throws = source.match(/throw new Error\(`\$\{ENCRYPTION_REQUIRED_NO_KEYS\}/g) ?? [];
     // sendMessage legacy (also carries transfers), drainOfflineQueue, sendReply legacy,
-    // sendForward legacy, editMessage legacy, forwardMessages bulk — 6 sites.
-    expect(throws.length).toBe(6);
+    // sendForward legacy (also carries bulk forwards), editMessage legacy — 5 sites.
+    expect(throws.length).toBe(5);
   });
 });
 

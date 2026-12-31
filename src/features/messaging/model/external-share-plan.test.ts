@@ -124,6 +124,13 @@ describe("buildForwardSharePlan", () => {
     expect(plan.files[0]).toMatchObject({ timestamp: 5, senderId: "PSender" });
   });
 
+  it("decrypts a file that was itself a forward with the key of who sent it here", () => {
+    const plan = buildForwardSharePlan(fwd({
+      type: MessageType.image, fileInfo: file(), senderId: "PAuthor", sourceSenderId: "PSender",
+    }));
+    expect(plan.files[0].senderId).toBe("PSender");
+  });
+
   it("shares a forwarded poll as text", () => {
     const pollInfo = { question: "Q", options: [{ id: "1", text: "A" }], votes: {} };
     expect(buildForwardSharePlan(fwd({ type: MessageType.poll, content: "Q", pollInfo })).text).toBe("Q\n• A");
