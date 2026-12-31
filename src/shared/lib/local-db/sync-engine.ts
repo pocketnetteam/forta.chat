@@ -41,6 +41,8 @@ export const AUTO_RETRY_MAX_AGE_MS = 10 * 60_000;
 /** The same text sent again while an unsent copy has waited at least this long
  *  is a retyped message, not a deliberate repeat. */
 export const DUPLICATE_TEXT_MIN_AGE_MS = 20_000;
+/** Up to this length people repeat the same words on purpose. */
+const SHORT_ANSWER_LENGTH = 10;
 
 /** Max rooms processed concurrently (WEE-94). Outbound ops stay strictly FIFO
  *  *within* a room (message order is a hard invariant), but a slow room —
@@ -1824,18 +1826,25 @@ export class SyncEngine {
    *  both would deliver it twice as soon as the connection is back, so keep the
    *  waiting copy (its transaction ID may already have reached the server) and
    *  push it. Returns true when such a copy exists and nothing new must be sent. */
-  async resumeWaitingText(roomId: string, content: string): Promise<boolean> {
+  async resumeWaitingText(roomId: string, content: string, replyToEventId?: string): Promise<boolean> {
     const now = Date.now();
     const candidates = await this.db.pendingOps.where("[roomId+createdAt]")
       .between([roomId, 0], [roomId, now - DUPLICATE_TEXT_MIN_AGE_MS], true, true)
       .filter(op => op.type === "send_message" && op.payload.content === content
-        && !op.payload.replyToEventId && !op.payload.forwardedFrom
+        && op.payload.replyToEventId === replyToEventId && !op.payload.forwardedFrom
         && (op.status !== "failed" || now - (op.failedAt ?? op.createdAt) <= AUTO_RETRY_MAX_AGE_MS))
       .toArray();
+    // After anything newer in the chat a short text ("yes") answers something
+    // else. A long one, or a reply to the same message, is still the same.
+    const mustBeLast = !replyToEventId && content.length <= SHORT_ANSWER_LENGTH;
+    const last = mustBeLast && candidates.length > 0 ? await this.messageRepo.getLastNonDeleted(roomId) : undefined;
     for (const op of candidates) {
+      if (mustBeLast && op.clientId !== last?.clientId) continue;
       const msg = await this.messageRepo.getByClientId(op.clientId);
       if (!msg || msg.softDeleted || msg.eventId || msg.status === "synced") continue;
+      this.trace(op, `typed again, the waiting copy (${op.status}) stays`, now);
       if (op.status === "failed") await this.resetFailedOps("typed again", op.id);
+      else await this.db.pendingOps.update(op.id!, { nextAttemptAt: 0 });
       this.processQueue();
       return true;
     }

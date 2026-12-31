@@ -897,34 +897,31 @@ export function useMessages() {
       type: replyTo.type,
     };
 
-    // ── Dexie path: optimistic insert FIRST ──
+    // Like sendMessage: the bubble and its work are saved together, or neither.
     if (isChatDbReady()) {
-      let localClientId: string | undefined;
+      // The user may have opened another chat and begun a reply there.
+      const closeReply = () => { if (chatStore.replyingTo === replyTo) chatStore.replyingTo = null; };
       try {
         const dbKit = getChatDb();
-
-        // 1. Optimistic insert
-        const localMsg = await dbKit.messages.createLocal({
-          roomId,
-          senderId: authStore.address ?? "",
-          content: trimmed,
-          type: MessageType.text,
-          replyTo: replyToData,
+        const { db } = dbKit;
+        if (await dbKit.syncEngine.resumeWaitingText(roomId, trimmed, replyTo.id)) {
+          closeReply();
+          useToast().toast(tRaw("message.alreadyWaiting"), "info");
+          return true;
+        }
+        // Not-ready Matrix client (boot/re-init) → SyncEngine queues the op until
+        // ready instead of instant-fail (WEE-85).
+        const localMsg = await db.transaction("rw", [db.messages, db.rooms, db.pendingOps], async () => {
+          const local = await dbKit.messages.createLocal({
+            roomId, senderId: authStore.address ?? "", content: trimmed, type: MessageType.text, replyTo: replyToData,
+          });
+          await dbKit.syncEngine.enqueue("send_message", roomId,
+            { content: trimmed, replyToEventId: replyTo.id, ...(previewDismissed ? { noPreview: true } : {}) }, local.clientId);
+          return local;
         });
-        localClientId = localMsg.clientId;
-        chatStore.replyingTo = null;
+        closeReply();
 
-        // 2. Enqueue for background sync. Not-ready Matrix client (boot/re-init)
-        //    → SyncEngine queues the op until ready instead of instant-fail
-        //    (WEE-85). (no linkPreview — always async)
-        await dbKit.syncEngine.enqueue(
-          "send_message",
-          roomId,
-          { content: trimmed, replyToEventId: replyTo.id, ...(previewDismissed ? { noPreview: true } : {}) },
-          localMsg.clientId,
-        );
-
-        // 4. Async preview fetch — fire-and-forget, skip if user dismissed preview
+        // Async preview fetch — fire-and-forget, skip if user dismissed preview
         if (!previewDismissed) {
           const url = detectUrl(trimmed);
           if (url) {
@@ -941,17 +938,8 @@ export function useMessages() {
 
         return true;
       } catch (e) {
-        console.error("[sendReply] Dexie path failed:", {
-          roomId, clientId: localClientId, error: (e as Error).message, stack: (e as Error).stack,
-        });
-        if (localClientId) {
-          try {
-            const dbKit = getChatDb();
-            await dbKit.messages.markFailed(localClientId, describeSendError(e));
-          } catch { /* already logging above */ }
-          return true;
-        }
-        console.warn("[sendReply] Falling back to legacy path");
+        console.error("[sendReply] Could not persist outgoing reply:", e);
+        return false; // Transaction rolled back. The text and the reply stay in the input.
       }
     }
 

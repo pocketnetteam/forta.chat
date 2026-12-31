@@ -7,6 +7,7 @@ import {
 import { EventWriter } from "../event-writer";
 import { UserRepository } from "../user-repository";
 import { AUTO_RETRY_MAX_AGE_MS, DUPLICATE_TEXT_MIN_AGE_MS } from "../sync-engine";
+import { MessageType } from "@/entities/chat/model/types";
 
 const matrix = {
   isReady: vi.fn(() => true),
@@ -58,6 +59,53 @@ describe("outbox — no duplicates, no surprise sends", () => {
     await age(clientId, 60_000);
     expect(await h.engine.resumeWaitingText(DEFAULT_ROOM_ID, "other")).toBe(false);
     expect(await h.engine.resumeWaitingText("!other:server", "ha")).toBe(false);
+  });
+
+  const incoming = (content: string) => h.db.messages.add({
+    eventId: "$" + content, clientId: "srv_$" + content, roomId: DEFAULT_ROOM_ID, senderId: "peer", content,
+    timestamp: Date.now() + 1, type: MessageType.text, status: "synced", version: 1, softDeleted: false,
+  });
+
+  it("a short answer to a newer message is not taken for the first one typed again", async () => {
+    matrix.isReady.mockReturnValue(false);
+    const { clientId } = await sendTextViaQueue(h, "yes");
+    await age(clientId, DUPLICATE_TEXT_MIN_AGE_MS + 1_000);
+    const question = await incoming("and tomorrow?");
+    expect(await h.engine.resumeWaitingText(DEFAULT_ROOM_ID, "yes")).toBe(false);
+
+    await h.db.messages.delete(question);
+    expect(await h.engine.resumeWaitingText(DEFAULT_ROOM_ID, "yes")).toBe(true);
+  });
+
+  it("a longer text typed again is kept once, whatever was written since", async () => {
+    matrix.isReady.mockReturnValue(false);
+    const { clientId } = await sendTextViaQueue(h, "I am at the station");
+    await age(clientId, DUPLICATE_TEXT_MIN_AGE_MS + 1_000);
+    await incoming("where are you?");
+    await sendTextViaQueue(h, "can you hear me?");
+    expect(await h.engine.resumeWaitingText(DEFAULT_ROOM_ID, "I am at the station")).toBe(true);
+  });
+
+  it("a reply typed again to the same message is kept once, to another message it is new", async () => {
+    matrix.isReady.mockReturnValue(false);
+    const { clientId } = await sendTextViaQueue(h, "yes");
+    await h.db.pendingOps.where("clientId").equals(clientId).modify({ payload: { content: "yes", replyToEventId: "$q1" } });
+    await age(clientId, DUPLICATE_TEXT_MIN_AGE_MS + 1_000);
+    expect(await h.engine.resumeWaitingText(DEFAULT_ROOM_ID, "yes", "$q2")).toBe(false);
+    expect(await h.engine.resumeWaitingText(DEFAULT_ROOM_ID, "yes")).toBe(false);
+    expect(await h.engine.resumeWaitingText(DEFAULT_ROOM_ID, "yes", "$q1")).toBe(true);
+  });
+
+  it("typing the text again ends the pause before the next attempt", async () => {
+    matrix.isReady.mockReturnValue(false);
+    const { clientId } = await sendTextViaQueue(h, "hello");
+    await vi.waitFor(async () => expect(await op(clientId)).toMatchObject({ status: "pending", lastAttemptAt: expect.any(Number) }));
+    await h.db.pendingOps.where("clientId").equals(clientId).modify({ nextAttemptAt: Date.now() + 30_000 });
+    matrix.isReady.mockReturnValue(true);
+    await age(clientId, DUPLICATE_TEXT_MIN_AGE_MS + 1_000);
+    expect(await h.engine.resumeWaitingText(DEFAULT_ROOM_ID, "hello")).toBe(true);
+    await waitUntilOpGone(h.db, clientId);
+    expect(matrix.sendEncryptedText).toHaveBeenCalledTimes(1);
   });
 
   it("does not send an old failed message by itself, but Retry still works", async () => {
