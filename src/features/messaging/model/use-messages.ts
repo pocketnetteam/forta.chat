@@ -328,7 +328,7 @@ export function useMessages() {
       signal?: AbortSignal;
     } = {},
   ): Promise<boolean> => {
-    sendDiag("file:start", { name: file?.name, size: file?.size });
+    sendDiag("file:start", { type: file?.type, size: file?.size });
     const roomId = options.roomId ?? chatStore.activeRoomId;
     if (!roomId || !file) {
       sendDiag("file:no-room-or-file", { hasRoom: !!roomId, hasFile: !!file });
@@ -336,7 +336,7 @@ export function useMessages() {
     }
 
     if (isOverUploadLimit(file.size)) {
-      console.warn(`[use-messages] File too large: ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
+      console.warn(`[use-messages] File too large: ${file.type} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
       reportSendError(new SendError("fileTooLarge", `File too large: ${file.name}`, { fileName: file.name, kind: "file" }, false));
       return false;
     }
@@ -443,7 +443,7 @@ export function useMessages() {
       signal?: AbortSignal;
     } = {},
   ): Promise<boolean> => {
-    sendDiag("image:start", { name: file?.name, size: file?.size });
+    sendDiag("image:start", { type: file?.type, size: file?.size });
     const roomId = options.roomId ?? chatStore.activeRoomId;
     if (!roomId || !file) {
       sendDiag("image:no-room-or-file", { hasRoom: !!roomId, hasFile: !!file });
@@ -451,7 +451,7 @@ export function useMessages() {
     }
 
     if (isOverUploadLimit(file.size)) {
-      console.warn(`[use-messages] Image too large: ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
+      console.warn(`[use-messages] Image too large: ${file.type} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
       reportSendError(new SendError("fileTooLarge", `Image too large: ${file.name}`, { fileName: file.name, kind: "image" }, false));
       return false;
     }
@@ -557,7 +557,7 @@ export function useMessages() {
       forwardedFrom?: { senderId: string; senderName?: string };
     } = {},
   ): Promise<boolean> => {
-    sendDiag("audio:start", { name: file?.name, size: file?.size });
+    sendDiag("audio:start", { type: file?.type, size: file?.size });
     const roomId = options.roomId ?? chatStore.activeRoomId;
     if (!roomId || !file) {
       sendDiag("audio:no-room-or-file", { hasRoom: !!roomId, hasFile: !!file });
@@ -565,7 +565,7 @@ export function useMessages() {
     }
 
     if (isOverUploadLimit(file.size)) {
-      console.warn(`[use-messages] Audio too large: ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
+      console.warn(`[use-messages] Audio too large: ${file.type} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
       reportSendError(new SendError("fileTooLarge", `Audio too large: ${file.name}`, { fileName: file.name, kind: "audio" }, false));
       return false;
     }
@@ -680,12 +680,12 @@ export function useMessages() {
       forwardedFrom?: { senderId: string; senderName?: string };
     } = {},
   ): Promise<boolean> => {
-    sendDiag("videoCircle:start", { name: file?.name, size: file?.size });
+    sendDiag("videoCircle:start", { type: file?.type, size: file?.size });
     const roomId = options.roomId ?? chatStore.activeRoomId;
     if (!roomId || !file) return false;
 
     if (isOverUploadLimit(file.size)) {
-      console.warn(`[use-messages] Video circle too large: ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
+      console.warn(`[use-messages] Video circle too large: ${file.type} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
       reportSendError(new SendError("fileTooLarge", `Video too large: ${file.name}`, { fileName: file.name, kind: "file" }, false));
       return false;
     }

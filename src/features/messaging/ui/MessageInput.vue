@@ -71,7 +71,7 @@ const takeUploadableFiles = (files: File[]): File[] => {
   for (const file of files) {
     if (isOverUploadLimit(file.size)) {
       rejected += 1;
-      console.warn(`[MessageInput] File too large: ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
+      console.warn(`[MessageInput] File too large: ${file.type} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
     } else {
       allowed.push(file);
     }
