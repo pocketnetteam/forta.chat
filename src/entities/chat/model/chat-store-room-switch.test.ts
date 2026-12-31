@@ -122,6 +122,7 @@ function makeKit(opts: {
 } = {}) {
   return {
     rooms: {
+      setUnreadCount: vi.fn(async () => {}),
       getAllRooms: vi.fn(async () => [makeLocalRoom("!a:s"), makeLocalRoom("!b:s")]),
       observeRoomChanges: vi.fn(() => () => {}),
       bulkSyncRooms: vi.fn(async () => {}),

@@ -1444,7 +1444,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     perfCount(`unreadCount:${source}`);
 
     if (chatDbKitRef.value) {
-      chatDbKitRef.value.db.rooms.update(roomId, { unreadCount: safeCount })
+      chatDbKitRef.value.rooms.setUnreadCount(roomId, safeCount)
         .catch((e: unknown) => console.warn(`[chat-store] _setUnreadCount(${source}) Dexie write failed:`, e));
     }
   };
@@ -4003,22 +4003,13 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
       if (updates.length === 0) return;
 
-      // Route every update through the single writer — bulks Dexie writes
-      // into one transaction and patches in-memory state synchronously.
-      await dbKit.db.transaction("rw", dbKit.db.rooms, async () => {
-        for (const { id, count } of updates) {
-          await dbKit.db.rooms.update(id, { unreadCount: count });
-        }
-      });
-
-      console.log(`[chat-store] synced unreadCount from Matrix for ${updates.length} room(s)`);
-
-      // Sync in-memory state through the unified writer so dexieRoomMap,
-      // rooms ref, and sortedRooms all update consistently (the Dexie write
-      // above already happened in a single tx for atomicity).
+      // The single writer patches dexieRoomMap, rooms and sortedRooms; its
+      // Dexie writes share one transaction (RoomRepository.patchRoom).
       for (const { id, count } of updates) {
         setUnreadCountFromMatrix(id, count);
       }
+
+      console.log(`[chat-store] synced unreadCount from Matrix for ${updates.length} room(s)`);
     } catch (e) {
       console.warn("[chat-store] syncAllUnreadFromMatrix failed:", e);
     }
@@ -8237,11 +8228,21 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     roomId: string,
     eventId: string,
     receiptTs: number,
+    room?: { findEventById?: (id: string) => { getSender?: () => string | undefined; getTs?: () => number } | undefined },
   ): Promise<number> => {
     // 1. In-memory (fast path — works for active room)
     const roomMessages = messages.value[roomId];
     const msg = roomMessages?.find(m => m.id === eventId);
     if (msg?.timestamp) return msg.timestamp;
+
+    // The SDK reports a receipt for every message that comes in, from its author:
+    // a read per message of a catch-up. My own messages may be stored with the
+    // time of this device, so for them the stored row decides.
+    const event = room?.findEventById?.(eventId);
+    if (event?.getSender?.() !== getMatrixClientService().getUserId()) {
+      const sentAt = event?.getTs?.();
+      if (sentAt) return sentAt;
+    }
 
     // 2. Dexie (background rooms where messages.value is empty)
     if (chatDbKitRef.value) {
@@ -8285,7 +8286,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
             _setUnreadCount(roomId, 0, "ownReceipt");
 
             // Async: resolve precise timestamp, then commit watermark to Dexie
-            resolveReceiptTimestamp(roomId, eventId, receiptTs).then(timestamp => {
+            resolveReceiptTimestamp(roomId, eventId, receiptTs, roomObj).then(timestamp => {
               if (timestamp > 0 && chatDbKitRef.value) {
                 chatDbKitRef.value.rooms.markAsRead(roomId, timestamp).catch(logCatch("[chat-store] Own read receipt write"));
               }
@@ -8295,7 +8296,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
           // Other user's receipt → advance outbound watermark (they read our messages)
           if (chatDbKitRef.value) {
-            resolveReceiptTimestamp(roomId, eventId, receiptTs).then(timestamp => {
+            resolveReceiptTimestamp(roomId, eventId, receiptTs, roomObj).then(timestamp => {
               if (timestamp > 0 && chatDbKitRef.value) {
                 chatDbKitRef.value.eventWriter.writeReceipt({
                   eventId,

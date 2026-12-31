@@ -119,6 +119,18 @@ describe("initChatDb deferred recovery (WEE-97 item 1)", () => {
     expect(spies.recoverStuckMedia).toHaveBeenCalledTimes(1);
   });
 
+  it("the rooms whose keys arrive together are retried together", async () => {
+    const retry = vi.spyOn(DecryptionWorker.prototype, "retryForRooms").mockResolvedValue(undefined);
+    const kit = initChatDb(freshUserId(), getRoomCrypto);
+    for (const id of ["!a", "!b", "!a", "!c"]) kit.retryRoomDecryption?.(id);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(spies.recoverLatestStuckMessages.mock.calls).toEqual([[["!a", "!b", "!c"]]]);
+    expect(retry.mock.calls).toEqual([[["!a", "!b", "!c"]]]);
+    kit.retryRoomDecryption?.("!a");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(retry).toHaveBeenLastCalledWith(["!a"]);
+  });
+
   it("runDeferredRecovery is idempotent", async () => {
     const kit = initChatDb(freshUserId(), getRoomCrypto);
 

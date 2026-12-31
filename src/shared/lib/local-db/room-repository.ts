@@ -43,8 +43,66 @@ export function needsSystemPreviewRepair(
     && update.lastMessageEventId === prev.lastMessageEventId;
 }
 
+/** A change of one row, made from the row as it is then. Nothing = no change. */
+type RoomPatch = (room: LocalRoom) => Partial<LocalRoom> | undefined;
+interface PatchBatch {
+  entries: Map<string, Array<{ patch: RoomPatch; changed: boolean }>>;
+  stored: Promise<void>;
+}
+
 export class RoomRepository {
+  /** The transaction of patchRoom() that still waits for its turn. */
+  private openBatch: PatchBatch | null = null;
+
   constructor(private db: ChatDatabase) {}
+
+  /**
+   * IndexedDB runs the write transactions of a table one after another. A
+   * catch-up after hours offline brings hundreds of unread counts, read marks
+   * and history holes; one transaction each, they kept the messages of the chat
+   * being opened waiting for up to ten seconds. So a change joins the
+   * transaction that still waits for its turn. Writers that read or set the
+   * same fields close it first (closeBatch): the order of the calls stays.
+   *
+   * @returns true when the row was changed; stored by then
+   */
+  private async patchRoom(roomId: string, patch: RoomPatch): Promise<boolean> {
+    // Inside a transaction it is a part of that one: waiting for another would deadlock.
+    const batch = Dexie.currentTransaction ? this.startBatch() : (this.openBatch ??= this.startBatch());
+    const entry = { patch, changed: false };
+    const entries = batch.entries.get(roomId);
+    if (entries) entries.push(entry);
+    else batch.entries.set(roomId, [entry]);
+    await batch.stored;
+    return entry.changed;
+  }
+
+  private startBatch(): PatchBatch {
+    const batch: PatchBatch = { entries: new Map(), stored: Promise.resolve() };
+    const close = () => { if (this.openBatch === batch) this.openBatch = null; };
+    batch.stored = this.db.transaction("rw", this.db.rooms, async () => {
+      await this.db.rooms.get(""); // answered when it is this transaction's turn
+      close();
+      const rooms = await this.db.rooms.bulkGet([...batch.entries.keys()]);
+      await Promise.all(rooms.map(async (room) => {
+        if (!room) return;
+        const changes: Partial<LocalRoom> = {};
+        for (const entry of batch.entries.get(room.id) ?? []) {
+          const change = entry.patch({ ...room, ...changes });
+          if (!change) continue;
+          entry.changed = true;
+          Object.assign(changes, change);
+        }
+        if (Object.keys(changes).length > 0) await this.db.rooms.update(room.id, changes);
+      }));
+    }).finally(close);
+    return batch;
+  }
+
+  /** Changes asked for from here on are stored after what the caller writes now. */
+  private closeBatch(): void {
+    this.openBatch = null;
+  }
 
   // ---------------------------------------------------------------------------
   // Reads
@@ -109,11 +167,13 @@ export class RoomRepository {
 
   /** Upsert a single room */
   async upsertRoom(room: LocalRoom): Promise<void> {
+    this.closeBatch();
     await this.db.rooms.put(room);
   }
 
   /** Bulk upsert rooms (after full sync) */
   async bulkUpsertRooms(rooms: LocalRoom[]): Promise<void> {
+    this.closeBatch();
     await this.db.rooms.bulkPut(rooms);
   }
 
@@ -158,6 +218,7 @@ export class RoomRepository {
   ): Promise<void> {
     if (roomUpdates.length === 0) return;
 
+    this.closeBatch();
     await this.db.transaction("rw", this.db.rooms, async () => {
       const ids = roomUpdates.map((u) => u.id);
       const existing = await this.db.rooms.bulkGet(ids);
@@ -429,7 +490,7 @@ export class RoomRepository {
 
   /** Set unread count */
   async setUnreadCount(roomId: string, count: number): Promise<void> {
-    await this.db.rooms.update(roomId, { unreadCount: count });
+    await this.patchRoom(roomId, () => ({ unreadCount: count }));
   }
 
   /** Recalculate unreadCount from watermarks + actual messages in Dexie.
@@ -476,26 +537,17 @@ export class RoomRepository {
 
   /** Update outbound read watermark (other party read our messages up to this timestamp) */
   async updateOutboundWatermark(roomId: string, timestamp: number): Promise<void> {
-    const room = await this.getRoom(roomId);
-    if (!room) return;
     // Watermark only moves forward (monotonic)
-    if (timestamp <= (room.lastReadOutboundTs ?? 0)) return;
-    await this.db.rooms.update(roomId, { lastReadOutboundTs: timestamp });
+    await this.patchRoom(roomId, (room) =>
+      timestamp > (room.lastReadOutboundTs ?? 0) ? { lastReadOutboundTs: timestamp } : undefined);
   }
 
   /** Update inbound read watermark + clear unread (we read messages up to this timestamp).
-   *  Uses atomic modify() to prevent race with concurrent writeMessage() unread increment.
+   *  Read and written in one transaction, so a concurrent unread increment is not lost.
    *  @returns true if the watermark moved forward (or unread was cleared for a new ts). */
-  async markAsRead(roomId: string, timestamp: number): Promise<boolean> {
-    let advanced = false;
-    await this.db.rooms.where("id").equals(roomId)
-      .modify((room: LocalRoom) => {
-        if (timestamp <= (room.lastReadInboundTs ?? 0)) return; // watermark only moves forward
-        room.lastReadInboundTs = timestamp;
-        room.unreadCount = 0;
-        advanced = true;
-      });
-    return advanced;
+  markAsRead(roomId: string, timestamp: number): Promise<boolean> {
+    return this.patchRoom(roomId, (room) =>
+      timestamp > (room.lastReadInboundTs ?? 0) ? { lastReadInboundTs: timestamp, unreadCount: 0 } : undefined);
   }
 
   /** Update pagination token for a room */
@@ -520,28 +572,24 @@ export class RoomRepository {
     gapToken: string | null,
     bounds: { beforeTs?: number; anchorTs?: number } = {},
   ): Promise<void> {
-    await this.db.transaction("rw", this.db.rooms, async () => {
-      const room = await this.db.rooms.get(roomId);
-      if (!room) return;
-      if (!gapToken) {
-        await this.db.rooms.update(roomId, { gapToken: null, gapBeforeTs: undefined, gapAnchorTs: undefined });
-        return;
-      }
+    await this.patchRoom(roomId, (room) => {
+      if (!gapToken) return { gapToken: null, gapBeforeTs: undefined, gapAnchorTs: undefined };
       const earliest = (prev: number | undefined, next: number | undefined) => {
         const known = [room.gapToken ? prev : undefined, next].filter((n): n is number => typeof n === "number");
         return known.length > 0 ? Math.min(...known) : undefined;
       };
-      await this.db.rooms.update(roomId, {
+      return {
         gapToken,
         gapBeforeTs: earliest(room.gapBeforeTs, bounds.beforeTs),
         gapAnchorTs: earliest(room.gapAnchorTs, bounds.anchorTs),
-      });
+      };
     });
   }
 
   /** Move the hole's token from `expected` to `next` (null = closed) — only
    *  if nobody marked a newer hole meanwhile. Returns false when it did not. */
   async advanceGap(roomId: string, expected: string, next: string | null): Promise<boolean> {
+    this.closeBatch();
     return this.db.transaction("rw", this.db.rooms, async () => {
       const room = await this.db.rooms.get(roomId);
       if (!room || room.gapToken !== expected) return false;
@@ -635,6 +683,7 @@ export class RoomRepository {
     messageType?: MessageType,
     eventId?: string,
   ): Promise<boolean> {
+    this.closeBatch();
     const existing = await this.db.rooms.get(roomId);
     if (!existing) return false; // room not in Dexie yet — let /sync handle it
     if (existing.isDeleted) return false; // tombstoned — don't revive from push
@@ -709,6 +758,7 @@ export class RoomRepository {
   /** Clear chat history: set clearedAtTs marker and reset preview/pagination.
    *  Uses null (not undefined) because Dexie.update() silently ignores undefined values. */
   async clearHistory(roomId: string, clearedAtTs: number): Promise<void> {
+    this.closeBatch();
     await this.db.rooms.update(roomId, {
       clearedAtTs,
       lastMessagePreview: null as unknown as undefined,

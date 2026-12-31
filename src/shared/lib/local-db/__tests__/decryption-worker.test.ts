@@ -537,6 +537,21 @@ describe("DecryptionWorker", () => {
       worker.dispose();
     });
 
+    it("takes many rooms in one read, each at its own newest message", async () => {
+      const { worker } = makeWorker(db);
+      await db.messages.bulkAdd([
+        { eventId: "$1old", roomId: "!r1", timestamp: 1, content: "[encrypted]", decryptionStatus: "failed", encryptedBody: '{}' },
+        { eventId: "$1new", roomId: "!r1", timestamp: 5, content: "[encrypted]", decryptionStatus: "pending", encryptedBody: '{}' },
+        { eventId: "$2", roomId: "!r2", timestamp: 2, content: "[encrypted]", decryptionStatus: "failed", encryptedBody: '{}' },
+        { eventId: "$3", roomId: "!r3", timestamp: 3, content: "[encrypted]", decryptionStatus: "pending", encryptedBody: '{}' },
+      ] as any);
+      const transaction = vi.spyOn(db, "transaction");
+      expect(await worker.recoverLatestStuckMessages(["!r1", "!r2", "!empty"])).toBe(2);
+      expect(transaction.mock.calls.filter(([mode]) => mode === "r")).toHaveLength(1);
+      expect((await db.decryptionQueue.toArray()).map((j) => j.eventId).sort()).toEqual(["$1new", "$2"]);
+      worker.dispose();
+    });
+
     it("logs the previous failure reason of each re-queued message", async () => {
       const { worker } = makeWorker(db);
       const info = vi.spyOn(console, "info").mockImplementation(() => {});

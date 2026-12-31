@@ -354,9 +354,13 @@ export class DecryptionWorker {
   }
 
   /** Retry ALL jobs for a room (called when new keys arrive). Resets attempts. */
-  async retryForRoom(roomId: string): Promise<void> {
+  retryForRoom(roomId: string): Promise<void> {
+    return this.retryForRooms([roomId]);
+  }
+
+  async retryForRooms(roomIds: readonly string[]): Promise<void> {
     await this.db.decryptionQueue
-      .where("roomId").equals(roomId)
+      .where("roomId").anyOf(roomIds)
       .filter(j => j.status !== "processing" && !isUndecryptableJob(j))
       .modify({
         status: "queued",
@@ -405,11 +409,11 @@ export class DecryptionWorker {
    * Re-queue ONLY the newest still-encrypted message per room — used for the
    * sidebar preview instead of decrypting the whole backlog.
    *
-   * `roomId` given: newest stuck (pending OR failed) message of that one room —
+   * `rooms` given: newest stuck (pending OR failed) message of each of them —
    * called when keys arrive / a room activates, so the preview recovers without
    * dragging the room's entire history through the crypto worker.
    *
-   * `roomId` omitted: newest `pending` message of EACH room — the boot sweep.
+   * `rooms` omitted: newest `pending` message of EACH room — the boot sweep.
    * "failed" is terminal (MAX_ATTEMPTS reached), so the boot sweep leaves it;
    * only a room-scoped call (key arrival / room open) resurrects it.
    *
@@ -420,15 +424,17 @@ export class DecryptionWorker {
    * Reads go through `[roomId+decryptionStatus+timestamp]`: one reverse seek
    * per room and status, never a scan of the table or of a room's history.
    */
-  async recoverLatestStuckMessages(roomId?: string): Promise<number> {
+  async recoverLatestStuckMessages(rooms?: string | readonly string[]): Promise<number> {
     const latest: LocalMessage[] = [];
-    if (roomId) {
-      const pending = await this.newestStuck(roomId, "pending");
-      const failed = await this.newestStuck(roomId, "failed");
-      const newest = pending && failed
-        ? (failed.timestamp > pending.timestamp ? failed : pending)
-        : pending ?? failed;
-      if (newest) latest.push(newest);
+    if (rooms) {
+      const roomIds = typeof rooms === "string" ? [rooms] : rooms;
+      await this.db.transaction("r", this.db.messages, () => Promise.all(roomIds.map(async (roomId) => {
+        const [pending, failed] = await Promise.all([this.newestStuck(roomId, "pending"), this.newestStuck(roomId, "failed")]);
+        const newest = pending && failed
+          ? (failed.timestamp > pending.timestamp ? failed : pending)
+          : pending ?? failed;
+        if (newest) latest.push(newest);
+      })));
     } else {
       for (const room of await this.roomsWithDecryptionStatus()) {
         const m = await this.newestStuck(room, "pending");

@@ -88,6 +88,7 @@ function localRoom(overrides: Partial<LocalRoom> = {}): LocalRoom {
 function makeKit(capture: { cb?: (changes: RoomChange[]) => void }) {
   return {
     rooms: {
+      setUnreadCount: vi.fn(async () => {}),
       getAllRooms: vi.fn(async () => [localRoom()]),
       observeRoomChanges: vi.fn((cb: (changes: RoomChange[]) => void) => {
         capture.cb = cb;
