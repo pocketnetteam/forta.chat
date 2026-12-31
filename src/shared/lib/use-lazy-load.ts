@@ -1,11 +1,14 @@
-import { ref, onMounted, onUnmounted, type Ref } from "vue";
+import { ref, onUnmounted, watch, type Ref } from "vue";
 
+/** `targetRef` may get its element late: a photo has one only when its message
+ *  is decrypted, which can be while it is on the screen. */
 export function useLazyLoad(targetRef: Ref<HTMLElement | undefined>, rootMargin = "200px") {
   const isVisible = ref(false);
   let observer: IntersectionObserver | undefined;
 
-  onMounted(() => {
-    if (!targetRef.value) return;
+  watch(targetRef, (target) => {
+    observer?.disconnect();
+    if (!target || isVisible.value) return;
     observer = new IntersectionObserver(
       (entries) => {
         // It may report several changes at once, the last one is how it is now.
@@ -16,8 +19,8 @@ export function useLazyLoad(targetRef: Ref<HTMLElement | undefined>, rootMargin 
       },
       { rootMargin, threshold: 0 }
     );
-    observer.observe(targetRef.value);
-  });
+    observer.observe(target);
+  }, { flush: "post" });
 
   onUnmounted(() => {
     observer?.disconnect();

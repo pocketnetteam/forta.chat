@@ -85,6 +85,7 @@ it("a video circle goes by the last of several changes reported at once", async 
 it("a voice being sent plays from its local file and is not downloaded", async () => {
   const message = bubble({ status: "sending", fileInfo: { name: "v.ogg", type: "audio/ogg", size: 10, url: "blob:local" } } as Partial<Message>);
   const wrapper = mount(VoiceMessage, { props: { message, isOwn: true } });
+  await wrapper.vm.$nextTick();
   observers.find((o) => o.margin === "400px")!.report(true);
   await wrapper.vm.$nextTick();
   expect(seedLocalUrl).toHaveBeenCalledWith("v", "blob:local");
