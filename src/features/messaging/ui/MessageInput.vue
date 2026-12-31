@@ -3,7 +3,7 @@ import { ref, nextTick, watch, computed, onBeforeUnmount, onMounted } from "vue"
 import { useChatStore, MessageType } from "@/entities/chat";
 import { useThemeStore } from "@/entities/theme";
 import { stripMentionAddresses, stripBastyonLinks } from "@/shared/lib/message-format";
-import { getDraft, saveDraft, clearDraft } from "@/shared/lib/drafts";
+import { clearDraft, getDraft, onReturnedToDraft, putInFront, returnToDraft, saveDraft } from "@/shared/lib/drafts";
 import { useMessages } from "../model/use-messages";
 import { useChatForward } from "../model/use-chat-forward";
 import { useLinkPreview } from "../model/use-link-preview";
@@ -150,20 +150,26 @@ const resetTypingTimers = () => {
 };
 
 // --- Drafts ---
+/** The chat the text in the field was typed for. */
+let draftRoomId: string | null = null;
 let draftTimer: ReturnType<typeof setTimeout> | undefined;
-watch(text, (val) => {
+
+/** The text of an edit is not a draft: it would go out again as a new message. */
+const keepDraft = () => {
   clearTimeout(draftTimer);
-  draftTimer = setTimeout(() => {
-    const roomId = chatStore.activeRoomId;
-    if (roomId) saveDraft(roomId, val);
-  }, 500);
+  if (draftRoomId && !chatStore.editingMessage) saveDraft(draftRoomId, text.value);
+};
+
+watch(text, () => {
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(keepDraft, 500);
 });
 
 watch(
   () => chatStore.activeRoomId,
   (newId, oldId) => {
     if (oldId) {
-      saveDraft(oldId, text.value);
+      keepDraft();
       // Stop typing in the room we're leaving — otherwise the indicator
       // hangs on peers' screens until the server-side timeout (~20–30s).
       // Pass oldId explicitly: chatStore.activeRoomId already points to newId here.
@@ -172,6 +178,7 @@ watch(
         resetTypingTimers();
       }
     }
+    draftRoomId = newId;
     text.value = newId ? getDraft(newId) : "";
     mention.clearMentions();
     chatStore.editingMessage = null;
@@ -181,16 +188,18 @@ watch(
   { immediate: true }
 );
 
-const saveDraftOnBlur = () => {
-  const roomId = chatStore.activeRoomId;
-  if (roomId) saveDraft(roomId, text.value);
-};
+// While an edit occupies the field, the text waits in the draft: closeEdit shows it.
+onBeforeUnmount(onReturnedToDraft((roomId, unsent) => {
+  if (roomId !== draftRoomId || chatStore.editingMessage) return;
+  text.value = putInFront(unsent, text.value);
+  nextTick(() => autoGrow());
+}));
 
 onBeforeUnmount(() => {
-  clearTimeout(draftTimer); // it would save the text for whatever chat is open by then
-  const roomId = chatStore.activeRoomId;
-  if (roomId) saveDraft(roomId, text.value);
-  // Stop typing on unmount — same reason as in the activeRoomId watcher.
+  keepDraft();
+  // Stop typing on unmount — same reason as in the activeRoomId watcher. Leaving
+  // the chat unmounts the composer before that watcher has run.
+  const roomId = draftRoomId;
   if (roomId && (typingTimeout || lastTypingSent > 0)) {
     setTyping(false, roomId);
   }
@@ -214,8 +223,10 @@ onBeforeUnmount(() => {
 });
 
 // --- Edit/reply ---
-watch(() => chatStore.editingMessage, (editing) => {
+watch(() => chatStore.editingMessage, (editing, previous) => {
   if (editing) {
+    // Comes back when the edit is closed.
+    if (draftRoomId && !previous) saveDraft(draftRoomId, text.value);
     text.value = editing.content;
     nextTick(() => {
       autoGrowSync();
@@ -299,7 +310,8 @@ const mustWaitForForward = (roomId = chatStore.activeRoomId): boolean => {
 // are strictly better than the previous silent Send-tap-does-nothing UX.
 const isExternalShareActive = computed(() => showForwardPreview.value && !!chatForward.value?.single?.isExternalShare);
 
-const cancelEdit = () => {
+/** The field shows again what was typed before the edit. */
+const closeEdit = () => {
   chatStore.editingMessage = null;
   const roomId = chatStore.activeRoomId;
   text.value = roomId ? getDraft(roomId) : "";
@@ -360,7 +372,7 @@ const handleSend = async () => {
   text.value = "";
   mention.clearMentions();
   const roomId = chatStore.activeRoomId;
-  if (roomId) clearDraft(roomId);
+  if (roomId && !isEditing.value) clearDraft(roomId);
   setTyping(false);
   resetTypingTimers();
   nextTick(() => { if (textareaRef.value) textareaRef.value.style.height = "auto"; });
@@ -369,7 +381,7 @@ const handleSend = async () => {
   try {
     if (isEditing.value) {
       editMessage(chatStore.editingMessage!.id, rawText);
-      chatStore.editingMessage = null;
+      closeEdit();
       inserted = true;
     } else if (chatStore.replyingTo) {
       inserted = await sendReply(rawText, linkPreview.dismissed.value);
@@ -388,21 +400,7 @@ const handleSend = async () => {
   }
 
   // If message was NOT inserted into UI at all, restore the text so the user doesn't lose it.
-  if (inserted === false && roomId) putTextBack(roomId, savedText);
-};
-
-/** Back to the field of its chat, in front of what the user has typed since. They
- *  may have opened another chat meanwhile. */
-const putTextBack = (roomId: string, unsent: string) => {
-  const isHere = chatStore.activeRoomId === roomId;
-  const isFieldTaken = isHere && isEditing.value;
-  const typedSince = isFieldTaken ? "" : isHere ? text.value : getDraft(roomId);
-  const restored = typedSince.trim() ? `${unsent}\n${typedSince}` : unsent;
-  saveDraft(roomId, restored);
-  if (isHere && !isFieldTaken) {
-    text.value = restored;
-    nextTick(() => autoGrow());
-  }
+  if (inserted === false && roomId) returnToDraft(roomId, savedText);
 };
 
 const handleKeydown = (e: KeyboardEvent) => {
@@ -494,7 +492,7 @@ const handleMediaSend = async () => {
       ? sendImage(f.file, { roomId, ...(caption && f === captioned ? { caption, captionAbove } : {}) })
       : sendFile(f.file, { roomId })));
     const isCaptionSaved = !caption || (captioned ? saved.at(-1) : await sendMessage(caption, false, roomId));
-    if (!isCaptionSaved) putTextBack(roomId, caption);
+    if (!isCaptionSaved) returnToDraft(roomId, caption);
   } finally { mediaUpload.clear(); }
 };
 
@@ -957,7 +955,7 @@ const handleKitchenSelect = async (imageUrl: string) => {
             <div class="text-xs font-medium text-color-bg-ac">{{ t("message.editing") }}</div>
             <div class="truncate text-xs text-text-on-main-bg-color">{{ chatStore.editingMessage?.content }}</div>
           </div>
-          <button class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-text-on-main-bg-color hover:bg-neutral-grad-0" @click="cancelEdit">
+          <button class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-text-on-main-bg-color hover:bg-neutral-grad-0" @click="closeEdit">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18" /><path d="M6 6l12 12" /></svg>
           </button>
         </div>
@@ -1173,7 +1171,7 @@ const handleKitchenSelect = async (imageUrl: string) => {
           class="flex-1 resize-none rounded-2xl bg-chat-input-bg px-4 py-2.5 text-base leading-[24px] text-text-color outline-none transition-shadow duration-200 placeholder:text-neutral-grad-2 focus:ring-2 focus:ring-color-bg-ac/30"
           :style="{ maxHeight: maxTextareaHeight + 'px', fontSize: '16px' }"
           :disabled="sending" data-keyboard-aware
-          @keydown="handleKeydown" @input="handleInput" @blur="saveDraftOnBlur"
+          @keydown="handleKeydown" @input="handleInput" @blur="keepDraft"
           @compositionupdate="handleInput" @compositionend="handleInput"
           @paste="pasteDrop.handlePaste" @click="mention.onCursorChange()"
         />

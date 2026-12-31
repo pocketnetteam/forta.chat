@@ -41,6 +41,26 @@ export function clearDraft(roomId: string) {
   localStorage.removeItem(DRAFT_PREFIX + roomId);
 }
 
+export const putInFront = (unsent: string, typedSince: string): string =>
+  typedSince.trim() ? `${unsent}\n${typedSince}` : unsent;
+
+type ReturnListener = (roomId: string, unsent: string) => void;
+const returnListeners = new Set<ReturnListener>();
+
+/** A text that could not be sent goes back to its chat, in front of what the user
+ *  has typed there since. On the screen first: with no space left, saving throws. */
+export function returnToDraft(roomId: string, unsent: string) {
+  for (const listener of returnListeners) listener(roomId, unsent);
+  saveDraft(roomId, putInFront(unsent, getDraft(roomId)));
+}
+
+/** For the text field on screen. It need not be the one the text was sent from: the
+ *  chat may have been left and opened again meanwhile. Returns how to unsubscribe. */
+export function onReturnedToDraft(listener: ReturnListener): () => void {
+  returnListeners.add(listener);
+  return () => { returnListeners.delete(listener); };
+}
+
 export function clearAllDrafts() {
   const toRemove: string[] = [];
   for (let i = 0; i < localStorage.length; i++) {

@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, beforeEach } from "vitest";
-import { getDraft, saveDraft, clearDraft, clearAllDrafts, _resetMigration } from "./drafts";
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import {
+  getDraft, saveDraft, clearDraft, clearAllDrafts, onReturnedToDraft, returnToDraft, _resetMigration,
+} from "./drafts";
 
 describe("drafts", () => {
   beforeEach(() => {
@@ -39,6 +41,23 @@ describe("drafts", () => {
     saveDraft("!room2:server", "draft2");
     expect(getDraft("!room1:server")).toBe("draft1");
     expect(getDraft("!room2:server")).toBe("draft2");
+  });
+
+  it("puts a text that could not be sent in front of the draft", () => {
+    returnToDraft("!room1:server", "see you at five");
+    expect(getDraft("!room1:server")).toBe("see you at five");
+    returnToDraft("!room1:server", "hi");
+    expect(getDraft("!room1:server")).toBe("hi\nsee you at five");
+  });
+
+  it("brings such a text back to the screen even with no space left to save it", () => {
+    const shown = vi.fn();
+    const unsubscribe = onReturnedToDraft(shown);
+    const setItem = vi.spyOn(localStorage, "setItem").mockImplementation(() => { throw new Error("quota"); });
+    expect(() => returnToDraft("!room1:server", "hi")).toThrow("quota");
+    setItem.mockRestore();
+    unsubscribe();
+    expect(shown).toHaveBeenCalledWith("!room1:server", "hi");
   });
 
   it("migrates legacy single-key format on first access", () => {
