@@ -7488,7 +7488,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   };
 
   /** Set the server-confirmed event ID for an own reaction */
-  const setReactionEventId = (roomId: string, messageId: string, emoji: string, eventId: string) => {
+  const setReactionEventId = async (roomId: string, messageId: string, emoji: string, eventId: string): Promise<void> => {
     // In-memory update (fallback path)
     const roomMessages = messages.value[roomId];
     if (roomMessages) {
@@ -7501,7 +7501,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
     // Dexie write: persist the server event ID so removal works
     if (chatDbKitRef.value) {
-      chatDbKitRef.value.messages.getByEventId(messageId).then(local => {
+      await chatDbKitRef.value.messages.getByEventId(messageId).then(local => {
         if (!local?.reactions?.[emoji]) return;
         local.reactions[emoji].myEventId = eventId;
         return chatDbKitRef.value!.messages.updateReactions(messageId, local.reactions);
@@ -7512,7 +7512,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   };
 
   /** Optimistic add: instantly show a reaction before server confirms */
-  const optimisticAddReaction = (roomId: string, messageId: string, emoji: string, userAddress: string) => {
+  const optimisticAddReaction = async (roomId: string, messageId: string, emoji: string, userAddress: string): Promise<void> => {
     // In-memory update (fallback path)
     const roomMessages = messages.value[roomId];
     if (roomMessages) {
@@ -7534,7 +7534,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
     // Dexie write: liveQuery will auto-update UI
     if (chatDbKitRef.value) {
-      chatDbKitRef.value.messages.getByEventId(messageId).then(local => {
+      await chatDbKitRef.value.messages.getByEventId(messageId).then(local => {
         if (!local) return;
         const reactions = local.reactions ?? {};
         if (!reactions[emoji]) {
@@ -7557,7 +7557,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   };
 
   /** Optimistic remove: instantly hide a reaction before server confirms */
-  const optimisticRemoveReaction = (roomId: string, messageId: string, emoji: string, userAddress: string) => {
+  const optimisticRemoveReaction = async (roomId: string, messageId: string, emoji: string, userAddress: string): Promise<void> => {
     // In-memory update (fallback path)
     const roomMessages = messages.value[roomId];
     if (roomMessages) {
@@ -7576,7 +7576,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
     // Dexie write: liveQuery will auto-update UI
     if (chatDbKitRef.value) {
-      chatDbKitRef.value.messages.getByEventId(messageId).then(local => {
+      await chatDbKitRef.value.messages.getByEventId(messageId).then(local => {
         if (!local?.reactions?.[emoji]) return;
         const reactions = local.reactions;
         const rd = reactions[emoji];

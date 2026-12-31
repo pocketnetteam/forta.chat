@@ -124,9 +124,9 @@ describe("shared error tag ensures consistent log grep", () => {
   it("every use-messages throw uses the shared tag", () => {
     const source = getUseMessagesSource();
     const throws = source.match(/throw new Error\(`\$\{ENCRYPTION_REQUIRED_NO_KEYS\}/g) ?? [];
-    // sendMessage legacy (also carries transfers), drainOfflineQueue,
-    // sendForward legacy, editMessage legacy, forwardMessages bulk — 5 sites.
-    expect(throws.length).toBe(5);
+    // sendMessage legacy (also carries transfers), drainOfflineQueue, sendReply legacy,
+    // sendForward legacy, editMessage legacy, forwardMessages bulk — 6 sites.
+    expect(throws.length).toBe(6);
   });
 });
 

@@ -5,6 +5,7 @@ import type { MessageRepository } from "./message-repository";
 import type { RoomRepository } from "./room-repository";
 import { getMatrixClientService } from "@/entities/matrix";
 import { ENCRYPTION_REQUIRED_NO_KEYS, type PcryptoRoomInstance } from "@/entities/matrix/model/matrix-crypto";
+import { buildCallLinkBody } from "@/shared/lib/call-link";
 import { buildTransferMessageBody } from "@/shared/lib/bastyon-link";
 import { withTimeout } from "@/shared/lib/with-timeout";
 import { describeSendError, errorKind, isRefusedByServer } from "./describe-send-error";
@@ -1777,7 +1778,7 @@ export class SyncEngine {
       await this.enqueue("send_message", roomId, {
         content: msg.transferInfo
           ? buildTransferMessageBody(msg.transferInfo.txId, msg.transferInfo.message)
-          : msg.content,
+          : msg.callLinkInfo ? buildCallLinkBody(msg.callLinkInfo) : msg.content,
         ...(msg.replyTo ? { replyToEventId: msg.replyTo.id } : {}),
         ...(msg.forwardedFrom ? { forwardedFrom: msg.forwardedFrom } : {}),
       }, clientId);

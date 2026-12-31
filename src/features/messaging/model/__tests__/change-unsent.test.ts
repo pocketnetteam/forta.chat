@@ -99,6 +99,21 @@ describe("changing a message that was tapped before it had a server ID", () => {
       });
     });
 
+  it.each<[string, (id: string) => Promise<unknown>]>([
+    ["one message", id => messaging.deleteMessage(id, true)],
+    ["a selection", id => messaging.deleteMessages([id], true)],
+  ])("deleting %s while the server is not reachable hides it now and deletes it there later", async (_name, remove) => {
+    await messaging.sendMessage("secret");
+    const { clientId } = await row();
+    await waitUntilOpGone(h.db, clientId);
+    matrix.ready = false;
+    await remove("$" + clientId);
+    expect(await row()).toMatchObject({ softDeleted: true });
+    expect(matrix.redactEvent).not.toHaveBeenCalled();
+    matrix.ready = true;
+    await vi.waitFor(() => expect(matrix.redactEvent).toHaveBeenCalledWith(DEFAULT_ROOM_ID, "$" + clientId), { timeout: 3000 });
+  });
+
   it("a cancelled upload whose event had arrived leaves the chat and is deleted there too", async () => {
     matrix.sendEncryptedText.mockRejectedValueOnce(networkFault("timeout"));
     await messaging.sendAudio(new File(["voice"], "voice.webm", { type: "audio/webm" }), { duration: 3 });

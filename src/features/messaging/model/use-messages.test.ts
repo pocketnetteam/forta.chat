@@ -3,6 +3,8 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { setActivePinia } from "pinia";
 import { createTestingPinia } from "@pinia/testing";
 import { useChatStore, MessageStatus, MessageType } from "@/entities/chat";
+import { useAuthStore } from "@/entities/auth";
+import { enqueue, getQueue } from "@/shared/lib/offline-queue";
 import { makeMsg } from "@/test-utils";
 
 // Mock auth store
@@ -326,6 +328,28 @@ describe("useMessages", () => {
       const reply = msgs[1];
       expect(reply.content).toBe("reply when offline");
       expect(reply.status).toBe(MessageStatus.failed);
+    });
+  });
+
+  describe("while the local database is not open", () => {
+    it("never sends a reply readable for everyone into a private chat whose keys are missing", async () => {
+      const crypto = { ensureMembers: async () => undefined, canBeEncrypt: () => false, requiresEncryption: () => true };
+      vi.mocked(useAuthStore).mockReturnValueOnce({ address: "me", pcrypto: { rooms: { "!room:server": crypto } } } as never);
+      chatStore.replyingTo = { id: "$original", senderId: "user1", content: "original" };
+      await useMessages().sendReply("secret");
+      expect(mockSendEncryptedText).not.toHaveBeenCalled();
+      expect(chatStore.messages["!room:server"][0].status).toBe(MessageStatus.failed);
+    });
+
+    it("keeps a text typed offline until the client is ready", async () => {
+      enqueue({ id: "typed", roomId: "!room:server", content: "hello", timestamp: 1 });
+      mockIsReady.mockReturnValue(false);
+      await messaging.drainOfflineQueue();
+      expect(getQueue()).toHaveLength(1);
+      mockIsReady.mockReturnValue(true);
+      await messaging.drainOfflineQueue();
+      expect(mockSendText).toHaveBeenCalledWith("!room:server", "hello");
+      expect(getQueue()).toHaveLength(0);
     });
   });
 

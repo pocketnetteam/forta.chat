@@ -266,12 +266,11 @@ export function useMessages() {
   const drainOfflineQueue = async () => {
     const queue = getQueue();
     if (queue.length === 0) return;
-    // Process one at a time
+    const matrixService = getMatrixClientService();
+    // Process one at a time. What is taken out must be sent: check first.
     let msg: QueuedMessage | undefined;
-    while ((msg = dequeue())) {
+    while (matrixService.isReady() && (msg = dequeue())) {
       try {
-        const matrixService = getMatrixClientService();
-        if (!matrixService.isReady()) break;
         const roomCrypto = await getSendCrypto(msg.roomId);
         let serverEventId: string;
         if (roomCrypto?.canBeEncrypt()) {
@@ -778,18 +777,22 @@ export function useMessages() {
   /** Toggle a reaction on a message.
    *  - One reaction per user: choosing a different emoji replaces the old one.
    *  - Clicking the same emoji removes it (toggle off).
-   *  - Includes optimistic local update for instant feedback.
-   *  - Uses SyncEngine queue for reliable delivery with retry. */
+   *  - Shown at once. Sent directly, not through the outbox: if the server does
+   *    not take it, the user is told and the message looks as before. */
   const toggleReaction = async (messageId: string, emoji: string) => {
     const roomId = chatStore.activeRoomId;
     if (!roomId) return;
 
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) return;
-
     const roomMessages = chatStore.activeMessages;
     const msg = roomMessages.find(m => m.id === messageId);
     if (!msg) return;
+
+    const matrixService = getMatrixClientService();
+    const isUnsent = msg.status === MessageStatus.sending || msg.status === MessageStatus.failed;
+    if (!matrixService.isReady() || isUnsent) {
+      useToast().toast(tRaw("reaction.failed"), "error");
+      return;
+    }
 
     const myAddress = authStore.address ?? "";
     const existingSameEmoji = msg.reactions?.[emoji];
@@ -807,29 +810,40 @@ export function useMessages() {
       }
     }
 
-    const isServerEventId = (id?: string) => id?.startsWith("$");
+    let undo: (() => Promise<void>) | undefined;
+    const remove = async (key: string, eventId: string) => {
+      const hidden = chatStore.optimisticRemoveReaction(roomId, messageId, key, myAddress);
+      undo = async () => {
+        await hidden;
+        await chatStore.optimisticAddReaction(roomId, messageId, key, myAddress);
+        await chatStore.setReactionEventId(roomId, messageId, key, eventId);
+      };
+      await matrixService.redactEvent(roomId, eventId);
+      await hidden; // the next change starts from what is saved
+    };
 
     try {
       if (existingSameEmoji?.myEventId) {
         // Toggle off: user clicked the same emoji they already reacted with
-        const reactionEventId = existingSameEmoji.myEventId;
-        if (!isServerEventId(reactionEventId)) return; // still in-flight, ignore
-        chatStore.optimisticRemoveReaction(roomId, messageId, emoji, myAddress);
-        await matrixService.redactEvent(roomId, reactionEventId);
+        if (!isServerEventId(existingSameEmoji.myEventId)) return; // still in-flight, ignore
+        await remove(emoji, existingSameEmoji.myEventId);
       } else {
         // Remove previous different-emoji reaction first (one reaction per user)
-        if (existingOtherEmoji && isServerEventId(existingOtherEventId)) {
-          const prevEventId = existingOtherEventId!;
-          chatStore.optimisticRemoveReaction(roomId, messageId, existingOtherEmoji, myAddress);
-          await matrixService.redactEvent(roomId, prevEventId);
+        if (existingOtherEmoji && existingOtherEventId && isServerEventId(existingOtherEventId)) {
+          await remove(existingOtherEmoji, existingOtherEventId);
         }
         // Send new reaction — optimistic update + direct API call
-        chatStore.optimisticAddReaction(roomId, messageId, emoji, myAddress);
+        const shown = chatStore.optimisticAddReaction(roomId, messageId, emoji, myAddress);
+        undo = async () => {
+          await shown;
+          await chatStore.optimisticRemoveReaction(roomId, messageId, emoji, myAddress);
+        };
         const realEventId = await matrixService.sendReaction(roomId, messageId, emoji);
-        chatStore.setReactionEventId(roomId, messageId, emoji, realEventId);
+        await chatStore.setReactionEventId(roomId, messageId, emoji, realEventId);
       }
     } catch (e) {
       console.error("[Reaction] Failed to toggle reaction:", e);
+      await undo?.();
       useToast().toast(tRaw("reaction.failed"), "error");
       useBugReport().open({ context: tRaw("bugReport.ctx.toggleReaction"), error: e });
       await chatStore.loadRoomMessages(roomId, { waitForSdk: true });
@@ -939,6 +953,10 @@ export function useMessages() {
         const encContent: Record<string, unknown> = { ...encrypted, "m.relates_to": msgContent["m.relates_to"] };
         serverEventId = await matrixService.sendEncryptedText(roomId, encContent);
       } else {
+        // Defense in depth, as in sendMessage.
+        if (roomCrypto?.requiresEncryption()) {
+          throw new Error(`${ENCRYPTION_REQUIRED_NO_KEYS} — sendReply legacy path`);
+        }
         serverEventId = await matrixService.sendEncryptedText(roomId, msgContent);
       }
 
@@ -1198,6 +1216,14 @@ export function useMessages() {
     }
   };
 
+  /** Hide a message here and, for everyone, queue its deletion on the server.
+   *  Queued first: if the app is killed in between, the echo hides it here too. */
+  const deleteByEventId = async (roomId: string, eventId: string, forEveryone: boolean): Promise<void> => {
+    const { eventWriter, syncEngine } = getChatDb();
+    if (forEveryone) await syncEngine.enqueue("delete_message", roomId, { eventId });
+    await eventWriter.writeRedaction({ redactedEventId: eventId, roomId });
+  };
+
   /** Delete an own message that has no server ID yet. Returns true when that
    *  settled it (removed from the outbox, or marked for deletion on arrival). */
   const deleteUnsent = async (messageId: string, forEveryone: boolean): Promise<boolean> => {
@@ -1210,8 +1236,7 @@ export function useMessages() {
     // Confirmed between the tap and now: delete it by its server ID.
     const msg = await dbKit.messages.getByClientId(messageId);
     if (!msg?.eventId) return false;
-    await dbKit.eventWriter.writeRedaction({ redactedEventId: msg.eventId, roomId: msg.roomId });
-    if (forEveryone) await dbKit.syncEngine.enqueue("delete_message", msg.roomId, { eventId: msg.eventId });
+    await deleteByEventId(msg.roomId, msg.eventId, forEveryone);
     return true;
   };
 
@@ -1224,30 +1249,16 @@ export function useMessages() {
     // connection, which is exactly when a user wants to recall it.
     if (await deleteUnsent(messageId, forEveryone)) return;
 
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) return;
-
     // Dexie path: writeRedaction soft-deletes + cascades to reply refs + updates
     // the room preview so the sidebar doesn't keep stale text. When forEveryone,
-    // additionally queue a redact op so peers see it gone.
+    // the queued redact makes peers see it gone, as soon as there is a connection.
     if (isChatDbReady()) {
       try {
-        const dbKit = getChatDb();
-        await dbKit.eventWriter.writeRedaction({
-          redactedEventId: messageId,
-          roomId,
-        });
         // Only redact on the server when the message actually has a server
         // identity. A pending message is identified by its clientId, which the
         // server has never seen — queuing a redact for it silently fails
         // (WEE-66 / #773). Such messages are deleted locally only.
-        if (forEveryone && isServerEventId(messageId)) {
-          await dbKit.syncEngine.enqueue(
-            "delete_message",
-            roomId,
-            { eventId: messageId },
-          );
-        }
+        await deleteByEventId(roomId, messageId, forEveryone && isServerEventId(messageId));
         return;
       } catch (e) {
         console.warn("[use-messages] Dexie deleteMessage failed, falling back:", e);
@@ -1256,7 +1267,7 @@ export function useMessages() {
 
     try {
       if (forEveryone) {
-        await matrixService.redactEvent(roomId, messageId, "deleted");
+        await getMatrixClientService().redactEvent(roomId, messageId, "deleted");
       }
       chatStore.removeMessage(roomId, messageId);
     } catch (e) {
@@ -1465,31 +1476,20 @@ export function useMessages() {
     const results = await Promise.allSettled(
       messageIds.map(async (id) => {
         if (await deleteUnsent(id, forEveryone)) return;
-        if (!matrixService.isReady()) throw new Error("Matrix client not ready");
         // Dexie path: writeRedaction soft-deletes + updates room preview.
         // forEveryone adds a redact op so peers see the delete too.
         if (isChatDbReady()) {
           try {
-            const dbKit = getChatDb();
-            await dbKit.eventWriter.writeRedaction({
-              redactedEventId: id,
-              roomId,
-            });
             // Pending messages (clientId, no server identity) delete locally
             // only — a server redact for a clientId silently fails (WEE-66).
-            if (forEveryone && isServerEventId(id)) {
-              await dbKit.syncEngine.enqueue(
-                "delete_message",
-                roomId,
-                { eventId: id },
-              );
-            }
+            await deleteByEventId(roomId, id, forEveryone && isServerEventId(id));
             return;
           } catch (e) {
             console.warn("[use-messages] Dexie bulk delete failed, falling back:", e);
           }
         }
         // Legacy fallback
+        if (!matrixService.isReady()) throw new Error("Matrix client not ready");
         if (forEveryone) {
           await matrixService.redactEvent(roomId, id, "deleted");
         }
