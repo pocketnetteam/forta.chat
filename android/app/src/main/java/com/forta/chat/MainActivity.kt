@@ -239,6 +239,9 @@ class MainActivity : BridgeActivity() {
         // Must precede super.onCreate: that is where the Bridge — and with it
         // the WebViewClient that consults these listeners — is built.
         bridgeBuilder.addWebViewListener(renderProcessRecovery)
+        if (UsedLinkPolicy.isUsed(intent?.action, intent?.flags ?: 0, isRestored = savedInstanceState != null)) {
+            intent.data = null
+        }
         super.onCreate(savedInstanceState)
 
         // Lock-screen accept: see liftKeyguardForCallAccept.
