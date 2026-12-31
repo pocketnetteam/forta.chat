@@ -33,6 +33,7 @@ vi.mock("@/entities/matrix", () => ({
   getMatrixClientService: vi.fn(() => ({
     isReady: () => true,
     getUserId: () => "@mock:s",
+    getSyncState: () => "SYNCING",
     getRoom: vi.fn((roomId: string) => ({
       roomId,
       getLiveTimeline: () => ({

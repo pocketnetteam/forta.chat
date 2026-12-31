@@ -67,6 +67,7 @@ vi.mock("@/entities/matrix", () => ({
     getRoom: vi.fn(() => mockMatrixRoom),
     isReady: vi.fn(() => true),
     getUserId: vi.fn(() => "@mock:s"),
+    getSyncState: vi.fn(() => "SYNCING"),
     getRooms: vi.fn(() => []),
     getRoomAccountData: vi.fn(() => null),
     getIgnoredMatrixUserIds: vi.fn(() => [] as string[]),

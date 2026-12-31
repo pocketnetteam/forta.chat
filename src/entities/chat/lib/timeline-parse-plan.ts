@@ -68,6 +68,20 @@ export function pageEventIds(raws: ReadonlyArray<RawEvent | null>, count: number
   return ids;
 }
 
+/** Of events newer than what the SDK knows (newest first), those it can read. A
+ *  message to a group needs a key that comes as room state, one in a private chat
+ *  its members: both may be news too, and come with the next sync. */
+export function readableBeforeSync(newestFirst: RawEvent[], hasGroupKey: (message: RawEvent) => boolean): RawEvent[] {
+  let membersChanged = false;
+  for (let i = newestFirst.length - 1; i >= 0; i--) {
+    const { type, content } = newestFirst[i];
+    const { msgtype, hash } = (content ?? {}) as RawEvent;
+    if (type === "m.room.member") membersChanged = true;
+    if (msgtype === "m.encrypted" && (hash ? !hasGroupKey(newestFirst[i]) : membersChanged)) return newestFirst.slice(i + 1);
+  }
+  return newestFirst;
+}
+
 /** Rows that fill the screen under the messages already shown. */
 export const FIRST_SCREEN_ROWS = 12;
 

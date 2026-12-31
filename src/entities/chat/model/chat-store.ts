@@ -28,9 +28,11 @@ import { indexCallEvents, isMissedCallHangup, type CallEventIndex } from "../lib
 import {
   classifyTimelineEvent,
   describeTimeline,
+  FIRST_SCREEN_ROWS,
   isTimelineStoredInDexie,
   newestFirst,
   pageEventIds,
+  readableBeforeSync,
   selectEventIdsToParse,
 } from "../lib/timeline-parse-plan";
 import { collectTimelineReactions } from "../lib/timeline-reactions";
@@ -3551,6 +3553,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       // SYNCING in the same tick, and the list was only patched, from nothing.
       if (lastSyncState !== "PREPARED") lastSyncState = state;
       syncState.value = state;
+      if (state === "SYNCING") reportReadBeforeAnswer();
     }
     // The first list at once: after this call the SDK goes on with the next
     // answer, which has the messages of the hours offline. They are written as
@@ -4072,6 +4075,18 @@ export const useChatStore = defineStore(NAMESPACE, () => {
    *  dedupe must not rely on `markAsRead` returning true. */
   const lastReadReceiptSentTs = new Map<string, number>();
 
+  /** Chats read further than the SDK knew them before the server's first answer
+   *  (loadNewestMessages): a receipt needs the SDK's event, so the rest of them
+   *  is reported when the answer has brought it. */
+  const readBeforeAnswer = new Map<string, number>();
+  const reportReadBeforeAnswer = () => {
+    const entries = [...readBeforeAnswer];
+    readBeforeAnswer.clear();
+    for (const [roomId, timestamp] of entries) {
+      commitReadWatermark(roomId, timestamp).catch(logCatch("[chat-store] Read before the answer"));
+    }
+  };
+
   /** Atomically commit a read watermark: update Dexie (instant UI) + send
    *  Matrix receipt (server sync) with per-room throttling.
    *  Local commit is always immediate; network send is throttled to max 1/3s per room. */
@@ -4101,6 +4116,10 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     }
 
     // 2. SERVER SYNC — throttled per room
+    const event = findMatrixEventForTimestamp(roomId, timestamp);
+    if (event && !hasServerAnswered() && getMatrixEventTimestamp(event) < timestamp) {
+      readBeforeAnswer.set(roomId, Math.max(readBeforeAnswer.get(roomId) ?? 0, timestamp));
+    }
     const now = Date.now();
     const lastSent = receiptCooldowns.get(roomId) ?? 0;
     if (now - lastSent < RECEIPT_COOLDOWN_MS) {
@@ -4110,7 +4129,6 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       return;
     }
 
-    const event = findMatrixEventForTimestamp(roomId, timestamp);
     if (event) {
       receiptCooldowns.set(roomId, now);
       const success = await sendReadReceiptIfVisible(roomId, event);
@@ -4200,6 +4218,10 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   const SDK_ROOM_BUDGET_MS = 60_000;
   /** `loadRoomMessages({ waitForSdk: true })` gives up earlier. */
   const SDK_ROOM_LOAD_WAIT_MS = 3_000;
+
+  /** Has the server answered since the start, or since the connection was lost?
+   *  Until then the SDK knows only what the phone had. */
+  const hasServerAnswered = (): boolean => getMatrixClientService().getSyncState() === "SYNCING";
 
   const hasSdkRoom = (roomId: string): boolean => {
     try {
@@ -6560,11 +6582,13 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   };
 
   /** Parse and write the events of a `/messages` page Dexie lacks. Awaits
-   *  the write, so a backfill pass knows the page is stored. */
+   *  the write, so a backfill pass knows the page is stored. `inOneWrite`: for
+   *  a page whose hole is not marked, should the app be closed halfway. */
   const ingestRawHistory = async (
     roomId: string,
     pageRaws: Record<string, unknown>[],
     dbKit: ChatDbKit | null = chatDbKitRef.value,
+    { inOneWrite = false } = {},
   ): Promise<void> => {
     // The kit the caller started with: after a logout/login the store holds
     // another account's DB, and this page must not land in it.
@@ -6590,7 +6614,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     rememberRelations(roomId, page);
     // The open chat shows the newest part while the rest is still decrypted.
     const parts = parseOnly.size === 0 ? []
-      : roomId === activeRoomId.value ? newestFirst(all, parseOnly) : [parseOnly];
+      : roomId === activeRoomId.value && !inOneWrite ? newestFirst(all, parseOnly) : [parseOnly];
     const parsing = parts.map((ids) => parseTimelineEvents(all, roomId, { parseOnly: ids }));
     for (const part of parsing) part.catch(() => { /* reported by the await below */ });
     for (const part of parsing) {
@@ -6980,9 +7004,17 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     const isMissingOnScreen = gap
       ? isHoleOnScreen(rows, room.gapBeforeTs)
       : rows.length < FIRST_PAGE_SIZE && !prefetchRuns.has(roomId);
-    if (!isMissingOnScreen) return;
+    // Before the server's first answer the newest messages are missing too.
+    const newest = rows.length > 0 && !hasServerAnswered()
+      ? loadNewestMessages(roomId, rows, isMissingOnScreen && !gap && room.hasMoreHistory !== false)
+        .catch(logCatch("[chat-store] Newest messages"))
+      : undefined;
+    if (!isMissingOnScreen && !newest) return;
     const ask = async () => {
-      if (!(await waitForSdkRoom(roomId)) || !firstPage.page) return undefined;
+      const older = await newest;
+      if (older || !isMissingOnScreen) return older || undefined;
+      if (!(await waitForSdkRoom(roomId)) || roomVisitGeneration !== visit) return undefined;
+      if (!newest && !firstPage.page) return undefined; // whoever needs it asks already
       firstPage.askedAt = Date.now();
       if (!gap) {
         return requestOlderPage(roomId, FIRST_PAGE_SIZE, room, () => rows.find((m) => m.eventId?.startsWith("$")));
@@ -6991,7 +7023,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       return openSpan(roomId, "hole", hole, (p) => p.chunk.length);
     };
     const page = loadMessagesFirst(roomId, ask());
-    firstPage = { visit, askedAt: 0, gap, page };
+    firstPage = { visit, askedAt: newest ? Date.now() : 0, gap, page: isMissingOnScreen ? page : undefined };
     // Failed before anyone waited for it: it is asked for again.
     page.catch(() => { if (firstPage.page === page) firstPage.page = undefined; });
   });
@@ -7001,6 +7033,59 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     if (visit !== roomVisitGeneration || firstPage.gap !== gap) return undefined;
     firstPage.page = undefined;
     return Date.now() - askedAt < FIRST_PAGE_MAX_AGE_MS ? page : undefined;
+  };
+
+  /** Does the SDK have the key of this message to a group? The sender publishes
+   *  it as room state, a new one whenever the members change. */
+  const hasGroupKey = (roomId: string, raw: Record<string, unknown>): boolean => {
+    const room = getMatrixClientService().getRoom(roomId) as
+      | { currentState?: { getStateEvents?: (type: string, stateKey: string) => unknown } }
+      | null;
+    const { hash } = raw.content as { hash: string };
+    return !!room?.currentState?.getStateEvents?.("m.room.encryption", `pcrypto.${getmatrixid(raw.sender as string)}.${hash}`);
+  };
+
+  /**
+   * The newest messages of a chat opened before the server's first answer. After
+   * hours offline it computes that answer for 8 s for a large account, and until
+   * then the chat showed only what the phone had. If more is new than the page
+   * has, a hole lies behind it, as after a limited sync.
+   *
+   * `rows` are the newest stored ones. With `wantsOlder` they are all there are:
+   * what the page has of older messages is stored too, and the result is the rest,
+   * as from requestOlderPage().
+   */
+  const loadNewestMessages = async (roomId: string, rows: LocalMessage[], wantsOlder: boolean) => {
+    const dbKit = chatDbKitRef.value;
+    if (!dbKit || !(await waitForSdkRoom(roomId))) return undefined;
+    perfCount("net:messages");
+    const request = getMatrixClientService().fetchMessagesPage(roomId, null, FIRST_PAGE_SIZE);
+    const { chunk, end } = await openSpan(roomId, "newest", request, (p) => p.chunk.length);
+
+    const stored = new Set(rows.map((row) => row.eventId));
+    const known = chunk.findIndex((raw) => stored.has(raw.event_id as string));
+    const newest = readableBeforeSync(known < 0 ? chunk : chunk.slice(0, known), (raw) => hasGroupKey(roomId, raw));
+    const oldest = rows.find((row) => row.eventId?.startsWith("$"));
+    const hasOlder = wantsOlder && chunk.some((raw) => raw.event_id === oldest?.eventId);
+    const store = async () => {
+      const isHole = known < 0 && newest.length > 0 && !!end;
+      if (isHole) {
+        // Before the messages: a hole that nobody knows of would never be closed.
+        const beforeTs = newest[newest.length - 1].origin_server_ts as number;
+        const anchorTs = await newestStoredBefore(roomId, beforeTs);
+        if (!(await dbKit.rooms.markFirstGap(roomId, end, { beforeTs, anchorTs }))) return undefined;
+      }
+      // The same if the app is closed between two writes.
+      const inOneWrite = newest.length > FIRST_SCREEN_ROWS;
+      await ingestRawHistory(roomId, hasOlder ? [...newest, ...chunk.slice(known)] : newest, dbKit, { inOneWrite });
+      if (isHole) backfillRoom(roomId, { front: roomId === activeRoomId.value });
+      if (!hasOlder) return undefined;
+      await dbKit.rooms.setPaginationToken(roomId, end ?? undefined, !!end);
+      return { chunk: [], end };
+    };
+    const storing = store();
+    openChatFirst(storing);
+    return storing;
   };
 
   /**
@@ -7436,6 +7521,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       } catch (e) {
         console.warn("[chat-store] prefetch /messages failed, falling back to scrollback:", e);
       }
+      if (isAborted()) return false;
 
       const prevCount = getTimelineEvents(matrixRoom).length;
       perfCount("net:scrollback");
@@ -8931,6 +9017,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     _sortedRoomsRef.value = [];
     messageWindowSize.value = 50;
     lastReadReceiptSentTs.clear();
+    readBeforeAnswer.clear();
     // The next account's first sync must build its own list, whatever the
     // rebuild of this one is doing (it stops at its next step).
     lastSyncState = null;

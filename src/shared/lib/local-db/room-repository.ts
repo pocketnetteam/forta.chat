@@ -602,6 +602,22 @@ export class RoomRepository {
     });
   }
 
+  /** Mark a hole unless one is marked: that may be a newer one, of a sync that
+   *  came meanwhile. Returns false when nothing was marked. */
+  async markFirstGap(
+    roomId: string,
+    gapToken: string,
+    bounds: { beforeTs: number; anchorTs: number | undefined },
+  ): Promise<boolean> {
+    this.closeBatch();
+    return this.db.transaction("rw", this.db.rooms, async () => {
+      const room = await this.db.rooms.get(roomId);
+      if (!room || room.gapToken) return false;
+      await this.db.rooms.update(roomId, { gapToken, gapBeforeTs: bounds.beforeTs, gapAnchorTs: bounds.anchorTs });
+      return true;
+    });
+  }
+
   /** Move the hole's token from `expected` to `next` (null = closed) — only
    *  if nobody marked a newer hole meanwhile. Returns false when it did not. */
   async advanceGap(roomId: string, expected: string, next: string | null): Promise<boolean> {

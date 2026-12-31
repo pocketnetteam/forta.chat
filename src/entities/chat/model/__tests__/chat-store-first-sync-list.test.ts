@@ -23,6 +23,7 @@ const ROOMS = 120; // more than two of the 50-room steps
 let sdkRooms = makeRooms(0);
 /** False while the SDK works through the saved account, a few chats at a time. */
 let allRooms = true;
+let sdkState = "SYNCING";
 const retryFirstSync = vi.fn();
 const sendReadReceipt = vi.fn(async (_event: { getId(): string }) => true);
 const kit = {
@@ -41,7 +42,7 @@ vi.mock("@/entities/matrix", () => ({
     getIgnoredMatrixUserIds: () => [],
     matrixId: (id: string) => id,
     isMe: () => false,
-    getSyncState: () => "SYNCING",
+    getSyncState: () => sdkState,
     client: { pushRules: undefined },
     retryFirstSync,
     sendReadReceipt,
@@ -72,6 +73,7 @@ describe("the chat list after the first sync of a big account", () => {
     for (const m of ["log", "warn", "error", "info", "debug"] as const) vi.spyOn(console, m).mockImplementation(() => {});
     sdkRooms = [];
     allRooms = true;
+    sdkState = "SYNCING";
     gate = null;
     setActivePinia(createTestingPinia({ stubActions: false }));
     store = useChatStore();
@@ -220,6 +222,23 @@ describe("the chat list after the first sync of a big account", () => {
       await pass(200);
       expect(sendReadReceipt).not.toHaveBeenCalled();
       expect(await countsAfterStart()).toEqual([0]);
+    });
+
+    it("has none left when more was read than the SDK knew before the server answered", async () => {
+      sdkState = "PREPARED";
+      await countsAfterStart();
+      await store.advanceInboundWatermark(room.roomId, 3); // a message the chat asked for itself
+      await pass(5_000);
+      expect(receiptAt).toBe("$last");
+
+      events.push({ getId: () => "$new", getTs: () => 3, getContent: () => ({}) });
+      sdkState = "SYNCING";
+      store.markRoomChanged(room.roomId);
+      store.refreshRooms("SYNCING");
+      await pass(200);
+      events.pop();
+      expect(receiptAt).toBe("$new");
+      expect(store.rooms[0].unreadCount).toBe(0);
     });
 
     it("has none left when the receipt for its end had to wait after the one before", async () => {

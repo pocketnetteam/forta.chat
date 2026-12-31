@@ -12,6 +12,7 @@ let sdkRoom: unknown = null;
 const mockMatrixService = {
   getUserId: vi.fn(() => "@me:server"),
   getRoom: vi.fn(() => sdkRoom),
+  getSyncState: () => "SYNCING",
   isReady: vi.fn(() => false),
   getRoomAccountData: vi.fn(() => undefined),
   sendReadReceipt: vi.fn(async () => true),
