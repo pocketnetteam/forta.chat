@@ -724,6 +724,9 @@ const isLikelyHeic = computed(() => {
 // and ChatVirtualScroller mounts every row eagerly. Arming on mount instead of
 // on visibility would falsely time out off-screen images before they ever
 // started downloading — so we only measure download time, not mount time.
+//
+// It counts from the last sign of life. On a slow line a photo takes longer, and
+// the bubble called it failed, with "tap to retry", while it was still loading.
 const IMAGE_LOAD_TIMEOUT_MS = 20_000;
 const imageLoadTimedOut = ref(false);
 let imageLoadTimer: ReturnType<typeof setTimeout> | null = null;
@@ -744,7 +747,9 @@ const imageSpinnerActive = computed(
     hasFileInfo.value &&
     imageInViewport.value &&
     !feedImageSrc.value &&
-    !fileState.value.error,
+    !fileState.value.error &&
+    // Behind other downloads: those have deadlines of their own.
+    !(fileState.value.loading && fileState.value.phase === null),
 );
 
 /** Arm the deadline when the spinner is genuinely in-flight, clear it
@@ -766,6 +771,10 @@ const syncImageLoadWatchdog = () => {
 };
 
 watch(imageSpinnerActive, syncImageLoadWatchdog, { immediate: true });
+watch(() => [fileState.value.phase, fileState.value.loadedBytes], () => {
+  clearImageLoadTimer();
+  syncImageLoadWatchdog();
+});
 
 // Reset the watchdog when the bubble is recycled for a different message
 // (virtual scroller reuse) so a fresh image isn't born already timed-out, and
