@@ -42,7 +42,7 @@ const { toast } = useToast();
 const { myScore, averageScore, totalVotes, hasVoted, submitting, load: loadScores, submitVote } = usePostScores(props.txid);
 
 // Boost
-const { showDonateModal, boostAddress, openBoost, closeBoost } = usePostBoost();
+const { showDonateModal, boostAddress, boostRoomId, openBoost, closeBoost } = usePostBoost();
 
 // Open user profile (provided by ChatWindow)
 const openUserProfile = inject<((address: string) => void) | null>("openUserProfile", null);
@@ -453,6 +453,7 @@ onMounted(loadPostData);
     :show="showDonateModal"
     :receiver-address="boostAddress"
     :receiver-name="authorName"
+    :room-id="boostRoomId"
     @close="closeBoost"
   />
 </template>

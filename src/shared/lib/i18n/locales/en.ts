@@ -856,7 +856,7 @@ export const en = {
   "wallet.fundsFragmented": "Your funds are split across too many small payments to send at once. Try a smaller amount.",
   "wallet.senderPaysFees": "Sender pays fees",
   "wallet.receiverPaysFees": "Receiver pays fees",
-  "wallet.sent": "Sent {amount} PKOIN",
+  "wallet.sent": "{amount} PKOIN sent to {name}",
   "wallet.sentWithoutMessage": "PKOIN sent, but the message about it could not be added to the chat.",
   "wallet.viewTransaction": "View transaction",
   "wallet.enterAmount": "Enter amount to continue",

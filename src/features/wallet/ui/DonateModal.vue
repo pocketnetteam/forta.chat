@@ -10,7 +10,13 @@ import type { TranslationKey } from "@/shared/lib/i18n";
 import { useToast } from "@/shared/lib/use-toast";
 import Modal from "@/shared/ui/modal/Modal.vue";
 
-const props = defineProps<{ show: boolean; receiverAddress: string; receiverName: string }>();
+const props = defineProps<{
+  show: boolean;
+  receiverAddress: string;
+  receiverName: string;
+  /** The receiver's chat, where the message about the transfer goes; null: none. */
+  roomId: string | null;
+}>();
 const emit = defineEmits<{ close: [] }>();
 
 const { t } = useI18n();
@@ -24,7 +30,7 @@ const { toast } = useToast();
 const openChat = () => ({
   address: props.receiverAddress,
   name: props.receiverName,
-  roomId: chatStore.activeRoomId,
+  roomId: props.roomId,
 });
 /** Who gets the money and which chat gets the message about it, taken when the
  *  dialog opens. The props follow the open chat, and a tapped notification
@@ -105,8 +111,7 @@ const calculateFees = async () => {
 };
 
 /** Post the message about a transfer that is already on its way. */
-const announce = async (txId: string, note: string | undefined, roomId: string | null): Promise<boolean> => {
-  if (!roomId) return false;
+const announce = async (txId: string, note: string | undefined, roomId: string): Promise<boolean> => {
   try {
     return await sendTransferMessage(txId, note, roomId);
   } catch (e) {
@@ -117,7 +122,8 @@ const announce = async (txId: string, note: string | undefined, roomId: string |
 
 const handleSend = async () => {
   if (!canSend.value) return;
-  const { address, roomId } = target.value;
+  const { address, name, roomId } = target.value;
+  const typedAmount = numericAmount.value;
   const note = message.value || undefined;
   const sender = authStore.address;
   sending.value = true;
@@ -126,7 +132,7 @@ const handleSend = async () => {
 
   let txId: string;
   try {
-    txId = await sendTransfer(address, numericAmount.value, feeDirection.value, note);
+    txId = await sendTransfer(address, typedAmount, feeDirection.value, note);
   } catch (e) {
     console.error("[wallet] send transfer failed:", e);
     sending.value = false;
@@ -141,8 +147,12 @@ const handleSend = async () => {
   }
 
   // The money is gone: from here on nothing may offer the transfer again.
-  const announced = authStore.address === sender && await announce(txId, note, roomId);
+  const announced = !roomId || (authStore.address === sender && await announce(txId, note, roomId));
   if (!announced) toast(t("wallet.sentWithoutMessage"), "error", 6000);
+  // The message about the transfer says it if its chat is open.
+  else if (!roomId || roomId !== chatStore.activeRoomId) {
+    toast(t("wallet.sent", { amount: typedAmount, name }), "success", 6000);
+  }
   sending.value = false;
   resetAndClose();
 };
@@ -181,7 +191,7 @@ watch(() => props.show, (shown) => {
 
 // The members and the display name of this chat can load after the dialog opened.
 watch(() => [props.receiverAddress, props.receiverName] as const, ([address, name]) => {
-  if (chatStore.activeRoomId !== target.value.roomId) return;
+  if (props.roomId !== target.value.roomId) return;
   if (!target.value.address) target.value.address = address;
   if (target.value.address === address) target.value.name = name;
 });
@@ -226,8 +236,8 @@ watch(() => [props.receiverAddress, props.receiverName] as const, ([address, nam
         <p v-if="insufficientBalance" class="mt-1 text-xs text-color-bad">{{ t("wallet.insufficientBalance") }}</p>
       </div>
 
-      <!-- Message input -->
-      <div>
+      <!-- Message input: the note travels in the chat message -->
+      <div v-if="target.roomId">
         <label class="mb-1.5 block text-xs font-medium text-text-on-main-bg-color">{{ t("wallet.message") }}</label>
         <input
           autocomplete="off"

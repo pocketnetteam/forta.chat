@@ -42,7 +42,7 @@ const {
   load: loadComments, submit: submitComment, ensureComment,
 } = usePostComments(props.post.txid);
 
-const { showDonateModal, boostAddress, openBoost, closeBoost } = usePostBoost();
+const { showDonateModal, boostAddress, boostRoomId, openBoost, closeBoost } = usePostBoost();
 
 const chatStore = useChatStore();
 const openUserProfile = inject<((address: string) => void) | null>("openUserProfile", null);
@@ -232,6 +232,7 @@ onUnmounted(() => {
     :show="showDonateModal"
     :receiver-address="boostAddress"
     :receiver-name="authorName"
+    :room-id="boostRoomId"
     @close="closeBoost"
   />
 

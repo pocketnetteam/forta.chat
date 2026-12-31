@@ -736,6 +736,7 @@ onUnmounted(() => {
       :show="showDonateModal"
       :receiver-address="otherMemberAddress"
       :receiver-name="otherMemberName"
+      :room-id="chatStore.activeRoomId"
       @close="showDonateModal = false"
     />
 

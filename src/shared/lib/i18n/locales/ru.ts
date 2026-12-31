@@ -857,7 +857,7 @@ export const ru: Record<TranslationKey, string> = {
   "wallet.fundsFragmented": "Средства разбиты на слишком много мелких платежей, чтобы отправить их за раз. Попробуйте меньшую сумму.",
   "wallet.senderPaysFees": "Комиссию платит отправитель",
   "wallet.receiverPaysFees": "Комиссию платит получатель",
-  "wallet.sent": "Отправлено {amount} PKOIN",
+  "wallet.sent": "{amount} PKOIN отправлено: {name}",
   "wallet.sentWithoutMessage": "PKOIN отправлены, но сообщение об этом не удалось добавить в чат.",
   "wallet.viewTransaction": "Посмотреть транзакцию",
   "wallet.enterAmount": "Введите сумму для продолжения",

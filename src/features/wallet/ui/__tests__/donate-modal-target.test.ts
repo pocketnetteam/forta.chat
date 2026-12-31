@@ -11,7 +11,7 @@ const { sendTransfer, sendTransferMessage, toast } = vi.hoisted(() => ({
   sendTransferMessage: vi.fn<(txId: string, note?: string, roomId?: string) => Promise<boolean>>(),
   toast: vi.fn(),
 }));
-const activeRoomId = ref("!anna");
+const activeRoomId = ref<string | null>("!anna");
 
 vi.mock("@/shared/lib/i18n", () => ({ useI18n: () => ({ t: (key: string) => key, locale: { value: "en" } }) }));
 vi.mock("@/shared/lib/use-toast", () => ({ useToast: () => ({ toast }) }));
@@ -43,11 +43,12 @@ const shown = ref(false);
 /** The way ChatWindow uses the dialog: always mounted, receiver of the open chat. */
 const Host = defineComponent({
   setup() {
-    const peer = computed(() => people.value[activeRoomId.value] ?? { address: "", name: "" });
+    const peer = computed(() => people.value[activeRoomId.value ?? ""] ?? { address: "", name: "" });
     return () => h(DonateModal, {
       show: shown.value,
       receiverAddress: peer.value.address,
       receiverName: peer.value.name,
+      roomId: activeRoomId.value,
       onClose: () => { shown.value = false; },
     });
   },
@@ -115,6 +116,32 @@ describe("DonateModal: receiver and chat of a transfer", () => {
     await flushPromises();
 
     expect(sendTransferMessage.mock.calls).toEqual([[TX, undefined, "!anna"]]);
+    // Nothing of it is to be seen in the chat that is open now.
+    expect(toast.mock.calls).toEqual([["wallet.sent", "success", expect.any(Number)]]);
+  });
+
+  it("leaves it to the message in the open chat to say that the money is sent", async () => {
+    await prepare(w, "50");
+    await sendButton(w)!.trigger("click");
+    await flushPromises();
+    expect(sendTransferMessage).toHaveBeenCalledTimes(1);
+    expect(toast).not.toHaveBeenCalled();
+  });
+
+  it("asks for no note and says that the money is sent when the receiver has no chat", async () => {
+    activeRoomId.value = null; // the boost button of a post in a channel
+    const boost = mount(DonateModal, {
+      props: { show: false, receiverAddress: "PAuthor", receiverName: "Author", roomId: null },
+    });
+    await boost.setProps({ show: true });
+    expect(boost.find("input[type='text']").exists()).toBe(false);
+    await prepare(boost, "50");
+    await sendButton(boost)!.trigger("click");
+    await flushPromises();
+
+    expect(sendTransferMessage).not.toHaveBeenCalled();
+    expect(toast.mock.calls).toEqual([["wallet.sent", "success", expect.any(Number)]]);
+    expect(boost.emitted("close")).toHaveLength(1);
   });
 
   it.each([

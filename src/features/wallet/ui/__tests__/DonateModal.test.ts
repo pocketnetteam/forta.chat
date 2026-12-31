@@ -48,7 +48,7 @@ import DonateModal from "../DonateModal.vue";
 
 const mountDialog = () =>
   mount(DonateModal, {
-    props: { show: true, receiverAddress: "PReceiver", receiverName: "Network_support" },
+    props: { show: true, receiverAddress: "PReceiver", receiverName: "Network_support", roomId: "!support" },
   });
 
 describe("DonateModal", () => {
