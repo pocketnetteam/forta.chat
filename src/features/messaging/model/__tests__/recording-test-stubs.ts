@@ -19,14 +19,24 @@ export function stubRecording() {
     createAnalyser() { return { fftSize: 0, frequencyBinCount: 4, getByteFrequencyData: () => {} }; }
     async close() {}
   });
-  vi.stubGlobal("OfflineAudioContext", class {
-    async decodeAudioData() { return { duration: 5 }; }
-  });
+  let aheadMs = 0;
+  /** Puts the clock forward. */
+  const pass = (seconds: number) => { aheadMs += seconds * 1000; };
+  vi.stubGlobal("performance", new Proxy(performance, {
+    get: (real, key) => {
+      if (key === "now") return () => real.now() + aheadMs;
+      const value = Reflect.get(real, key);
+      return typeof value === "function" ? value.bind(real) : value;
+    },
+  }));
   vi.stubGlobal("MediaRecorder", class extends EventTarget {
     static isTypeSupported() { return true; }
     state = "inactive";
     mimeType = "video/webm";
-    start() { this.state = "recording"; }
+    start() {
+      this.state = "recording";
+      queueMicrotask(() => pass(5)); // so long is every recording
+    }
     stop() {
       this.state = "inactive";
       queueMicrotask(() => {
@@ -35,5 +45,5 @@ export function stubRecording() {
       });
     }
   });
-  return { stream, getUserMedia, openAudioContext, isMicrophoneOn: () => getUserMedia.mock.calls.length > 0 && track.stop.mock.calls.length === 0 };
+  return { stream, getUserMedia, openAudioContext, pass, isMicrophoneOn: () => getUserMedia.mock.calls.length > 0 && track.stop.mock.calls.length === 0 };
 }

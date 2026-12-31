@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 const interruptVoicePlayback = vi.fn();
 vi.mock("./use-audio-playback", () => ({
@@ -77,49 +77,40 @@ describe("useVoiceRecorder — voice playback", () => {
 // longer than 5 s. A live AudioContext waits for the loudspeaker on the main
 // thread, and Android answers only once the microphone is closed.
 describe("useVoiceRecorder — length of the recording", () => {
-  it("is measured without the loudspeaker", async () => {
-    vi.useFakeTimers();
-    const { openAudioContext } = stubRecording();
-    try {
-      const recorder = useVoiceRecorder();
-      await recorder.startRecording();
-      expect(openAudioContext).toHaveBeenCalledOnce(); // the moving bars
-      await vi.advanceTimersByTimeAsync(4_000);
-      const sending = recorder.stopAndSend();
-      await vi.advanceTimersByTimeAsync(200);
-      expect((await sending)?.duration).toBe(5); // from the file, not the counter
-      expect(openAudioContext).toHaveBeenCalledOnce();
-    } finally {
-      vi.useRealTimers();
-      vi.unstubAllGlobals();
-    }
+  let device: ReturnType<typeof stubRecording>;
+  const decode = vi.fn(() => new Promise(() => {}));
+  beforeEach(() => {
+    decode.mockClear();
+    device = stubRecording();
+    vi.stubGlobal("OfflineAudioContext", class { decodeAudioData = decode; });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("comes from the clock: neither the loudspeaker nor a decoder is asked", async () => {
+    const recorder = useVoiceRecorder();
+    await recorder.startRecording();
+    expect((await recorder.stopAndSend())?.duration).toBe(5);
+    expect(device.openAudioContext).toHaveBeenCalledOnce(); // the moving bars
+    // Decoding a long recording may bring the app down, and it is not saved yet.
+    expect(decode).not.toHaveBeenCalled();
+  });
+
+  it("is that of the recording, not of the time spent in the preview, which is sent once", async () => {
+    const recorder = useVoiceRecorder();
+    await recorder.startRecording();
+    await recorder.stopAndPreview();
+    device.pass(60); // the user listens to it
+    const [first, second] = await Promise.all([recorder.sendPreview(), recorder.sendPreview()]);
+    expect(first?.duration).toBe(5);
+    expect(second).toBeNull();
+    expect(recorder.state.value).toBe("idle");
+    expect(decode).not.toHaveBeenCalled();
   });
 });
 
 // Regression: only the last 50 samples (2.5 s) were sent, so a voice ending in
 // silence got a waveform of zeros — a row of equal dots.
 describe("useVoiceRecorder — sent waveform", () => {
-  it("uses the recording counter only once if Android never finishes decoding a preview", async () => {
-    vi.useFakeTimers();
-    vi.stubGlobal("OfflineAudioContext", class {
-      decodeAudioData() { return new Promise(() => {}); }
-    });
-    try {
-      const recorder = useVoiceRecorder();
-      recorder.recordedBlob.value = new Blob(["voice"], { type: "audio/webm" });
-      recorder.duration.value = 15;
-      recorder.state.value = "preview";
-      const first = recorder.sendPreview();
-      await expect(recorder.sendPreview()).resolves.toBeNull();
-      await vi.advanceTimersByTimeAsync(3100);
-      expect((await first)?.duration).toBe(15);
-      expect(recorder.state.value).toBe("idle");
-    } finally {
-      vi.useRealTimers();
-      vi.unstubAllGlobals();
-    }
-  });
-
   it("covers the whole recording, not its last 2.5 seconds", async () => {
     vi.useFakeTimers();
     let level = 255;
@@ -131,7 +122,6 @@ describe("useVoiceRecorder — sent waveform", () => {
       close() {}
     }
     vi.stubGlobal("AudioContext", FakeAudioContext);
-    vi.stubGlobal("OfflineAudioContext", class { async decodeAudioData() { return { duration: 5 }; } });
     Object.defineProperty(global.navigator, "mediaDevices", {
       writable: true,
       configurable: true,

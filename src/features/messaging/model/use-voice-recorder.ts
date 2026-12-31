@@ -3,7 +3,6 @@ import { isNative } from "@/shared/lib/platform";
 import { getRealGetUserMedia } from "@/shared/lib/native-webrtc";
 import { useBugReport } from "@/features/bug-report";
 import { tRaw } from "@/shared/lib/i18n";
-import { withTimeout } from "@/shared/lib/with-timeout";
 import { classifyMicError, sendDiag, SendError } from "./send-errors";
 import { reportSendError } from "./send-error-bus";
 import { interruptVoicePlayback } from "./use-audio-playback";
@@ -11,6 +10,13 @@ import { createRecordingPress } from "./recording-press";
 import { resampleWaveform, WAVEFORM_SAMPLES } from "./voice-waveform";
 
 export type RecorderState = "idle" | "recording" | "locked" | "preview";
+
+export interface RecordedVoice {
+  file: File;
+  /** Whole seconds. */
+  duration: number;
+  waveform: number[];
+}
 
 /** Map MIME type to file extension */
 const mimeToExt = (mime: string): string => {
@@ -36,6 +42,11 @@ export function useVoiceRecorder() {
   /** Every sample of the recording; `waveformData` keeps only the live tail. */
   let allSamples: number[] = [];
   let recordedMimeType = "";
+  let startedAt = 0;
+  /** Length of the finished recording. Taken from the clock: decoding a long
+   *  recording to measure it takes seconds and hundreds of megabytes, and until
+   *  it is saved a crash loses it. The outbox puts in the exact length. */
+  let recordedSeconds = 0;
   const press = createRecordingPress();
   /** The recording is being turned into a file. */
   let isStopping = false;
@@ -104,6 +115,7 @@ export function useVoiceRecorder() {
 
       // Start without timeslice — one continuous stream, no chunk boundary artifacts
       mediaRecorder.start();
+      startedAt = performance.now();
       duration.value = 0;
       waveformData.value = [];
       allSamples = [];
@@ -182,38 +194,13 @@ export function useVoiceRecorder() {
         // Small delay to ensure any final dataavailable has been processed
         setTimeout(finish, 100);
       }, { once: true });
+      recordedSeconds = Math.round((performance.now() - startedAt) / 1000);
       mediaRecorder.stop();
     });
   };
 
-  /** Length of the recording in seconds, from the recording itself.
-   *  The wall-clock counter incremented during recording is the reliable
-   *  fallback: decodeAudioData on some Android WebViews returns a NaN/Infinity
-   *  duration for MediaRecorder webm/opus (the WebM header carries no Duration
-   *  element). A non-finite duration then JSON-serializes to `null` on the wire
-   *  and leaves the recipient's voice bubble showing 0:00 even though the audio
-   *  plays for its full length (WEE-83). Always resolve to a finite,
-   *  non-negative integer.
-   *
-   *  Decoded offline. A live AudioContext asks Android for the loudspeaker and
-   *  holds the whole page until the answer: 1.5 s while the microphone closes.
-   *  (Chromium keeps an answer for 5 s, so only longer recordings froze.) */
-  const getAudioDuration = async (blob: Blob): Promise<number> => {
-    const counter = Number.isFinite(duration.value) && duration.value > 0 ? duration.value : 0;
-    try {
-      const decoder = new OfflineAudioContext(1, 1, 48_000);
-      const buffer = await withTimeout(
-        blob.arrayBuffer().then(data => decoder.decodeAudioData(data)), 3000, "Voice duration",
-      );
-      const decoded = Math.round(buffer.duration);
-      return Number.isFinite(decoded) && decoded > 0 ? decoded : counter;
-    } catch {
-      return counter;
-    }
-  };
-
   /** Stop and immediately return blob + metadata for sending */
-  const stopAndSend = async (): Promise<{ file: File; duration: number; waveform: number[] } | null> => {
+  const stopAndSend = async (): Promise<RecordedVoice | null> => {
     if (press.isOpening()) {
       press.release();
       return null;
@@ -224,21 +211,16 @@ export function useVoiceRecorder() {
       state.value = "idle";
       return null;
     }
-    const stoppedAt = performance.now();
-    const dur = await getAudioDuration(blob);
-    sendDiag("voice:stopped", {
-      stopMs: Math.round(stoppedAt - letGoAt), measureMs: Math.round(performance.now() - stoppedAt),
-    });
-    if (dur < 1) {
-      state.value = "idle";
-      return null;
-    }
-    const waveform = resampleWaveform(allSamples, WAVEFORM_SAMPLES);
+    sendDiag("voice:stopped", { stopMs: Math.round(performance.now() - letGoAt), seconds: recordedSeconds });
     state.value = "idle";
-    const ext = mimeToExt(blob.type);
-    const file = new File([blob], `voice_${Date.now()}.${ext}`, { type: blob.type });
-    return { file, duration: dur, waveform };
+    return recordedSeconds < 1 ? null : toVoice(blob);
   };
+
+  const toVoice = (blob: Blob): RecordedVoice => ({
+    file: new File([blob], `voice_${Date.now()}.${mimeToExt(blob.type)}`, { type: blob.type }),
+    duration: recordedSeconds,
+    waveform: resampleWaveform(allSamples, WAVEFORM_SAMPLES),
+  });
 
   /** Stop recording and enter preview mode */
   const stopAndPreview = async () => {
@@ -252,18 +234,12 @@ export function useVoiceRecorder() {
   };
 
   /** Send from preview mode */
-  const sendPreview = async (): Promise<{ file: File; duration: number; waveform: number[] } | null> => {
+  const sendPreview = async (): Promise<RecordedVoice | null> => {
     const blob = recordedBlob.value;
     if (!blob) return null;
-    // Consume the preview before awaiting the Android decoder. A second
-    // tap during decode must not create another outgoing transaction.
-    recordedBlob.value = null;
-    const dur = await getAudioDuration(blob);
-    const waveform = resampleWaveform(allSamples, WAVEFORM_SAMPLES);
+    recordedBlob.value = null; // a second tap must not send it again
     state.value = "idle";
-    const ext = mimeToExt(blob.type);
-    const file = new File([blob], `voice_${Date.now()}.${ext}`, { type: blob.type });
-    return { file, duration: dur, waveform };
+    return toVoice(blob);
   };
 
   /** Start recording and immediately go to locked (hands-free) mode — for desktop click */
