@@ -2899,7 +2899,8 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         if (!prev
           || prev.name !== r.name
           || prev.unreadCount !== r.unreadCount
-          || (r.lastMessage?.timestamp ?? 0) !== (prev.lastMessageTimestamp ?? 0)
+          // As it is stored below: an invitation has no message, only its date.
+          || (r.lastMessage?.timestamp || r.updatedAt || 0) !== (prev.lastMessageTimestamp ?? 0)
           || prev.membership !== (r.membership ?? "join")
           || prev.avatar !== r.avatar
           || (prev.historyVisibility ?? null) !== (hv ?? null)

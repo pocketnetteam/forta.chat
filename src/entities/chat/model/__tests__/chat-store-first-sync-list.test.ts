@@ -130,6 +130,27 @@ describe("the chat list after the first sync of a big account", () => {
     expect(members).toHaveBeenCalledTimes(ROOMS);
   });
 
+  it("does not store thousands of old invitations again at every start", async () => {
+    const invitation = (id: string, date: number) => ({
+      ...makeRooms(1)[0], roomId: id, name: "Invitation", selfMembership: "invite",
+      currentState: { getStateEvents: () => [], getMember: () => ({ event: { origin_server_ts: date } }) },
+    });
+    const stored = (id: string, date: number) => ({ id, name: "Invitation", membership: "invite", members: [], unreadCount: 0, updatedAt: date, lastMessageTimestamp: date });
+    const bulkSyncRooms = vi.fn(async (_rows: Array<{ id: string; lastMessageTimestamp?: number }>) => {});
+    sdkRooms = [invitation("!old:s", 1_000), invitation("!again:s", 3_000), invitation("!new:s", 2_000)] as never;
+    signIn();
+    store.setChatDbKit({
+      rooms: { getAllRooms: async () => [stored("!old:s", 1_000), stored("!again:s", 1_000)], observeRoomChanges: () => () => {}, bulkSyncRooms },
+      eventWriter: { enableBatching: vi.fn(), getClearedAtTs: () => undefined },
+      messages: {},
+    } as never);
+    await pass(100);
+    store.refreshRooms("PREPARED");
+    await pass(1_000);
+    const written = bulkSyncRooms.mock.calls.flatMap(([rows]) => rows);
+    expect(written.map((r) => [r.id, r.lastMessageTimestamp])).toEqual([["!again:s", 3_000], ["!new:s", 2_000]]);
+  });
+
   it("is empty at once for an account without chats", async () => {
     signIn();
     store.refreshRooms("PREPARED");
