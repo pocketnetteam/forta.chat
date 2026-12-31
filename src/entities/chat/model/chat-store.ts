@@ -52,11 +52,12 @@ import { useAuthStore } from "@/entities/auth/model/stores";
 import { useUserStore } from "@/entities/user/model";
 import { defineStore } from "pinia";
 import { computed, reactive, ref, shallowRef, toRaw, triggerRef, watch } from "vue";
+import { beginOpenTrace, openSpan } from "@/shared/lib/open-trace";
 import { perfMark, perfMeasure, perfCount } from "@/shared/lib/perf-markers";
 import { signalChatsInteractive } from "@/shared/lib/boot-signals";
 import { yieldToMain, yieldEveryN } from "@/shared/lib/yield-to-main";
 import { runInBatches } from "@/shared/lib/run-in-batches";
-import { isCryptoWorkerSupported } from "@/shared/lib/crypto-worker/bridge";
+import { isCryptoWorkerSupported, pendingCryptoRequests } from "@/shared/lib/crypto-worker/bridge";
 import { createPatchScheduler } from "@/shared/lib/patch-scheduler";
 import { createBurstCoalescer } from "@/shared/lib/burst-coalescer";
 import { isNative } from "@/shared/lib/platform";
@@ -4252,6 +4253,24 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     })();
   };
 
+  /** Start the "[open]" lines of the log: what the app has at hand at the tap. */
+  const traceRoomOpen = (roomId: string | null) => {
+    if (!roomId) return beginOpenTrace(null);
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const matrixRoom = getMatrixClientService().getRoom(roomId) as any;
+      beginOpenTrace(roomId, {
+        chats: rooms.value.length,
+        sync: syncState.value ?? "none",
+        sdkEvents: matrixRoom ? getTimelineEvents(matrixRoom).length : undefined,
+        members: matrixRoom?.getJoinedMemberCount?.(),
+        cryptoQueue: pendingCryptoRequests(),
+      });
+    } catch {
+      beginOpenTrace(roomId); // a log line must never get in the way of the chat
+    }
+  };
+
   const setActiveRoom = (roomId: string | null) => {
     perfMark("setActiveRoom-start");
     const previousRoomId = activeRoomId.value;
@@ -4294,6 +4313,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       }).catch(logCatch("[chat-store] Write buffer flush on room switch"));
     }
     if (roomId !== previousRoomId) {
+      traceRoomOpen(roomId);
       if (roomId) beginRoomOpenQuiet();
       else endRoomOpenQuiet();
       // Pins of the room being entered — a Dexie read, no longer tied to the
@@ -5605,7 +5625,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       if (isRoomPublic(roomId)) return undefined;
 
       try {
-        return await pcrypto.addRoom(matrixRoom as Record<string, unknown>);
+        return await openSpan(roomId, "keys", pcrypto.addRoom(matrixRoom as Record<string, unknown>));
       } catch (e) {
         console.warn("[chat-store] ensureRoomCrypto failed for", roomId, e);
         return undefined;
@@ -6069,14 +6089,14 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     // made the messages the user is looking at (the bottom of the chat)
     // decrypt last. `results` stays in timeline order.
     const results: Array<Message | null> = new Array(toParse.length).fill(null);
-    await Promise.all(
+    await openSpan(roomId, "decrypt", Promise.all(
       toParse.map((_, k) => {
         const i = toParse.length - 1 - k;
         const event = toParse[i];
         return parseSingleEvent(event, roomId, roomCrypto, callEvents)
           .then((m) => { results[i] = m; }, () => {});
       }),
-    );
+    ), () => toParse.length);
 
     const msgs = results.filter((m): m is Message => m !== null && (m.content !== "" || m.deleted === true || m.type === MessageType.system));
 
@@ -6532,7 +6552,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       if (dbKit !== chatDbKitRef.value) return;
       if (msgs.length > 0) {
         perfCount("dexie:rw:open");
-        await dbKit.eventWriter.writeMessages(toParsedMessages(msgs, indexRawEvents(all), getMatrixClientService().getUserId()));
+        await openSpan(roomId, "store", dbKit.eventWriter.writeMessages(
+          toParsedMessages(msgs, indexRawEvents(all), getMatrixClientService().getUserId()),
+        ), () => msgs.length);
       }
     }
     if (dbKit !== chatDbKitRef.value) return;
@@ -6866,7 +6888,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     if (!token) {
       const oldest = await dbKit.messages.getOldestServerMessage(roomId, dbKit.eventWriter.getClearedAtTs(roomId));
       if (oldest?.eventId) {
-        token = (await matrixService.fetchTokenBefore(roomId, oldest.eventId)) ?? undefined;
+        token = (await openSpan(roomId, "token", matrixService.fetchTokenBefore(roomId, oldest.eventId))) ?? undefined;
       } else {
         const matrixRoom = matrixService.getRoom(roomId) as
           | { getLiveTimeline?: () => { getPaginationToken?: (dir: string) => string | null } }
@@ -6877,7 +6899,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     if (!token) return undefined;
 
     perfCount("net:messages");
-    const page = await matrixService.fetchMessagesPage(roomId, token, HISTORY_PAGE_SIZE);
+    const page = await openSpan(roomId, "page", matrixService.fetchMessagesPage(roomId, token, HISTORY_PAGE_SIZE), (p) => p.chunk.length);
     await ingestRawHistory(roomId, page.chunk);
     await dbKit.rooms.setPaginationToken(roomId, page.end ?? undefined, !!page.end);
     return !!page.end;
@@ -6988,7 +7010,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
           const prevCount = timelineEvents.length;
           try {
             perfCount("net:scrollback");
-            await matrixService.scrollback(roomId, 50);
+            await openSpan(roomId, "scrollback", matrixService.scrollback(roomId, 50), () => getTimelineEvents(matrixRoom).length);
           } catch (e) {
             console.warn("[chat-store] scrollback failed:", e);
             break;
@@ -7078,7 +7100,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         const dexieWriteWork = async () => {
           if (parsedMessages.length > 0) {
             perfCount("dexie:rw:open");
-            await dbKit.eventWriter.writeMessages(parsedMessages);
+            await openSpan(roomId, "store", dbKit.eventWriter.writeMessages(parsedMessages), () => parsedMessages.length);
 
             // Patch Dexie records where parseTimelineEvents resolved a reply
             // but bulkInsert skipped the message (already existed with empty replyTo).

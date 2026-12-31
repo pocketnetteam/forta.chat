@@ -701,7 +701,7 @@ const openRoom = async (roomId: string | null) => {
   const isStale = () => watchVersion !== myVersion;
 
   if (!roomId) return;
-  const trace = createRoomOpenTrace(roomId);
+  const trace = createRoomOpenTrace(roomId, () => chatStore.activeMessages.length);
 
   // ═══ PHASE 1: FREEZE STATE ═══
   switching.value = true;
