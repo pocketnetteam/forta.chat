@@ -364,7 +364,7 @@ export class SyncEngine {
     this.onChange = onChange;
     messageRepo.onLateEcho = (clientId) => {
       // Reported from inside the transaction that stores the echo.
-      Dexie.ignoreTransaction(() => this.redactLateArrival(clientId)).catch((e) => {
+      Dexie.ignoreTransaction(() => this.sendLateChange(clientId)).catch((e) => {
         if (!this.disposed && !isDbClosedError(e)) console.warn("[SyncEngine] late echo not handled:", e);
       });
     };
@@ -850,7 +850,7 @@ export class SyncEngine {
       // A late echo can arrive during backoff or while the app was closed.
       if (!(await this.finishConfirmedSend(op))) await this.executeOperation(op);
       if (this.disposed) return;
-      await this.redactLateArrival(op.clientId);
+      await this.sendLateChange(op.clientId);
       await this.db.pendingOps.delete(op.id!);
       this.loggedWaits.delete(op.roomId);
       this.trace(op, "done", startedAt);
@@ -860,7 +860,7 @@ export class SyncEngine {
 
       // A confirmed echo wins even over an SDK "still sending" result.
       if (await this.finishConfirmedSend(op)) {
-        await this.redactLateArrival(op.clientId);
+        await this.sendLateChange(op.clientId);
         await this.db.pendingOps.delete(op.id!);
         this.loggedWaits.delete(op.roomId);
         this.trace(op, "done, confirmed by /sync", startedAt);
@@ -933,16 +933,20 @@ export class SyncEngine {
     }
   }
 
-  /** The user deleted a message for everyone that could not be recalled any
-   *  more. Its event ID is known now: delete it on the server too. */
-  private async redactLateArrival(clientId: string): Promise<void> {
-    if (!(await this.messageRepo.getByClientId(clientId))?.redactWhenConfirmed) return;
+  /** The user deleted or edited a message that might already be on the server.
+   *  Its event ID is known now: do the same there. */
+  private async sendLateChange(clientId: string): Promise<void> {
+    const before = await this.messageRepo.getByClientId(clientId);
+    if (!before?.redactWhenConfirmed && !before?.editWhenConfirmed) return;
     await this.db.transaction("rw", [this.db.messages, this.db.pendingOps], async () => {
       const msg = await this.messageRepo.getByClientId(clientId);
-      if (!msg?.redactWhenConfirmed || !msg.eventId || !msg.localId) return;
-      console.info(`[SyncEngine] deleted here, but it arrived: room=${msg.roomId} event=${msg.eventId}`);
-      await this.enqueue("delete_message", msg.roomId, { eventId: msg.eventId });
-      await this.db.messages.update(msg.localId, { redactWhenConfirmed: undefined });
+      if (!msg?.eventId || !msg.localId) return;
+      const { eventId, roomId } = msg;
+      const change = msg.redactWhenConfirmed ? "deleted" : msg.editWhenConfirmed && !msg.softDeleted ? "edited" : null;
+      if (change === "deleted") await this.enqueue("delete_message", roomId, { eventId });
+      if (change === "edited") await this.enqueue("edit_message", roomId, { eventId, newContent: msg.content });
+      if (change) console.info(`[SyncEngine] ${change} here before it was confirmed: room=${roomId} event=${eventId}`);
+      await this.db.messages.update(msg.localId, { redactWhenConfirmed: undefined, editWhenConfirmed: undefined });
     });
   }
 
@@ -1197,20 +1201,37 @@ export class SyncEngine {
   }
 
   /** The last step before an event leaves the device. Fetching keys or uploading
-   *  can take minutes, and until here the user may take the message back. From
-   *  here on the server may have it, whatever the answer says. */
-  private async handOver(op: PendingOperation): Promise<void> {
-    const isWanted = await this.db.pendingOps.where("id").equals(op.id!).modify({ attempted: true });
-    if (!isWanted) throw new Error("Taken back before it was sent");
+   *  can take minutes, and until here the user may take the message back or
+   *  change its text. From here on the server may have it, whatever the answer
+   *  says. Returns the payload as it is now. */
+  private async handOver(op: PendingOperation): Promise<PendingOperation["payload"]> {
+    let payload: PendingOperation["payload"] | undefined;
+    await this.db.pendingOps.where("id").equals(op.id!).modify((row) => {
+      row.attempted = true;
+      payload = row.payload;
+    });
+    if (!payload) throw new Error("Taken back before it was sent");
+    return payload;
+  }
+
+  /** The user may have replied to a bubble, or edited it, that had no server ID
+   *  yet. Ops of a room run in order, so that message is through by now. */
+  private async serverEventId(id: string): Promise<string | undefined> {
+    return id.startsWith("$") ? id : (await this.messageRepo.getByClientId(id))?.eventId ?? undefined;
+  }
+
+  /** The event a text replies to. Its message was not sent: then a plain text. */
+  private async replyTarget(op: PendingOperation): Promise<string | undefined> {
+    const id = op.payload.replyToEventId as string | undefined;
+    const eventId = id && await this.serverEventId(id);
+    if (!eventId || eventId === id) return eventId;
+    // The quote in the own bubble leads to the message by the same ID.
+    await this.db.messages.where("clientId").equals(op.clientId)
+      .modify(msg => { if (msg.replyTo?.id === id) msg.replyTo.id = eventId; });
+    return eventId;
   }
 
   private async syncSendMessage(op: PendingOperation): Promise<void> {
-    const payload = op.payload as {
-      content: string;
-      replyToEventId?: string;
-      forwardedFrom?: { senderId: string; senderName?: string };
-      noPreview?: boolean;
-    };
     const roomCrypto = await this.prepareRoom(op.roomId);
     const canEncrypt = !!roomCrypto?.canBeEncrypt();
     // Defense in depth: refuse to leak plaintext into a private room.
@@ -1220,16 +1241,19 @@ export class SyncEngine {
     if (!canEncrypt && roomCrypto?.requiresEncryption()) {
       throw new Error(`${ENCRYPTION_REQUIRED_NO_KEYS} — syncSendMessage`);
     }
-    await this.handOver(op);
+    const replyToEventId = await this.replyTarget(op);
+    const payload = await this.handOver(op) as {
+      content: string;
+      forwardedFrom?: { senderId: string; senderName?: string };
+      noPreview?: boolean;
+    };
 
     // Bounded: a silently dead crypto worker must surface as a retryable
     // failure, not an eternal "sending" spinner (see MESSAGE_ENCRYPT_TIMEOUT_MS).
     const content: Record<string, unknown> = canEncrypt
       ? { ...await withTimeout(roomCrypto!.encryptEvent(payload.content), MESSAGE_ENCRYPT_TIMEOUT_MS, "Message encrypt") }
       : { msgtype: "m.text", body: payload.content };
-    if (payload.replyToEventId) {
-      content["m.relates_to"] = { "m.in_reply_to": { event_id: payload.replyToEventId } };
-    }
+    if (replyToEventId) content["m.relates_to"] = { "m.in_reply_to": { event_id: replyToEventId } };
     if (payload.forwardedFrom) {
       content["forwarded_from"] = {
         sender_id: payload.forwardedFrom.senderId,
@@ -1484,6 +1508,9 @@ export class SyncEngine {
 
   private async syncEditMessage(op: PendingOperation): Promise<void> {
     const payload = op.payload as { eventId: string; newContent: string };
+    // Older builds queued edits of messages that never reached the server.
+    const eventId = await this.serverEventId(payload.eventId);
+    if (!eventId) return;
     const matrixService = getMatrixClientService();
     const roomCrypto = await this.prepareRoom(op.roomId);
 
@@ -1494,7 +1521,7 @@ export class SyncEngine {
         MESSAGE_ENCRYPT_TIMEOUT_MS,
         "Message encrypt",
       )) as Record<string, unknown>;
-      content = buildEditContent(payload.eventId, payload.newContent, encrypted);
+      content = buildEditContent(eventId, payload.newContent, encrypted);
     } else {
       // Defense in depth: a plaintext edit would replace a ciphertext
       // bubble with the original text (server-visible), leaking the
@@ -1502,7 +1529,7 @@ export class SyncEngine {
       if (roomCrypto?.requiresEncryption()) {
         throw new Error(`${ENCRYPTION_REQUIRED_NO_KEYS} — syncEditMessage`);
       }
-      content = buildEditContent(payload.eventId, payload.newContent, null);
+      content = buildEditContent(eventId, payload.newContent, null);
     }
 
     // Idempotent edit: use clientId as txnId so an edit is never applied twice

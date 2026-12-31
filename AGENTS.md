@@ -40,6 +40,7 @@ Key decisions:
 - **SyncEngine** (`shared/lib/local-db/sync-engine.ts`): offline-first outbound queue (FIFO, exponential backoff + jitter).
 - Text and voice sends persist their local row and queue entry together. Retries reuse the message UUID as the Matrix transaction ID. For own events without `unsigned.transaction_id`, match `chat.forta.send_id` within the same room and full Matrix sender identity.
 - Only a failure that says something about the message uses up its attempts. Missing participant keys, a client that is not ready and a `/sync` outage are waits: they keep the order of the chat, and the outbox names them in the log (`[SyncEngine] room waits (…)`, ids and times only).
+- An own message has its server ID (`$…`) only after the send was confirmed; until then the UI knows it by `clientId`. Edit and delete it through `EventWriter.editUnsentMessage` / `deleteUnsentMessage`, and never queue a job against a `clientId`: a lost answer may mean that the event has arrived.
 - **EventWriter** (`shared/lib/local-db/event-writer.ts`): transactional writes of Matrix events into Dexie.
 - **ChatVirtualScroller** (`shared/ui/ChatVirtualScroller.vue`): custom virtual scroll (column-reverse).
 - **Calls**: `useCallService()` is a facade over `features/video-calls/model/call-*.ts`; every call resource has one owner keyed by `callId`. Android camera acknowledgements also carry a request ID (details in architecture.md, "Calls").

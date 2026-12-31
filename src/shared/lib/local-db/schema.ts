@@ -151,6 +151,8 @@ export interface LocalMessage {
   /** Deleted for everyone when it may already have reached the server:
    *  SyncEngine deletes it there as soon as the event ID is known. */
   redactWhenConfirmed?: boolean;
+  /** Edited in that state: SyncEngine sends the new text as an edit then. */
+  editWhenConfirmed?: boolean;
 
   /** Upload progress 0-100 (only during media upload) */
   uploadProgress?: number;

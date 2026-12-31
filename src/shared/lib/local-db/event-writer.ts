@@ -853,6 +853,41 @@ export class EventWriter {
     return this.discardUnsent(clientId, ["failed", "pending", "syncing", "cancelled"], forEveryone);
   }
 
+  /** Edit an own message the server has not confirmed yet. If it never left the
+   *  device, the outbox gets the new text and the recipient does not see the old
+   *  one. Otherwise SyncEngine sends an edit once the event ID is known.
+   *  Returns false when `clientId` is not such a message (any more). */
+  async editUnsentMessage(clientId: string, newContent: string): Promise<boolean> {
+    const roomId = await this.db.transaction(
+      "rw",
+      [this.db.messages, this.db.rooms, this.db.pendingOps],
+      async () => {
+        const msg = await this.messageRepo.getByClientId(clientId);
+        if (!msg?.localId || msg.eventId || msg.softDeleted) return null;
+        const ops = await this.db.pendingOps.where("clientId").equals(clientId).toArray();
+        // A call link or a file is sent with another body than the bubble shows.
+        const canReplace = ops.every((op) => op.type === "send_message" && !mayHaveArrived(op)
+          && op.payload.content === msg.content);
+        if (canReplace) {
+          for (const op of ops) await this.db.pendingOps.update(op.id!, { payload: { ...op.payload, content: newContent } });
+        }
+        await this.db.messages.update(msg.localId, {
+          content: newContent, version: msg.version + 1,
+          ...(canReplace ? {} : { edited: true, editWhenConfirmed: true }),
+        });
+        const room = await this.roomRepo.getRoom(msg.roomId);
+        if (room?.lastMessageTimestamp === msg.timestamp) {
+          await this.db.rooms.update(msg.roomId, {
+            lastMessagePreview: this.getPreviewText(msg.type, newContent, msg.fileInfo).slice(0, 200),
+          });
+        }
+        return msg.roomId;
+      },
+    );
+    if (roomId) this.onChange?.(roomId);
+    return roomId !== null;
+  }
+
   /** Take an own message without a server ID out of the chat and the outbox: it
    *  is not sent (again). If the server may have it although no answer came, the
    *  row stays, hidden, to recognise the echo: the bubble does not come back, and

@@ -73,6 +73,32 @@ describe("changing a message that was tapped before it had a server ID", () => {
     expect((await h.db.rooms.get(DEFAULT_ROOM_ID))?.lastMessagePreview).not.toBe("secret");
   });
 
+  it("edits a waiting text in the outbox while the server is not reachable", async () => {
+    matrix.ready = false;
+    await messaging.sendMessage("at five");
+    const { clientId } = await row();
+    await messaging.editMessage(clientId, "at six");
+    expect(await row()).toMatchObject({ content: "at six" });
+    matrix.ready = true;
+    await waitUntilOpGone(h.db, clientId);
+    expect(matrix.sendEncryptedText.mock.calls.map(call => call[1].body)).toEqual(["at six"]);
+  });
+
+  it.each([["was confirmed while the user typed", false], ["is edited while the server is not reachable", true]])(
+    "edits it by its server ID when it %s", async (_name, isOffline) => {
+      await messaging.sendMessage("at five");
+      const { clientId } = await row();
+      await waitUntilOpGone(h.db, clientId);
+      matrix.ready = !isOffline;
+      await messaging.editMessage(isOffline ? "$" + clientId : clientId, "at six");
+      expect(await row()).toMatchObject({ content: "at six", edited: true });
+      matrix.ready = true;
+      await vi.waitFor(() => expect(matrix.sendEncryptedText).toHaveBeenCalledTimes(2), { timeout: 3000 });
+      expect(matrix.sendEncryptedText.mock.calls[1][1]).toMatchObject({
+        "m.new_content": { body: "at six" }, "m.relates_to": { rel_type: "m.replace", event_id: "$" + clientId },
+      });
+    });
+
   it("a cancelled upload whose event had arrived leaves the chat and is deleted there too", async () => {
     matrix.sendEncryptedText.mockRejectedValueOnce(networkFault("timeout"));
     await messaging.sendAudio(new File(["voice"], "voice.webm", { type: "audio/webm" }), { duration: 3 });

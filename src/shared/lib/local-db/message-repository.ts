@@ -159,8 +159,8 @@ function isLocalOnlyPhantom(m: LocalMessage): boolean {
 }
 
 export class MessageRepository {
-  /** Set by SyncEngine. The server has a message that was deleted here before it
-   *  was confirmed (redactWhenConfirmed). Called inside the writing transaction. */
+  /** Set by SyncEngine: the server has a message that was deleted or edited here
+   *  before it was confirmed. Called inside the writing transaction. */
   onLateEcho?: (clientId: string) => void;
 
   constructor(private db: ChatDatabase, private owner?: { address: string; getMatrixId: () => string | null }) {}
@@ -344,6 +344,10 @@ export class MessageRepository {
     return content;
   }
 
+  private reportLateEcho(row: LocalMessage): void {
+    if (row.redactWhenConfirmed || row.editWhenConfirmed) this.onLateEcho?.(row.clientId);
+  }
+
   /** A verified live echo can be the only acknowledgement if the PUT response is lost. */
   async rememberOwnEcho(echo: EchoIdentity): Promise<boolean> {
     if (!echo.eventId || !echo.senderMatrixId || !echo.clientId) return false;
@@ -357,7 +361,7 @@ export class MessageRepository {
         await this.db.messages.update(row.localId, { eventId: echo.eventId, senderMatrixId: echo.senderMatrixId });
       }
       if (row.status !== "synced" || row.localBlobUrl) await this.finishOwnEcho(row, eventId);
-      if (row.redactWhenConfirmed) this.onLateEcho?.(row.clientId);
+      this.reportLateEcho(row);
       return true;
     });
   }
@@ -433,7 +437,7 @@ export class MessageRepository {
             ...repair,
           });
         }
-        if (existing.redactWhenConfirmed) this.onLateEcho?.(existing.clientId);
+        this.reportLateEcho(existing);
         return "updated";
       }
     }
@@ -523,7 +527,7 @@ export class MessageRepository {
             });
           }
         }
-        if (e.redactWhenConfirmed) this.onLateEcho?.(e.clientId);
+        this.reportLateEcho(e);
       }
     }
 

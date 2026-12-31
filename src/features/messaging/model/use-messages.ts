@@ -1192,28 +1192,33 @@ export function useMessages() {
     const roomId = chatStore.activeRoomId;
     if (!roomId || !newContent.trim()) return;
 
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) return;
-
     const trimmed = newContent.trim();
 
-    // New path: Dexie local edit → SyncEngine sends to server
+    // New path: Dexie local edit → SyncEngine sends to server, as soon as it can
     if (isChatDbReady()) {
       try {
         const dbKit = getChatDb();
-        await dbKit.messages.editLocal(messageId, trimmed);
-        await dbKit.syncEngine.enqueue(
-          "edit_message",
-          roomId,
-          { eventId: messageId, newContent: trimmed },
-        );
+        const { db } = dbKit;
+        let eventId: string | null | undefined = messageId;
+        if (!isServerEventId(messageId)) {
+          if (await dbKit.eventWriter.editUnsentMessage(messageId, trimmed)) return;
+          // Confirmed while the user was typing, or deleted.
+          eventId = (await dbKit.messages.getByClientId(messageId))?.eventId;
+          if (!eventId) return;
+        }
+        await db.transaction("rw", [db.messages, db.pendingOps], async () => {
+          await dbKit.messages.editLocal(eventId, trimmed);
+          await dbKit.syncEngine.enqueue("edit_message", roomId, { eventId, newContent: trimmed });
+        });
         return;
       } catch (e) {
         console.warn("[use-messages] Dexie editMessage failed, falling back:", e);
       }
     }
 
+    const matrixService = getMatrixClientService();
     try {
+      if (!matrixService.isReady() || !isServerEventId(messageId)) throw new Error("Message is not on the server or client not ready");
       const roomCrypto = await getSendCrypto(roomId);
 
       if (roomCrypto?.canBeEncrypt()) {
