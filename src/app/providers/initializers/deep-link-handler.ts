@@ -48,15 +48,10 @@ function looksLikeFortaUrl(raw: string): boolean {
  *  the App Group. The Capgo share-target plugin reads the payload natively
  *  on `appUrlOpen` — JS only needs to know not to toast "invalid link".
  *  Match on host, ignoring trailing slash / query: `forta://share`,
- *  `forta://share/`, `forta://share?foo=1` all qualify. */
+ *  `forta://share/`, `forta://share?foo=1` all qualify. Not with `URL`: an old
+ *  WebView finds no host in such a link (see parse-invite-url). */
 function isInternalSystemUrl(raw: string): boolean {
-  try {
-    const url = new URL(raw);
-    if (url.protocol !== "forta:") return false;
-    return url.hostname === "share";
-  } catch {
-    return false;
-  }
+  return /^forta:\/\/share(?=[/?#]|$)/i.test(raw);
 }
 
 export interface DeepLinkHandlers {

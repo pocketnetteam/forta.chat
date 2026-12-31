@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { afterEach, describe, it, expect, beforeEach, vi } from "vitest";
+import { OldChromiumUrl } from "@/test-utils/old-chromium-url";
 
 // Capacitor App plugin is only used on native; in happy-dom the listener is a
 // no-op. Mock it anyway so the module can safely import without pulling the
@@ -188,6 +189,33 @@ describe("deep-link-handler", () => {
     onDeepLinkOpen("https://example.com/anything");
     onDeepLinkOpen("not a url");
     expect(onMalformed).not.toHaveBeenCalled();
+  });
+
+  // Its URL class finds no host in forta://…, so every such link was "Invalid invite link".
+  describe("in an older WebView", () => {
+    beforeEach(() => { vi.stubGlobal("URL", OldChromiumUrl); });
+    afterEach(() => { vi.unstubAllGlobals(); });
+
+    it("opens forta:// links to people, groups and Bastywin", () => {
+      const handlers = { onInvite: vi.fn(), onJoin: vi.fn(), onPairing: vi.fn(), onMalformed: vi.fn() };
+      onDeepLinkOpen(`forta://invite?ref=${VALID_ADDR}`); // a cold start
+      registerDeepLinkHandlers(handlers);
+      onDeepLinkOpen(`forta://join?room=${ROOM_ID}`);
+      onDeepLinkOpen(`forta://invite?ref=${VALID_ADDR}&bw=1&pair=Ab3_-fGh1jKlMnOpQrStUw`);
+      expect(handlers.onInvite).toHaveBeenCalledExactlyOnceWith({ address: VALID_ADDR });
+      expect(handlers.onJoin).toHaveBeenCalledExactlyOnceWith({ roomId: ROOM_ID });
+      expect(handlers.onPairing).toHaveBeenCalledExactlyOnceWith({ address: VALID_ADDR, code: "Ab3_-fGh1jKlMnOpQrStUw" });
+      expect(handlers.onMalformed).not.toHaveBeenCalled();
+    });
+
+    it("still tells a damaged link from the call of the share extension", () => {
+      const onMalformed = vi.fn();
+      registerDeepLinkHandlers({ onInvite: vi.fn(), onJoin: vi.fn(), onMalformed });
+      for (const url of ["forta://share", "forta://share/", "forta://share?from=ext"]) onDeepLinkOpen(url);
+      expect(onMalformed).not.toHaveBeenCalled();
+      onDeepLinkOpen("forta://shared");
+      expect(onMalformed).toHaveBeenCalledExactlyOnceWith("forta://shared");
+    });
   });
 
   describe("forta://share (iOS Share Extension callback)", () => {

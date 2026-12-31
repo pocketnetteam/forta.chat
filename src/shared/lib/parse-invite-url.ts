@@ -29,7 +29,6 @@ import { readPairingParams } from "./bastywin-pair";
 /** Longer than any link we make (a join link with an encoded room ID: ~150). */
 const MAX_URL_LENGTH = 1024;
 const INVITE_HOSTS = ["forta.chat", "www.forta.chat"];
-const CUSTOM_SCHEME = "forta:";
 
 /** Bastyon addresses are base58-flavoured strings of 25–40 alphanumerics.
  *  Anything wider invites injection into Dexie/Matrix call paths.
@@ -66,8 +65,13 @@ interface NormalizedUrl {
   /** Logical path (e.g. "invite", "join", "post"), independent of hash vs path. */
   path: string;
   params: URLSearchParams;
-  isForta: boolean;
-  isCustomScheme: boolean;
+}
+
+/** `forta://invite?ref=…` as `https://forta.chat/invite?ref=…`. Only a scheme that `URL`
+ *  knows is read alike everywhere: Chromium before version 130, which many phones have
+ *  in their WebView, finds no host in `forta://invite`, only the path `//invite`. */
+function fortaSchemeToHttps(raw: string): string {
+  return raw.trim().replace(/^forta:\/*/i, "https://forta.chat/");
 }
 
 function normalizeUrl(raw: string): NormalizedUrl | null {
@@ -75,14 +79,13 @@ function normalizeUrl(raw: string): NormalizedUrl | null {
 
   let url: URL;
   try {
-    url = new URL(raw);
+    url = new URL(fortaSchemeToHttps(raw));
   } catch {
     return null;
   }
 
-  const isCustomScheme = url.protocol === CUSTOM_SCHEME;
-  const isForta = isCustomScheme || (url.protocol === "https:" && INVITE_HOSTS.includes(url.hostname));
-  if (!isForta || url.username || url.password || url.port) return null;
+  if (url.protocol !== "https:" || !INVITE_HOSTS.includes(url.hostname)) return null;
+  if (url.username || url.password || url.port) return null;
 
   // Hash-based routing: `https://forta.chat/#/invite?ref=X`
   // The URL constructor leaves everything after `#` in `hash`, so we need a
@@ -94,34 +97,12 @@ function normalizeUrl(raw: string): NormalizedUrl | null {
     const [pathPart, queryPart = ""] = withoutLeadingSlash.split("?");
     const cleanPath = pathPart.replace(/\/+$/, "");
     if (cleanPath) {
-      return {
-        path: cleanPath,
-        params: new URLSearchParams(queryPart),
-        isForta,
-        isCustomScheme,
-      };
+      return { path: cleanPath, params: new URLSearchParams(queryPart) };
     }
   }
 
-  // Path-based routing. For `forta://invite?ref=X` the URL API puts "invite"
-  // in `hostname` (no authority). Normalize that case first.
-  // `forta://room/!id:server` → hostname="room", pathname="/!id:server"
-  // — join host + path so room/<id> survives.
-  let path: string;
-  if (isCustomScheme) {
-    const hostPart = url.hostname || "";
-    const pathPart = url.pathname.replace(/^\//, "").replace(/\/+$/, "");
-    path = [hostPart, pathPart].filter(Boolean).join("/");
-  } else {
-    path = url.pathname.replace(/^\//, "").replace(/\/+$/, "");
-  }
-
-  return {
-    path,
-    params: url.searchParams,
-    isForta,
-    isCustomScheme,
-  };
+  // Path-based routing.
+  return { path: url.pathname.replace(/^\//, "").replace(/\/+$/, ""), params: url.searchParams };
 }
 
 function parseInviteOrPairing(raw: string): DeepLinkTarget | null {
