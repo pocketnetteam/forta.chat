@@ -435,12 +435,20 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
   // concurrent calls would each create a fresh MatrixKit/Pcrypto instance,
   // double-wire Matrix event handlers, and race on the shared matrixKit ref.
   let _initMatrixPromise: Promise<void> | null = null;
+  /** Bumped by logout and account switch: a start still waiting for the server
+   *  belongs to the previous account and must not touch the next one. */
+  let _matrixSession = 0;
   const initMatrix = (): Promise<void> => {
     if (_initMatrixPromise) return _initMatrixPromise;
-    _initMatrixPromise = initMatrixInner().finally(() => {
-      _initMatrixPromise = null;
+    const run: Promise<void> = initMatrixInner().finally(() => {
+      if (_initMatrixPromise === run) _initMatrixPromise = null;
     });
-    return _initMatrixPromise;
+    _initMatrixPromise = run;
+    return run;
+  };
+  const abandonMatrixStart = () => {
+    _matrixSession++;
+    _initMatrixPromise = null;
   };
 
   /** A failed start is otherwise final: the chat list has already rendered
@@ -498,6 +506,8 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
     }
 
     const startedOffline = !useConnectivity().isOnline.value;
+    const session = _matrixSession;
+    const abandoned = () => session !== _matrixSession;
     matrixReady.value = false;
     matrixError.value = "Initializing...";
 
@@ -823,6 +833,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
         if (torService.matrixBaseUrl) {
           matrixService.setTorProxyUrl(torService.matrixBaseUrl);
         }
+        if (abandoned()) return;
       }
 
       matrixError.value = "Connecting to Matrix server...";
@@ -853,9 +864,11 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
               err instanceof Error ? err.message : err,
             );
           },
+          isCancelled: abandoned,
         }),
         pcryptoPreparePromise,
       ]);
+      if (abandoned()) return;
 
       if (connectResult.ready) {
         stopMatrixReconnect();
@@ -1229,6 +1242,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
         }
       }
     } catch (e) {
+      if (abandoned()) return;
       console.error("[auth] Matrix init error:", e);
       matrixError.value = String(e);
       armMatrixReconnectAfterFailure(startedOffline);
@@ -1670,7 +1684,8 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
 
     // ── 2. Tear down Matrix (before async DB work to stop incoming events) ──
     resetMatrixClientService();
-    deleteFirstSyncAnswers();
+    abandonMatrixStart();
+    deleteFirstSyncAnswers(logoutAddress);
     _matrixStartFailures = 0;
     // The next sign-in of this account must log in, not reuse the old token.
     if (logoutAddress) clearCachedMatrixSession(logoutAddress);
@@ -2551,6 +2566,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
       return;
     }
     // Remove non-active account
+    deleteFirstSyncAnswers(targetAddress);
     backgroundSyncManager.stop(targetAddress);
     sessionManager.removeSession(targetAddress);
     syncSessionsFromStorage();
@@ -2637,6 +2653,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
       try { blockchainWs.stop(); } catch { /* ignore */ }
       clearWalletRefreshSchedule();
       resetMatrixClientService();
+      abandonMatrixStart();
       _matrixStartFailures = 0;
       matrixReady.value = false;
       matrixError.value = null;

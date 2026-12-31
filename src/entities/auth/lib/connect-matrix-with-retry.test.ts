@@ -179,6 +179,22 @@ describe("connectMatrixWithRetry", () => {
     expect((passedError as Error).message).toMatch(/not ready/i);
   });
 
+  it("ends without another attempt or message once the account is gone", async () => {
+    let signedOut = false;
+    const init = vi.fn(async () => { signedOut = true; });
+    const onAttemptFail = vi.fn();
+    const sleep = vi.fn(instantSleep);
+    const result = await connectMatrixWithRetry(
+      { init, isReady: () => false, error: false },
+      { sleep, onAttemptFail, isCancelled: () => signedOut },
+    );
+
+    expect(result).toMatchObject({ ready: false, attempts: 1 });
+    expect(init).toHaveBeenCalledTimes(1);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(onAttemptFail).not.toHaveBeenCalled();
+  });
+
   it("propagates service.error string into the synthesised not-ready failure", async () => {
     const onAttemptFail = vi.fn();
     const service: RetryableMatrixService = {
