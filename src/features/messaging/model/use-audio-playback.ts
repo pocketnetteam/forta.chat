@@ -12,6 +12,7 @@ import {
   prefetchNextVoice,
   type VoiceCursor,
 } from "./voice-queue";
+import { voiceAsWav } from "./voice-as-wav";
 import { ensureVoiceWaveform } from "./voice-waveform";
 import { claimActivePlayer, releaseActivePlayer } from "@/shared/lib/active-video-player";
 
@@ -225,9 +226,10 @@ function armLoadingWatchdog(messageId: string) {
 
     const el = audio.value;
     const stillProgressing =
-      !!el &&
-      (el.readyState >= READY_STATE_HAVE_METADATA ||
-        el.networkState === NETWORK_STATE_LOADING);
+      decodedVoice?.url === null ||
+      (!!el &&
+        (el.readyState >= READY_STATE_HAVE_METADATA ||
+          el.networkState === NETWORK_STATE_LOADING));
 
     if (stillProgressing && watchdogRearms < MAX_WATCHDOG_REARMS) {
       watchdogRearms++;
@@ -252,6 +254,14 @@ function armLoadingWatchdog(messageId: string) {
  *  switches, so its blob URL must not be revoked with the chat's media. */
 let pinnedKey: string | null = null;
 
+/** Set once `<audio>` has refused the file of the current voice, which then plays
+ *  from its decoded sound. */
+interface DecodedVoice {
+  /** Null while the sound is being prepared. */
+  url: string | null;
+}
+let decodedVoice: DecodedVoice | null = null;
+
 function cleanup() {
   clearLoadingWatchdog();
   if (audio.value) {
@@ -259,6 +269,8 @@ function cleanup() {
     audio.value.removeAttribute("src");
     audio.value.load();
   }
+  if (decodedVoice?.url) URL.revokeObjectURL(decodedVoice.url);
+  decodedVoice = null;
   if (pinnedKey !== null) {
     unpinFileUrl(pinnedKey);
     pinnedKey = null;
@@ -279,6 +291,51 @@ function cleanup() {
 // through this handle.
 const VOICE_PLAYER = { pause: () => interruptVoicePlayback() };
 
+/** The voice sounds. Marked listened here, not in the bubble: it may play with no
+ *  bubble mounted (auto-advance in a chat that is no longer open). */
+function onStarted(meta: PlaybackMeta) {
+  clearLoadingWatchdog();
+  state.value = "playing";
+  markListened(meta.listenedId);
+  prefetchNextVoice(cursorOf(meta));
+}
+
+/** `<audio>` refused the file of the voice that is about to play. Some systems can
+ *  still decode it (WebM in older iOS, WebKit bug 238546), so its decoded sound
+ *  plays instead: in the same element, which keeps the permission of the tap, and
+ *  once per playback. Returns false when the voice cannot be played.
+ *
+ *  Browsers report one refusal twice, by the error event and by the promise of
+ *  play(), in either order. */
+function playDecoded(el: HTMLAudioElement): boolean {
+  const meta = current.value;
+  if (!meta || audio.value !== el || state.value !== "loading") return false;
+  if (decodedVoice) return decodedVoice.url === null;
+
+  const voice: DecodedVoice = { url: null };
+  decodedVoice = voice;
+  const isWaiting = () => decodedVoice === voice && state.value === "loading";
+  watchdogRearms = 0;
+  armLoadingWatchdog(meta.messageId);
+  void (async () => {
+    try {
+      const wav = await voiceAsWav(el.src);
+      if (!isWaiting()) return;
+      el.src = voice.url = URL.createObjectURL(wav);
+      await el.play();
+      if (!isWaiting()) return;
+      console.warn("[audio] <audio> refused the file, playing the decoded sound");
+      onStarted(meta);
+    } catch (e) {
+      if (!isWaiting()) return;
+      console.error("[audio] <audio> refused the file, and its decoded sound does not play either:", e);
+      clearLoadingWatchdog();
+      state.value = "failed";
+    }
+  })();
+  return true;
+}
+
 function setupAudioListeners(el: HTMLAudioElement) {
   el.onplay = () => claimActivePlayer(VOICE_PLAYER);
   el.onpause = () => releaseActivePlayer(VOICE_PLAYER);
@@ -292,7 +349,6 @@ function setupAudioListeners(el: HTMLAudioElement) {
     if (meta) void advanceFrom(meta, playGeneration);
   };
   el.onerror = () => {
-    clearLoadingWatchdog();
     const err = el.error;
     console.error("[audio] playback error:", {
       code: err?.code,
@@ -302,6 +358,8 @@ function setupAudioListeners(el: HTMLAudioElement) {
       readyState: el.readyState,
       src: el.src?.substring(0, 60),
     });
+    if (playDecoded(el)) return;
+    clearLoadingWatchdog();
     state.value = "failed";
   };
   el.onloadedmetadata = () => {
@@ -440,8 +498,8 @@ export function useAudioPlayback() {
     watchdogRearms = 0;
     armLoadingWatchdog(info.messageId);
 
+    const el = new Audio();
     try {
-      const el = new Audio();
       setSpeed(el);
       setupAudioListeners(el);
       audio.value = el;
@@ -453,17 +511,14 @@ export function useAudioPlayback() {
       // A newer play() or stop() took over while this one was starting; the
       // watchdog now belongs to it.
       if (current.value !== meta) return;
-      clearLoadingWatchdog();
-      state.value = "playing";
-      // Marked here, not in the bubble: the voice may play with no bubble
-      // mounted (auto-advance in a chat that is no longer open).
-      markListened(info.listenedId);
-      prefetchNextVoice(cursorOf(meta));
+      onStarted(meta);
     } catch (e: unknown) {
       // Superseded: the cleanup of a newer play() or stop() aborted this one.
       if (current.value !== meta) return;
-      clearLoadingWatchdog();
       const err = e as Error;
+      // The decoded sound has taken over, or does so now.
+      if (decodedVoice || (err.name === "NotSupportedError" && playDecoded(el))) return;
+      clearLoadingWatchdog();
       console.error("[audio] play() rejected:", err.name, err.message);
 
       // NotAllowedError = autoplay blocked / user gesture expired
