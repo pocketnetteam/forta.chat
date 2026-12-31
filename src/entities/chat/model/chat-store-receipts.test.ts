@@ -23,6 +23,10 @@ vi.mock("@/shared/lib/platform", () => ({
   currentPlatform: "web" as const,
 }));
 
+// On a phone the store imports it lazily: the real one can arrive after the test
+// environment is gone.
+vi.mock("@capacitor/app", () => ({ App: { addListener: vi.fn() } }));
+
 const mockSendReadReceipt = vi.fn(async () => true);
 
 vi.mock("@/entities/matrix", () => ({

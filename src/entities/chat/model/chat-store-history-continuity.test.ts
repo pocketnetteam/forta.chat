@@ -123,6 +123,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  store.cleanup(); // its sidebar timer would fire after the test environment is gone
   vi.restoreAllMocks();
   await db.delete();
 });
