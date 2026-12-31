@@ -60,10 +60,14 @@ vi.stubGlobal("Audio", vi.fn(function MockAudio(this: Record<string, unknown>) {
   this.pause = mockPause;
   this.load = mockLoad;
   this.removeAttribute = mockRemoveAttribute;
-  this.src = "";
   this.currentTime = 0;
   this.duration = 10;
-  this.playbackRate = 1;
+  this.playbackRate = this.defaultPlaybackRate = 1;
+  let src = "";
+  Object.defineProperty(this, "src", {
+    get: () => src,
+    set: (url: string) => { src = url; this.playbackRate = this.defaultPlaybackRate; }, // as browsers do
+  });
   this.paused = true;
   this.muted = false;
   this.volume = 1;
@@ -550,6 +554,15 @@ describe("useAudioPlayback", () => {
       playback.cycleSpeed();
       playback.cycleSpeed();
       expect(localStorage.getItem("forta-voice-playback-rate")).toBe("1");
+    });
+
+    // Regression: the button said 1.5x and the next voice played at 1x.
+    it("holds for the next voices", async () => {
+      await playback.play(baseInfo);
+      playback.cycleSpeed();
+      await playback.play({ ...baseInfo, messageId: "msg-2" });
+      expect(lastAudio.playbackRate).toBe(1.5);
+      playback.playbackRate.value = 1;
     });
   });
 

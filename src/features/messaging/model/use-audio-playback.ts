@@ -158,6 +158,11 @@ function loadPlaybackRate(): number {
 
 const playbackRate = ref(loadPlaybackRate());
 
+/** The default too: setting `src` puts the speed back to it. */
+function setSpeed(el: HTMLAudioElement) {
+  el.playbackRate = el.defaultPlaybackRate = playbackRate.value;
+}
+
 /** Voices the player marked listened in this session. Bubbles read the mark
  *  from Dexie once on mount; this set turns their dot off live, including
  *  bubbles that were not mounted while their voice played in the chain. */
@@ -437,7 +442,7 @@ export function useAudioPlayback() {
 
     try {
       const el = new Audio();
-      el.playbackRate = playbackRate.value;
+      setSpeed(el);
       setupAudioListeners(el);
       audio.value = el;
 
@@ -544,7 +549,7 @@ export function useAudioPlayback() {
   function cycleSpeed() {
     const idx = SPEEDS.indexOf(playbackRate.value);
     playbackRate.value = SPEEDS[(idx + 1) % SPEEDS.length];
-    if (audio.value) audio.value.playbackRate = playbackRate.value;
+    if (audio.value) setSpeed(audio.value);
     try {
       localStorage.setItem(PLAYBACK_RATE_KEY, String(playbackRate.value));
     } catch { /* storage unavailable: the speed lasts for the session */ }
