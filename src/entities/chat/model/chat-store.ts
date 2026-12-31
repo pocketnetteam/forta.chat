@@ -3656,6 +3656,11 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       if (lastSyncState !== "PREPARED") lastSyncState = state;
       syncState.value = state;
     }
+    // The first list at once: after this call the SDK goes on with the next
+    // answer, which has the messages of the hours offline. They are written as
+    // they come once there is a list; without one, the newest chats lost them to
+    // the history backfill and showed them many seconds later.
+    if (state === "PREPARED" && !roomsInitialized.value) refreshRoomsImmediate();
     if (refreshDebounceTimer) clearTimeout(refreshDebounceTimer);
     refreshDebounceTimer = setTimeout(() => {
       refreshDebounceTimer = null;

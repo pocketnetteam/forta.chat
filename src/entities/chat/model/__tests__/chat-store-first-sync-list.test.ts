@@ -119,6 +119,17 @@ describe("the chat list after the first sync of a big account", () => {
     expect(store.sortedRooms).toHaveLength(ROOMS);
   });
 
+  it("is there before the SDK goes on with the next answer, and is built once", async () => {
+    const members = vi.spyOn(kit, "getRoomMembers");
+    signIn();
+    sdkRooms = makeRooms(ROOMS);
+    store.refreshRooms("PREPARED"); // the next line of the SDK takes the messages that waited on the server
+    expect(store.roomsInitialized).toBe(true);
+    await pass(1_000);
+    expect(store.sortedRooms).toHaveLength(ROOMS);
+    expect(members).toHaveBeenCalledTimes(ROOMS);
+  });
+
   it("is empty at once for an account without chats", async () => {
     signIn();
     store.refreshRooms("PREPARED");
