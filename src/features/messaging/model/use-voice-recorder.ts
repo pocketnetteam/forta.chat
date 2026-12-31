@@ -12,6 +12,13 @@ import { resampleWaveform, WAVEFORM_SAMPLES } from "./voice-waveform";
 
 export type RecorderState = "idle" | "recording" | "locked" | "preview";
 
+export interface RecordedVoice {
+  file: File;
+  /** Whole seconds. */
+  duration: number;
+  waveform: number[];
+}
+
 /** Map MIME type to file extension */
 const mimeToExt = (mime: string): string => {
   if (mime.includes("webm")) return "webm";
@@ -27,6 +34,8 @@ export function useVoiceRecorder() {
   const recordedBlob = ref<Blob | null>(null);
 
   let mediaRecorder: MediaRecorder | null = null;
+  /** Resolves once the recorder has stopped and its last data is here. */
+  let ended: Promise<void> = Promise.resolve();
   let audioStream: MediaStream | null = null;
   let audioContext: AudioContext | null = null;
   let analyser: AnalyserNode | null = null;
@@ -36,6 +45,11 @@ export function useVoiceRecorder() {
   /** Every sample of the recording; `waveformData` keeps only the live tail. */
   let allSamples: number[] = [];
   let recordedMimeType = "";
+  let startedAt = 0;
+  /** Length of the finished recording. Taken from the clock: decoding a long
+   *  recording to measure it takes seconds and hundreds of megabytes, and until
+   *  it is saved a crash loses it. The outbox puts in the exact length. */
+  let recordedSeconds = 0;
   const press = createRecordingPress();
   /** The recording is being turned into a file. */
   let isStopping = false;
@@ -96,14 +110,27 @@ export function useVoiceRecorder() {
           : "audio/mp4";
       recordedMimeType = mimeType;
 
-      mediaRecorder = new MediaRecorder(audioStream, { mimeType });
+      const recorder = new MediaRecorder(audioStream, { mimeType });
+      mediaRecorder = recorder;
 
-      mediaRecorder.addEventListener("dataavailable", (e: BlobEvent) => {
+      recorder.addEventListener("dataavailable", (e: BlobEvent) => {
         if (e.data.size > 0) audioChunks.push(e.data);
+      });
+      ended = new Promise((resolve) => {
+        // Small delay to ensure any final dataavailable has been processed
+        recorder.addEventListener("stop", () => setTimeout(resolve, 100), { once: true });
+      });
+      // It ends by itself when the microphone goes away: a headset was switched
+      // off. The preview keeps what there is, and shows that it is over.
+      void ended.then(() => {
+        if (mediaRecorder !== recorder || isStopping) return;
+        sendDiag("voice:ended-by-device");
+        void stopAndPreview();
       });
 
       // Start without timeslice — one continuous stream, no chunk boundary artifacts
-      mediaRecorder.start();
+      recorder.start();
+      startedAt = performance.now();
       duration.value = 0;
       waveformData.value = [];
       allSamples = [];
@@ -155,85 +182,43 @@ export function useVoiceRecorder() {
   };
 
   /** Stop recording and get blob (used internally) */
-  const stopRecorder = (): Promise<Blob | null> => {
-    return new Promise((resolve) => {
-      if (!mediaRecorder || mediaRecorder.state === "inactive") {
-        resolve(null);
-        return;
-      }
-
-      isStopping = true;
-      let isFinished = false;
-      const finish = () => {
-        if (isFinished) return; // a stop event after the timeout
-        isFinished = true;
-        const blob = audioChunks.length > 0
-          ? new Blob(audioChunks, { type: recordedMimeType })
-          : null;
-        cleanup();
-        isStopping = false;
-        resolve(blob);
-      };
-      // Safety timeout — if stop event never fires, resolve after 3s
-      const timeout = setTimeout(finish, 3000);
-
-      mediaRecorder.addEventListener("stop", () => {
-        clearTimeout(timeout);
-        // Small delay to ensure any final dataavailable has been processed
-        setTimeout(finish, 100);
-      }, { once: true });
-      mediaRecorder.stop();
-    });
-  };
-
-  /** Get audio duration (seconds) from blob via AudioContext.
-   *  The wall-clock counter incremented during recording is the reliable
-   *  fallback: AudioContext.decodeAudioData on some Android WebViews returns a
-   *  NaN/Infinity duration for MediaRecorder webm/opus (the WebM header carries
-   *  no Duration element). A non-finite duration then JSON-serializes to `null`
-   *  on the wire and leaves the recipient's voice bubble showing 0:00 even
-   *  though the audio plays for its full length (WEE-83). Always resolve to a
-   *  finite, non-negative integer. */
-  const getAudioDuration = async (blob: Blob): Promise<number> => {
-    const counter = Number.isFinite(duration.value) && duration.value > 0 ? duration.value : 0;
-    let ctx: AudioContext | undefined;
-    try {
-      const decoder = new AudioContext();
-      ctx = decoder;
-      const buffer = await withTimeout(
-        blob.arrayBuffer().then(data => decoder.decodeAudioData(data)), 3000, "Voice duration",
-      );
-      const decoded = Math.round(buffer.duration);
-      return Number.isFinite(decoded) && decoded > 0 ? decoded : counter;
-    } catch {
-      return counter;
-    } finally {
-      void ctx?.close()?.catch(() => {});
-    }
+  const stopRecorder = async (): Promise<Blob | null> => {
+    if (!mediaRecorder || isStopping) return null;
+    isStopping = true;
+    recordedSeconds = Math.round((performance.now() - startedAt) / 1000);
+    if (mediaRecorder.state !== "inactive") mediaRecorder.stop();
+    // Safety timeout — in case the stop event never fires
+    await withTimeout(ended, 3000, "Voice recorder").catch(() => {});
+    const blob = audioChunks.length > 0 ? new Blob(audioChunks, { type: recordedMimeType }) : null;
+    cleanup();
+    isStopping = false;
+    return blob;
   };
 
   /** Stop and immediately return blob + metadata for sending */
-  const stopAndSend = async (): Promise<{ file: File; duration: number; waveform: number[] } | null> => {
+  const stopAndSend = async (): Promise<RecordedVoice | null> => {
     if (press.isOpening()) {
       press.release();
       return null;
     }
+    // The device has ended it, and only now the finger is lifted.
+    if (state.value === "preview") return sendPreview();
+    const letGoAt = performance.now();
     const blob = await stopRecorder();
     if (!blob || blob.size === 0) {
       state.value = "idle";
       return null;
     }
-    const dur = await getAudioDuration(blob);
-    if (dur < 1) {
-      state.value = "idle";
-      return null;
-    }
-    const waveform = resampleWaveform(allSamples, WAVEFORM_SAMPLES);
+    sendDiag("voice:stopped", { stopMs: Math.round(performance.now() - letGoAt), seconds: recordedSeconds });
     state.value = "idle";
-    const ext = mimeToExt(blob.type);
-    const file = new File([blob], `voice_${Date.now()}.${ext}`, { type: blob.type });
-    return { file, duration: dur, waveform };
+    return recordedSeconds < 1 ? null : toVoice(blob);
   };
+
+  const toVoice = (blob: Blob): RecordedVoice => ({
+    file: new File([blob], `voice_${Date.now()}.${mimeToExt(blob.type)}`, { type: blob.type }),
+    duration: recordedSeconds,
+    waveform: resampleWaveform(allSamples, WAVEFORM_SAMPLES),
+  });
 
   /** Stop recording and enter preview mode */
   const stopAndPreview = async () => {
@@ -247,18 +232,12 @@ export function useVoiceRecorder() {
   };
 
   /** Send from preview mode */
-  const sendPreview = async (): Promise<{ file: File; duration: number; waveform: number[] } | null> => {
+  const sendPreview = async (): Promise<RecordedVoice | null> => {
     const blob = recordedBlob.value;
     if (!blob) return null;
-    // Consume the preview before awaiting the Android decoder. A second
-    // tap during decode must not create another outgoing transaction.
-    recordedBlob.value = null;
-    const dur = await getAudioDuration(blob);
-    const waveform = resampleWaveform(allSamples, WAVEFORM_SAMPLES);
+    recordedBlob.value = null; // a second tap must not send it again
     state.value = "idle";
-    const ext = mimeToExt(blob.type);
-    const file = new File([blob], `voice_${Date.now()}.${ext}`, { type: blob.type });
-    return { file, duration: dur, waveform };
+    return toVoice(blob);
   };
 
   /** Start recording and immediately go to locked (hands-free) mode — for desktop click */

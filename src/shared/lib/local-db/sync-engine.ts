@@ -10,6 +10,7 @@ import { buildTransferMessageBody } from "@/shared/lib/bastyon-link";
 import { withTimeout } from "@/shared/lib/with-timeout";
 import { describeSendError, errorKind, isRefusedByServer } from "./describe-send-error";
 import { MediaUploadTimeoutError, mediaUploadTimeoutMs, runWithDeadline, uploadIdleMs } from "./media-upload-deadline";
+import { convertOutgoingVoice } from "./outgoing-voice";
 import { isNonRetryableUploadError, isUploadFatal, MISSING_ATTACHMENT_ERROR } from "./upload-error";
 
 type GetRoomCryptoFn = (roomId: string) => Promise<PcryptoRoomInstance | undefined>;
@@ -1289,7 +1290,7 @@ export class SyncEngine {
   }
 
   private async syncSendFile(op: PendingOperation): Promise<void> {
-    const payload = op.payload as {
+    let payload = op.payload as {
       fileName: string;
       mimeType: string;
       msgtype: string;
@@ -1320,12 +1321,19 @@ export class SyncEngine {
     this.activeUploads.set(op.clientId, controller);
 
     try {
-      const attachment = await this.db.attachments.get(payload.attachmentId);
+      let attachment = await this.db.attachments.get(payload.attachmentId);
       if (controller.signal.aborted) return;
       if (!attachment) throw new Error(MISSING_ATTACHMENT_ERROR);
       // Reuse a completed upload if only the event PUT failed.
       const previousUpload = reusableUpload(attachment);
       if (!previousUpload && !attachment.localBlob) throw new Error(MISSING_ATTACHMENT_ERROR);
+
+      const voice = previousUpload ? null : await convertOutgoingVoice(this.db, op, attachment, controller.signal);
+      if (controller.signal.aborted) return;
+      if (voice) {
+        attachment = voice.attachment;
+        payload = voice.payload as typeof payload;
+      }
 
       const { url, secrets } = previousUpload
         ?? (await this.encryptAndUpload(op, attachment, attachment.localBlob!, controller));
