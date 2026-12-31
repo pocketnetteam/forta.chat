@@ -4,11 +4,30 @@ import {
   describeTimeline,
   isTimelineStoredInDexie,
   needsReparse,
+  newestFirst,
   pageEventIds,
   selectEventIdsToParse,
 } from "./timeline-parse-plan";
 
 const hangupRow = (missed: boolean) => ({ content: "call", callInfo: { callType: "voice", missed, duration: 0 } }) as never;
+
+describe("newestFirst", () => {
+  const raws = Array.from({ length: 8 }, (_, i) => ({ event_id: `$${i}` })); // chronological
+
+  it("puts the newest ids into a part of their own and loses none", () => {
+    const parts = newestFirst(raws, new Set(["$0", "$2", "$3", "$5", "$7"]), 2);
+    expect(parts.map((ids) => [...ids].sort())).toEqual([["$5", "$7"], ["$0", "$2", "$3"]]);
+  });
+
+  it("keeps a short page in one part", () => {
+    const ids = new Set(["$1", "$2"]);
+    expect(newestFirst(raws, ids, 2)).toEqual([ids]);
+  });
+
+  it("keeps ids the timeline does not list", () => {
+    expect(newestFirst(raws, new Set(["$x", "$6", "$7"]), 2)[1]).toEqual(new Set(["$x"]));
+  });
+});
 
 describe("needsReparse", () => {
   it("leaves a decrypted row alone", () => {

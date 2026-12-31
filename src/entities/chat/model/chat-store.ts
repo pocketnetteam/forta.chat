@@ -29,6 +29,7 @@ import {
   classifyTimelineEvent,
   describeTimeline,
   isTimelineStoredInDexie,
+  newestFirst,
   pageEventIds,
   selectEventIdsToParse,
 } from "../lib/timeline-parse-plan";
@@ -6658,8 +6659,13 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     const candidates = [...describeTimeline(page).messageEventIds, ...hangupIds];
     const parseOnly = await planTimelineParse(roomId, all, timeline, candidates);
     rememberRelations(roomId, page);
-    if (parseOnly.size > 0) {
-      const msgs = await parseTimelineEvents(all, roomId, { parseOnly });
+    // The open chat shows the newest part while the rest is still decrypted.
+    const parts = parseOnly.size === 0 ? []
+      : roomId === activeRoomId.value ? newestFirst(all, parseOnly) : [parseOnly];
+    const parsing = parts.map((ids) => parseTimelineEvents(all, roomId, { parseOnly: ids }));
+    for (const part of parsing) part.catch(() => { /* reported by the await below */ });
+    for (const part of parsing) {
+      const msgs = await part;
       if (dbKit !== chatDbKitRef.value) return;
       if (msgs.length > 0) {
         perfCount("dexie:rw:open");
@@ -7018,6 +7024,10 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     const page = await openSpan(roomId, "page", matrixService.fetchMessagesPage(roomId, token, HISTORY_PAGE_SIZE), (p) => p.chunk.length);
     await ingestRawHistory(roomId, page.chunk);
     await dbKit.rooms.setPaginationToken(roomId, page.end ?? undefined, !!page.end);
+    // Replies on screen whose quoted message came with this page (or is older).
+    if (roomId === activeRoomId.value) {
+      enrichUnresolvedReplies(roomId).catch(logCatch("[chat-store] Reply preview enrichment"));
+    }
     return !!page.end;
   };
 
@@ -7289,7 +7299,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     }
   };
 
-  /** Load more (older) messages for a room. Returns false if no more available.
+  /** Load more (older) messages for a room. Returns false if no more available;
+   *  rejects when the server could not be asked, so that one failed request on
+   *  a bad line does not end the history until the chat is opened again.
    *  Pages `/messages` from the token stored in Dexie (stage 3); falls back to
    *  SDK scrollback only when no token can be found. */
   const loadMoreMessages = async (roomId: string): Promise<boolean> => {
@@ -7313,13 +7325,8 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
       const prevCount = getTimelineEvents(matrixRoom).length;
 
-      try {
-        perfCount("net:scrollback");
-        await matrixService.scrollback(roomId, 50);
-      } catch (e) {
-        console.warn("[chat-store] loadMoreMessages scrollback failed:", e);
-        return false;
-      }
+      perfCount("net:scrollback");
+      await matrixService.scrollback(roomId, 50);
 
       const newCount = getTimelineEvents(matrixRoom).length;
       if (newCount <= prevCount) return false; // no more messages
@@ -7348,8 +7355,8 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
       return true;
     } catch (e) {
-      console.error("[chat-store] loadMoreMessages error:", e);
-      return false;
+      console.warn("[chat-store] loadMoreMessages scrollback failed:", e);
+      throw e;
     }
   };
 
@@ -7361,7 +7368,8 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   /** Prefetch one batch of older messages into Dexie (background, no UI).
    *  Does NOT touch any reactive UI state — data sits silently in Dexie
    *  until expandMessageWindow() reads it on scroll-up.
-   *  Returns true if there are more messages to fetch. */
+   *  Returns true if there are more messages to fetch; rejects when the server
+   *  could not be asked, which says nothing about the history. */
   const prefetchNextBatch = async (roomId: string): Promise<boolean> => {
     const visit = roomVisitGeneration;
     const running = prefetchRuns.get(roomId);
@@ -7370,7 +7378,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       visit,
       // Opened again while the last visit's page is still on its way: use that
       // one instead of asking for it twice.
-      done: (running?.done ?? Promise.resolve(true)).then(() => prefetchOlderHistory(roomId)),
+      done: (running?.done.catch(() => true) ?? Promise.resolve(true)).then(() => prefetchOlderHistory(roomId)),
     };
     prefetchRuns.set(roomId, run);
     try {
@@ -7405,20 +7413,20 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         if (isAborted()) return false;
       }
 
+      // A short window (a chat with only the messages of the first sync) takes
+      // the first page itself: one more, or the first scroll-up has to wait.
+      const windowIsFull = dexieMessages.value.length >= messageWindowSize.value;
       try {
-        const paged = await pageOlderFromServer(roomId);
+        let paged = await pageOlderFromServer(roomId);
+        if (paged && !windowIsFull && !isAborted()) paged = (await pageOlderFromServer(roomId)) ?? paged;
         if (paged !== undefined) return paged;
       } catch (e) {
         console.warn("[chat-store] prefetch /messages failed, falling back to scrollback:", e);
       }
 
       const prevCount = getTimelineEvents(matrixRoom).length;
-      try {
-        perfCount("net:scrollback");
-        await matrixService.scrollback(roomId, 25);
-      } catch {
-        return false;
-      }
+      perfCount("net:scrollback");
+      await matrixService.scrollback(roomId, 25);
 
       const newCount = getTimelineEvents(matrixRoom).length;
       if (newCount <= prevCount) return false; // no more history
@@ -7441,7 +7449,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       return true;
     } catch (e) {
       console.warn("[chat-store] prefetchNextBatch error:", e);
-      return false;
+      throw e;
     }
   };
 

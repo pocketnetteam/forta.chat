@@ -10,6 +10,9 @@ export const ROOM_OPEN_EMISSION_TIMEOUT_MS = 5_000;
 export const ROOM_OPEN_NETWORK_BUDGET_MS = 8_000;
 /** Upper bound on waiting for sync after the SDK load (inside the budget). */
 const SYNC_WAIT_MS = 8_000;
+/** The unread banner sits above what sync brought: how long the list, which
+ *  opens at the banner, waits for older messages before it shows the newest. */
+export const ROOM_OPEN_BANNER_BUDGET_MS = 2_500;
 
 export interface RoomOpenLoadDeps {
   /** True once the user switched away (or the open was re-run). */
@@ -19,6 +22,13 @@ export interface RoomOpenLoadDeps {
   hasClearedHistory: () => boolean;
   /** Resolves true on the first liveQuery emission for the room, false on timeout. */
   waitForFirstEmission: (timeoutMs: number) => Promise<boolean>;
+  /** Decrypt and store what sync already delivered, with no server request for
+   *  history; resolves to the message count. */
+  loadFromMemory: () => Promise<number | undefined>;
+  /** The list opens at a place older than the messages shown so far. */
+  needsOlder: () => boolean;
+  /** Load older messages until that place is there (or there are none). */
+  loadOlder: () => Promise<unknown>;
   /** SDK/server load; resolves to the parsed message count (see loadRoomMessages). */
   loadFromNetwork: () => Promise<number | undefined>;
   /** Resolves when messages appear on screen, or after `timeoutMs`. */
@@ -36,9 +46,9 @@ export interface RoomOpenLoadResult {
 
 /**
  * First-screen load of a room open (plan 2026-09-28, stage 1). Returns null
- * when the open went stale midway. The network is awaited only when Dexie has
- * nothing for the room; background refresh of a cached room is the caller's
- * job and runs after the reveal.
+ * when the open went stale midway. The network is awaited only when neither
+ * Dexie nor the SDK's memory has a message of the room; background refresh of
+ * a cached room and older history are the caller's job, after the reveal.
  */
 export async function runRoomOpenLoad(deps: RoomOpenLoadDeps): Promise<RoomOpenLoadResult | null> {
   const localRowCount = await deps.countLocalRows();
@@ -62,8 +72,29 @@ export async function runRoomOpenLoad(deps: RoomOpenLoadDeps): Promise<RoomOpenL
     return { branch, networkTimedOut: false };
   }
 
+  /** Most chats were never opened on this device: Dexie has no rows, but the
+   *  newest messages came with sync. Waiting for the server's history page and
+   *  the decryption of all of it hid them for seconds. */
+  const showFromMemory = async (): Promise<boolean> => {
+    const count = await deps.loadFromMemory().catch(() => undefined);
+    if (deps.isStale() || !count) return false;
+    deps.trace?.("memory", count);
+    await deps.waitForMessages(SYNC_WAIT_MS);
+    if (deps.isStale() || !deps.hasMessages()) return false;
+    if (deps.needsOlder()) {
+      await withTimeout(deps.loadOlder(), ROOM_OPEN_BANNER_BUDGET_MS, "room-open unread").catch(() => {});
+    }
+    return true;
+  };
+
+  let shownFrom: RoomOpenBranch = branch;
   deps.setLoading(true);
   const chain = (async () => {
+    if (await showFromMemory()) {
+      shownFrom = "memory";
+      return;
+    }
+    if (deps.isStale()) return;
     let parsedCount: number | undefined;
     try {
       parsedCount = await deps.loadFromNetwork();
@@ -83,5 +114,5 @@ export async function runRoomOpenLoad(deps: RoomOpenLoadDeps): Promise<RoomOpenL
   if (deps.isStale()) return null;
   deps.setLoading(false);
   if (networkTimedOut) deps.trace?.("network-timeout");
-  return { branch, networkTimedOut };
+  return { branch: shownFrom, networkTimedOut };
 }

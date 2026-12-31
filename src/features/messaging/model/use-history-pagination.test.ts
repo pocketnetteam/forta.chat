@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { useHistoryPagination, type HistoryPaginationDeps } from "./use-history-pagination";
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
@@ -75,6 +75,57 @@ describe("useHistoryPagination", () => {
     await flush();
 
     expect(p.hasMoreRemote.value).toBe(true);
+  });
+
+  it("keeps scroll-up alive after a request that failed", async () => {
+    const { p } = setup({
+      expandWindow: vi.fn(async () => false),
+      loadMoreRemote: vi.fn(() => Promise.reject(new Error("offline"))),
+      prefetchRemote: vi.fn(() => Promise.reject(new Error("offline"))),
+    });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    p.startPrefetch("!a");
+    await p.loadMore("!a");
+    expect(p.hasMoreRemote.value).toBe(true);
+    expect(p.loadingMore.value).toBe(false);
+  });
+
+  describe("a list too short to scroll", () => {
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it("asks again, less and less often, until the screen is filled", async () => {
+      let filled = false;
+      const prefetchRemote = vi.fn(() => Promise.reject(new Error("offline")));
+      const { p } = setup({ prefetchRemote });
+
+      p.startPrefetch("!a", () => filled);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(prefetchRemote).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(prefetchRemote).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(prefetchRemote).toHaveBeenCalledTimes(3);
+      filled = true;
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(prefetchRemote).toHaveBeenCalledTimes(3);
+    });
+
+    it("stops at the start of the history and when another chat is opened", async () => {
+      const prefetchRemote = vi.fn(async () => false);
+      const { p, switchRoom } = setup({ prefetchRemote });
+      p.startPrefetch("!a", () => false);
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(prefetchRemote).toHaveBeenCalledTimes(1);
+
+      prefetchRemote.mockResolvedValue(true);
+      switchRoom("!b");
+      p.startPrefetch("!b", () => false);
+      await vi.advanceTimersByTimeAsync(0);
+      switchRoom("!c");
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(prefetchRemote).toHaveBeenCalledTimes(2);
+    });
   });
 
   it("ignores results after switching away and back (A → B → A)", async () => {

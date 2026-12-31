@@ -250,14 +250,13 @@ describe("older history of the chat being opened", () => {
     await db.messages.bulkAdd([storedRow("$n1", 1_000), storedRow("$n2", 1_100)]);
     liveEvents = [reaction("$r", "$h1", 900), text("$n1", 1_000), text("$n2", 1_100)];
     liveBackToken = "b0";
-    pages = { b0: { chunk: [text("$h1", 500)], end: "b1" } };
+    pages = { b0: { chunk: [text("$h1", 500)], end: null } };
     store.activeRoomId = ROOM;
 
-    await expect(store.prefetchNextBatch(ROOM)).resolves.toBe(true);
+    await store.prefetchNextBatch(ROOM);
 
     expect(fetchTokenBefore).not.toHaveBeenCalled(); // one round trip less
     expect(await storedIds()).toContain("$h1");
-    expect((await room())?.paginationToken).toBe("b1");
   });
 
   it("asks the server where to start when Dexie reaches further back than the SDK", async () => {
@@ -271,6 +270,58 @@ describe("older history of the chat being opened", () => {
 
     expect(fetchTokenBefore).toHaveBeenCalledWith(ROOM, "$old");
     expect(fetchMessagesPage).toHaveBeenCalledWith(ROOM, "ctx0", 50);
+  });
+
+  it("stores the newest messages of a page before the rest, and only for the chat on screen", async () => {
+    const page = Array.from({ length: 30 }, (_, i) => text(`$h${30 - i}`, 530 - i)); // newest first
+    pages = { p1: { chunk: page, end: null } };
+    const writes = vi.spyOn(writer, "writeMessages");
+    const written = () => writes.mock.calls.map(([rows]) => rows.map((r) => r.eventId));
+    await db.rooms.update(ROOM, { paginationToken: "p1" });
+
+    store.activeRoomId = ROOM;
+    await store.prefetchNextBatch(ROOM);
+    expect(written().map((ids) => ids.length)).toEqual([12, 18]);
+    expect(written()[0]).toEqual(Array.from({ length: 12 }, (_, i) => `$h${19 + i}`));
+
+    await db.messages.clear();
+    writes.mockClear();
+    await db.messages.bulkAdd([storedRow("$old", 100), storedRow("$n1", 1_000)]);
+    await db.rooms.update(ROOM, { gapToken: "p1", gapBeforeTs: 1_000, gapAnchorTs: 100 });
+    store.activeRoomId = null;
+    store.backfillRoom(ROOM);
+    await vi.waitFor(async () => expect((await room())?.gapToken).toBe(null));
+    expect(written().map((ids) => ids.length)).toEqual([30]);
+  });
+
+  it("fills in the reply preview when the quoted message follows in the second part", async () => {
+    const reply = text("$reply", 900);
+    (reply.content as Raw)["m.relates_to"] = { "m.in_reply_to": { event_id: "$quoted" } };
+    const between = Array.from({ length: 20 }, (_, i) => text(`$x${i}`, 800 - i));
+    pages = { p1: { chunk: [reply, ...between, text("$quoted", 500)], end: null } };
+    await db.rooms.update(ROOM, { paginationToken: "p1" });
+    store.activeRoomId = ROOM;
+
+    await store.prefetchNextBatch(ROOM);
+
+    await vi.waitFor(async () => expect((await messages.getByEventId("$reply"))?.replyTo)
+      .toMatchObject({ id: "$quoted", senderId: "peer", content: "body $quoted" }));
+  });
+
+  it("fetches a second page when the window has room for the first", async () => {
+    await db.messages.bulkAdd([storedRow("$n1", 1_000)]);
+    liveEvents = [text("$n1", 1_000)];
+    liveBackToken = "b0";
+    pages = {
+      b0: { chunk: [text("$h2", 500)], end: "b1" },
+      b1: { chunk: [text("$h1", 400)], end: "b2" },
+    };
+    store.activeRoomId = ROOM;
+
+    await expect(store.prefetchNextBatch(ROOM)).resolves.toBe(true);
+
+    expect(await storedIds()).toEqual(["$h1", "$h2", "$n1"]);
+    expect((await room())?.paginationToken).toBe("b2");
   });
 
   it("loads while the previous chat is still loading, and asks for a page only once", async () => {
