@@ -1130,11 +1130,11 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
             // from the server right after push init so the user sees the
             // same mute state across devices and across APK reinstalls —
             // localStorage is treated as a cache, not the source of truth.
-            try {
-              await chatStore.syncMutedRoomsFromMatrix({ fromSdk: true });
-            } catch (err) {
+            // Not awaited: it may take until the first /sync (30 s at most), and
+            // the sign-in screen and the wiring of calls below waited with it.
+            chatStore.syncMutedRoomsFromMatrix({ fromSdk: true }).catch((err) => {
               console.warn('[auth] Failed to sync muted rooms from Matrix:', err);
-            }
+            });
 
             // WEE-52 / forta-bugs#167: re-sync mute state when the app comes
             // back to foreground. On Android, the OS can purge localStorage
