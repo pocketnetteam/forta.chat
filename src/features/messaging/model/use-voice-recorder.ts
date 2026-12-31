@@ -186,20 +186,22 @@ export function useVoiceRecorder() {
     });
   };
 
-  /** Get audio duration (seconds) from blob via AudioContext.
+  /** Length of the recording in seconds, from the recording itself.
    *  The wall-clock counter incremented during recording is the reliable
-   *  fallback: AudioContext.decodeAudioData on some Android WebViews returns a
-   *  NaN/Infinity duration for MediaRecorder webm/opus (the WebM header carries
-   *  no Duration element). A non-finite duration then JSON-serializes to `null`
-   *  on the wire and leaves the recipient's voice bubble showing 0:00 even
-   *  though the audio plays for its full length (WEE-83). Always resolve to a
-   *  finite, non-negative integer. */
+   *  fallback: decodeAudioData on some Android WebViews returns a NaN/Infinity
+   *  duration for MediaRecorder webm/opus (the WebM header carries no Duration
+   *  element). A non-finite duration then JSON-serializes to `null` on the wire
+   *  and leaves the recipient's voice bubble showing 0:00 even though the audio
+   *  plays for its full length (WEE-83). Always resolve to a finite,
+   *  non-negative integer.
+   *
+   *  Decoded offline. A live AudioContext asks Android for the loudspeaker and
+   *  holds the whole page until the answer: 1.5 s while the microphone closes.
+   *  (Chromium keeps an answer for 5 s, so only longer recordings froze.) */
   const getAudioDuration = async (blob: Blob): Promise<number> => {
     const counter = Number.isFinite(duration.value) && duration.value > 0 ? duration.value : 0;
-    let ctx: AudioContext | undefined;
     try {
-      const decoder = new AudioContext();
-      ctx = decoder;
+      const decoder = new OfflineAudioContext(1, 1, 48_000);
       const buffer = await withTimeout(
         blob.arrayBuffer().then(data => decoder.decodeAudioData(data)), 3000, "Voice duration",
       );
@@ -207,8 +209,6 @@ export function useVoiceRecorder() {
       return Number.isFinite(decoded) && decoded > 0 ? decoded : counter;
     } catch {
       return counter;
-    } finally {
-      void ctx?.close()?.catch(() => {});
     }
   };
 
@@ -218,12 +218,17 @@ export function useVoiceRecorder() {
       press.release();
       return null;
     }
+    const letGoAt = performance.now();
     const blob = await stopRecorder();
     if (!blob || blob.size === 0) {
       state.value = "idle";
       return null;
     }
+    const stoppedAt = performance.now();
     const dur = await getAudioDuration(blob);
+    sendDiag("voice:stopped", {
+      stopMs: Math.round(stoppedAt - letGoAt), measureMs: Math.round(performance.now() - stoppedAt),
+    });
     if (dur < 1) {
       state.value = "idle";
       return null;

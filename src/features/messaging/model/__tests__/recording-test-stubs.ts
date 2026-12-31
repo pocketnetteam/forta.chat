@@ -11,11 +11,16 @@ export function stubRecording() {
   vi.stubGlobal("navigator", new Proxy(navigator, {
     get: (real, key) => (key === "mediaDevices" ? { getUserMedia } : Reflect.get(real, key)),
   }));
+  /** Each one asks the device for its loudspeaker. */
+  const openAudioContext = vi.fn();
   vi.stubGlobal("AudioContext", class {
+    constructor() { openAudioContext(); }
     createMediaStreamSource() { return { connect: () => {} }; }
     createAnalyser() { return { fftSize: 0, frequencyBinCount: 4, getByteFrequencyData: () => {} }; }
-    async decodeAudioData() { return { duration: 5 }; }
     async close() {}
+  });
+  vi.stubGlobal("OfflineAudioContext", class {
+    async decodeAudioData() { return { duration: 5 }; }
   });
   vi.stubGlobal("MediaRecorder", class extends EventTarget {
     static isTypeSupported() { return true; }
@@ -30,5 +35,5 @@ export function stubRecording() {
       });
     }
   });
-  return { stream, getUserMedia, isMicrophoneOn: () => getUserMedia.mock.calls.length > 0 && track.stop.mock.calls.length === 0 };
+  return { stream, getUserMedia, openAudioContext, isMicrophoneOn: () => getUserMedia.mock.calls.length > 0 && track.stop.mock.calls.length === 0 };
 }
