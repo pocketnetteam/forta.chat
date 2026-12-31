@@ -143,6 +143,43 @@ describe("crypto.worker AES-SIV", () => {
   });
 });
 
+describe("crypto.worker order of answers", () => {
+  it("answers a page newest first, one by one, and lets a message being sent go ahead", async () => {
+    const alice = makeUser("aaaa99", 1);
+    const bob = makeUser("bbbb00", 2);
+    const users = [pub(alice), pub(bob)];
+    const base = { users, myId: alice.id, privateKeys: hex(alice), targetUserId: bob.id, time: 0 };
+    const page = await Promise.all([801, 802, 803, 804].map(async (block) => ({
+      ...base, type: "decrypt" as const, block,
+      encData: (await call({ ...base, type: "encrypt", text: "m" + block, block })).result as { encrypted: string; nonce: string },
+    })));
+    posted.length = 0;
+
+    const send = (msg: RequestBody, id: number) =>
+      handler({ data: { ...msg, id } as WorkerRequest } as MessageEvent<WorkerRequest>);
+    const answers = page.map((msg, i) => send(msg, 9001 + i));
+    answers.push(send({ ...base, type: "encrypt", text: "new", block: 805 }, 9100));
+    await answers[0];
+    expect(posted.map((p) => p.id)).toEqual([9001]);
+    await Promise.all(answers);
+    expect(posted.map((p) => p.id)).toEqual([9001, 9100, 9002, 9003, 9004]);
+    expect(posted.filter((p) => p.id !== 9100).map((p) => p.result)).toEqual(["m801", "m802", "m803", "m804"]);
+  });
+
+  it("goes on after a request that fails", async () => {
+    const alice = makeUser("aaaa12", 1);
+    const bob = makeUser("bbbb13", 2);
+    const users = [pub(alice), pub(bob)];
+    const base = { users, myId: alice.id, privateKeys: hex(alice), time: 0, block: 811 };
+    const [bad, good] = await Promise.all([
+      call({ ...base, type: "encrypt", targetUserId: "nobody", text: "x" }),
+      call({ ...base, type: "encrypt", targetUserId: bob.id, text: "x" }),
+    ]);
+    expect(bad.error).toBe("emptykey");
+    expect(good.error).toBeUndefined();
+  });
+});
+
 describe("crypto.worker eviction wiring", () => {
   it("evicts with the same (users, myId, block) key it caches under", async () => {
     const { readFileSync } = await import("fs");

@@ -222,8 +222,37 @@ export interface WorkerResponse {
   error?: string;
 }
 
-self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
+/** Text requests wait here and are answered one at a time, sends first.
+ *
+ *  Each request hands the thread back at every native crypto call. Run side by
+ *  side, a page of 50 messages would finish all at once, the newest no earlier
+ *  than the oldest — and a message being sent would wait behind the whole page. */
+const sends: Array<() => Promise<void>> = [];
+const reads: Array<() => Promise<void>> = [];
+let answering = false;
+
+function inTurn(queue: Array<() => Promise<void>>, msg: WorkerRequest): Promise<void> {
+  return new Promise((done) => {
+    queue.push(() => handle(msg).finally(done));
+    if (!answering) void answerAll();
+  });
+}
+
+async function answerAll(): Promise<void> {
+  answering = true;
+  for (let next; (next = sends.shift() ?? reads.shift()); ) await next();
+  answering = false;
+}
+
+self.onmessage = (e: MessageEvent<WorkerRequest>) => {
   const msg = e.data;
+  // Files are decrypted natively, off this thread: they need no turn.
+  if (msg.type === "decryptFile") return handle(msg);
+  return inTurn(msg.type === "encrypt" ? sends : reads, msg);
+};
+
+/** Never rejects: every outcome is posted back. */
+async function handle(msg: WorkerRequest): Promise<void> {
   try {
     switch (msg.type) {
       case "decrypt": {
@@ -306,4 +335,4 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
       error: message,
     } satisfies WorkerResponse);
   }
-};
+}
