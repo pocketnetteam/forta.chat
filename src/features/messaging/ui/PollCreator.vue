@@ -3,6 +3,9 @@ import { ref } from "vue";
 
 const { t } = useI18n();
 
+/** `recipient`: name of the chat it goes to, if that is not the open one. */
+defineProps<{ recipient?: string }>();
+
 const emit = defineEmits<{
   create: [question: string, options: string[]];
   close: [];
@@ -53,6 +56,10 @@ const handleCreate = () => {
           </svg>
         </button>
       </div>
+
+      <p v-if="recipient" class="-mt-2 mb-3 truncate text-xs text-text-on-main-bg-color">
+        {{ t("composer.recipient", { name: recipient }) }}
+      </p>
 
       <!-- Question -->
       <input

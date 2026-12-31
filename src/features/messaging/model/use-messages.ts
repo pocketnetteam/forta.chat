@@ -1421,9 +1421,7 @@ export function useMessages() {
     sendMessage(buildTransferMessageBody(txId, message), true, roomId);
 
   /** Send a poll (MSC3381 org.matrix.msc3381.poll.start) */
-  const sendPoll = async (question: string, options: string[]) => {
-    const chatStore = useChatStore();
-    const roomId = chatStore.activeRoomId;
+  const sendPoll = async (question: string, options: string[], roomId = chatStore.activeRoomId) => {
     if (!roomId) return;
     const matrixService = getMatrixClientService();
 

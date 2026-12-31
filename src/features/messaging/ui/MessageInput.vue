@@ -84,22 +84,42 @@ const takeUploadableFiles = (files: File[]): File[] => {
   return allowed;
 };
 
+// What the user picks, records or writes for a chat goes to that chat. A tap on a
+// notification can open another one at any moment, also behind a full-screen
+// preview or the file picker of the phone.
+
+/** The chat of the pictures and videos in the preview. */
+const mediaRoomId = ref<string | null>(null);
+
 /** Pictures and videos: shown full screen before they are sent. */
-const addMediaFiles = (files: File[]) => {
-  if (mustWaitForForward()) return;
+const addMediaFiles = (files: File[], roomId = chatStore.activeRoomId) => {
+  if (mustWaitForForward(roomId)) return;
   const allowed = takeUploadableFiles(files);
-  if (allowed.length) mediaUpload.addFiles(allowed);
+  if (!allowed.length) return;
+  if (mediaUpload.files.value.length === 0) mediaRoomId.value = roomId;
+  mediaUpload.addFiles(allowed);
 };
 
-/** Other files go out at once. Each call only does an optimistic Dexie insert +
- *  enqueue; the real upload is serialised by SyncEngine. allSettled keeps one
- *  failed enqueue from blocking the rest. */
-const sendOtherFiles = async (files: File[]) => {
-  if (mustWaitForForward()) return;
+/** The outbox sends in the order of saving: one is saved after the other, and one
+ *  that fails does not stop the rest. Resolves to what was saved. */
+const sendInOrder = async (sends: (() => Promise<boolean>)[]): Promise<boolean[]> => {
+  const saved: boolean[] = [];
+  for (const send of sends) {
+    saved.push(await send().catch((e) => {
+      console.error("[MessageInput] Could not send a file:", e);
+      return false;
+    }));
+  }
+  return saved;
+};
+
+/** Other files go out at once: they are only saved here, the outbox uploads them. */
+const sendOtherFiles = async (files: File[], roomId = chatStore.activeRoomId) => {
+  if (!roomId || mustWaitForForward(roomId)) return;
   const allowed = takeUploadableFiles(files);
   if (!allowed.length) return;
   sending.value = true;
-  try { await Promise.allSettled(allowed.map((file) => sendFile(file))); }
+  try { await sendInOrder(allowed.map((file) => () => sendFile(file, { roomId }))); }
   finally { sending.value = false; }
 };
 
@@ -266,8 +286,8 @@ const showBulkForwardPreview = computed(() => isForwardShown.value && !!chatForw
 
 /** The messages of a chat leave in the order of the taps: what is sent now would
  *  overtake the forward this chat is still preparing. Other chats are free. */
-const mustWaitForForward = (): boolean => {
-  if (!isForwardRunning.value) return false;
+const mustWaitForForward = (roomId = chatStore.activeRoomId): boolean => {
+  if (!roomId || !chatStore.isForwardRunning(roomId)) return false;
   toast(t("forward.waitOrCancel"), "info");
   return true;
 };
@@ -368,17 +388,20 @@ const handleSend = async () => {
   }
 
   // If message was NOT inserted into UI at all, restore the text so the user doesn't lose it.
-  // They may have opened another chat or typed something new meanwhile.
-  if (inserted === false && roomId) {
-    const isHere = chatStore.activeRoomId === roomId;
-    const isFieldTaken = isHere && isEditing.value;
-    const typedSince = isFieldTaken ? "" : isHere ? text.value : getDraft(roomId);
-    const restored = typedSince.trim() ? `${savedText}\n${typedSince}` : savedText;
-    saveDraft(roomId, restored);
-    if (isHere && !isFieldTaken) {
-      text.value = restored;
-      nextTick(() => autoGrow());
-    }
+  if (inserted === false && roomId) putTextBack(roomId, savedText);
+};
+
+/** Back to the field of its chat, in front of what the user has typed since. They
+ *  may have opened another chat meanwhile. */
+const putTextBack = (roomId: string, unsent: string) => {
+  const isHere = chatStore.activeRoomId === roomId;
+  const isFieldTaken = isHere && isEditing.value;
+  const typedSince = isFieldTaken ? "" : isHere ? text.value : getDraft(roomId);
+  const restored = typedSince.trim() ? `${unsent}\n${typedSince}` : unsent;
+  saveDraft(roomId, restored);
+  if (isHere && !isFieldTaken) {
+    text.value = restored;
+    nextTick(() => autoGrow());
   }
 };
 
@@ -417,8 +440,12 @@ const handleInput = () => {
 
 // --- Attachment/polls ---
 const showAttachmentPanel = ref(false);
-const showPollCreator = ref(false);
-const handleCreatePoll = (question: string, options: string[]) => { showPollCreator.value = false; sendPoll(question, options); };
+/** The chat a poll is being written for. */
+const pollRoomId = ref<string | null>(null);
+const handleCreatePoll = (question: string, options: string[]) => {
+  if (pollRoomId.value) sendPoll(question, options, pollRoomId.value);
+  pollRoomId.value = null;
+};
 const attachBtnRef = ref<HTMLElement>();
 const attachmentPanelPos = ref({ x: 0, y: 0 });
 const photoInputRef = ref<HTMLInputElement>();
@@ -432,8 +459,14 @@ const toggleAttachmentPanel = () => {
   showAttachmentPanel.value = !showAttachmentPanel.value;
 };
 
-const openFilePicker = () => { fileInputRef.value?.click(); };
-const openPhotoPicker = () => { photoInputRef.value?.click(); };
+/** The chat the file picker of the phone was opened for. */
+let pickerRoomId: string | null | undefined;
+const openPicker = (input?: HTMLInputElement) => {
+  pickerRoomId = chatStore.activeRoomId;
+  input?.click();
+};
+const openFilePicker = () => openPicker(fileInputRef.value);
+const openPhotoPicker = () => openPicker(photoInputRef.value);
 
 /** The picked files. The input is emptied, so the same file can be picked again. */
 const takePickedFiles = (e: Event): File[] => {
@@ -443,25 +476,25 @@ const takePickedFiles = (e: Event): File[] => {
   return files;
 };
 
-const handlePhotoSelect = (e: Event) => addMediaFiles(takePickedFiles(e));
-const handleFileSelect = (e: Event) => sendOtherFiles(takePickedFiles(e));
+const handlePhotoSelect = (e: Event) => addMediaFiles(takePickedFiles(e), pickerRoomId);
+const handleFileSelect = (e: Event) => sendOtherFiles(takePickedFiles(e), pickerRoomId);
 
 const handleMediaSend = async () => {
-  if (mediaUpload.files.value.length === 0) return;
+  const roomId = mediaRoomId.value;
+  const files = [...mediaUpload.files.value];
+  if (!roomId || files.length === 0 || mediaUpload.sending.value) return;
   mediaUpload.sending.value = true;
+  const caption = mediaUpload.caption.value.trim();
+  const captionAbove = mediaUpload.captionAbove.value;
+  // The caption travels on the last file, so the chat reads as a single gallery.
+  // A video cannot carry one: then it follows as a message of its own.
+  const captioned = files.at(-1)?.type === "image" ? files.at(-1) : undefined;
   try {
-    const files = mediaUpload.files.value;
-    // Caption travels on the LAST file so the chat reads as a single
-    // gallery; precompute the index here and dispatch the rest in parallel.
-    const lastIdx = files.length - 1;
-    await Promise.allSettled(
-      files.map((f, i) => {
-        const captionOpts = i === lastIdx && mediaUpload.caption.value
-          ? { caption: mediaUpload.caption.value, captionAbove: mediaUpload.captionAbove.value }
-          : {};
-        return f.type === "image" ? sendImage(f.file, captionOpts) : sendFile(f.file);
-      }),
-    );
+    const saved = await sendInOrder(files.map((f) => () => f.type === "image"
+      ? sendImage(f.file, { roomId, ...(caption && f === captioned ? { caption, captionAbove } : {}) })
+      : sendFile(f.file, { roomId })));
+    const isCaptionSaved = !caption || (captioned ? saved.at(-1) : await sendMessage(caption, false, roomId));
+    if (!isCaptionSaved) putTextBack(roomId, caption);
   } finally { mediaUpload.clear(); }
 };
 
@@ -561,12 +594,12 @@ const forwardPreviewText = computed(() => {
 
 // Forward cancel confirmation
 const { resolve: resolveRoomName } = useResolvedRoomName();
-const forwardSourceRoomName = computed(() => {
-  // All selected messages share one source room.
-  const sourceId = (chatForward.value?.single ?? chatForward.value?.batch[0])?.roomId;
-  const room = chatStore.rooms.find(r => r.id === sourceId);
+const roomName = (roomId?: string | null): string => {
+  const room = chatStore.rooms.find(r => r.id === roomId);
   return room ? resolveRoomName(room) : "";
-});
+};
+// All selected messages share one source room.
+const forwardSourceRoomName = computed(() => roomName((chatForward.value?.single ?? chatForward.value?.batch[0])?.roomId));
 const showCancelForwardConfirm = ref(false);
 
 const cancelForward = () => {
@@ -619,24 +652,30 @@ const changeForwardTarget = () => {
   if (chatStore.activeRoomId) chatStore.moveForwardDraft(chatStore.activeRoomId);
 };
 
+/** Who gets it, shown while another chat is open. */
+const recipientElsewhere = (roomId: string | null): string => (roomId === chatStore.activeRoomId ? "" : roomName(roomId));
+
 // --- Recording handlers ---
+/** The chat of the recording: the one where it was started. */
+const recordingRoomId = ref<string | null>(null);
+
 const handleVoiceSend = async () => {
-  const roomId = chatStore.activeRoomId ?? undefined;
+  const roomId = recordingRoomId.value ?? undefined;
   const result = await voiceRecorder.stopAndSend();
   if (result) await sendAudio(result.file, { roomId, duration: result.duration, waveform: result.waveform });
 };
 const handleVoicePreviewSend = async () => {
-  const roomId = chatStore.activeRoomId ?? undefined;
+  const roomId = recordingRoomId.value ?? undefined;
   const result = await voiceRecorder.sendPreview();
   if (result) await sendAudio(result.file, { roomId, duration: result.duration, waveform: result.waveform });
 };
 const handleVideoCircleSend = async () => {
-  const roomId = chatStore.activeRoomId ?? undefined;
+  const roomId = recordingRoomId.value ?? undefined;
   const result = await videoRecorder.stopAndSend();
   if (result) await sendVideoCircle(result.file, { roomId, duration: result.duration });
 };
 const handleVideoCirclePreviewSend = async () => {
-  const roomId = chatStore.activeRoomId ?? undefined;
+  const roomId = recordingRoomId.value ?? undefined;
   const result = await videoRecorder.sendPreview();
   if (result) await sendVideoCircle(result.file, { roomId, duration: result.duration });
 };
@@ -721,6 +760,7 @@ const showRecHint = () => {
 const clearHoldTimer = () => { if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; } };
 
 const startRec = () => {
+  recordingRoomId.value = chatStore.activeRoomId;
   if (isVideoMode.value) videoRecorder.startRecording();
   else voiceRecorder.startRecording();
 };
@@ -1093,6 +1133,12 @@ const handleKitchenSelect = async (imageUrl: string) => {
       </div>
     </div>
 
+    <!-- A recording goes to the chat where it was started, also from another one -->
+    <div v-if="recState !== 'idle' && recipientElsewhere(recordingRoomId)" data-testid="recording-recipient"
+      class="mx-auto max-w-6xl truncate px-3 pt-2 text-xs text-text-on-main-bg-color">
+      {{ t("composer.recipient", { name: recipientElsewhere(recordingRoomId) }) }}
+    </div>
+
     <!-- === MAIN INPUT ROW — always same height/width, content changes by state === -->
     <div class="relative mx-auto flex max-w-6xl items-center gap-1.5 px-2 py-2">
       <!-- Mention autocomplete -->
@@ -1313,11 +1359,12 @@ const handleKitchenSelect = async (imageUrl: string) => {
 
     <AttachmentPanel :show="showAttachmentPanel" :x="attachmentPanelPos.x" :y="attachmentPanelPos.y" :show-donate="props.showDonate"
       @close="showAttachmentPanel = false" @select-photo="openPhotoPicker" @select-file="openFilePicker"
-      @select-poll="showPollCreator = true" @select-donate="emit('donate')" />
+      @select-poll="pollRoomId = chatStore.activeRoomId" @select-donate="emit('donate')" />
 
-    <PollCreator v-if="showPollCreator" @create="handleCreatePoll" @close="showPollCreator = false" />
+    <PollCreator v-if="pollRoomId" :recipient="recipientElsewhere(pollRoomId)" @create="handleCreatePoll" @close="pollRoomId = null" />
 
-    <MediaPreview :show="mediaUpload.files.value.length > 0" :files="mediaUpload.files.value" :active-index="mediaUpload.activeIndex.value"
+    <MediaPreview :show="mediaUpload.files.value.length > 0" :recipient="recipientElsewhere(mediaRoomId)"
+      :files="mediaUpload.files.value" :active-index="mediaUpload.activeIndex.value"
       :caption="mediaUpload.caption.value" :caption-above="mediaUpload.captionAbove.value" :sending="mediaUpload.sending.value"
       @close="mediaUpload.clear()" @send="handleMediaSend" @update:active-index="mediaUpload.activeIndex.value = $event"
       @update:caption="mediaUpload.caption.value = $event" @update:caption-above="mediaUpload.captionAbove.value = $event"
