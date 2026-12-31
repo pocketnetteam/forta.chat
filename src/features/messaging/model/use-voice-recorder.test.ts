@@ -108,6 +108,49 @@ describe("useVoiceRecorder — length of the recording", () => {
   });
 });
 
+// Regression: nothing was sent, and nothing was said about it.
+describe("useVoiceRecorder — a recording that the device ends (a headset is switched off)", () => {
+  let device: ReturnType<typeof stubRecording>;
+  let recorder: ReturnType<typeof useVoiceRecorder>;
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    device = stubRecording();
+    recorder = useVoiceRecorder();
+    await recorder.startRecording();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("waits in the preview", async () => {
+    recorder.lock();
+    device.loseMicrophone();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(recorder.state.value).toBe("preview");
+    expect(device.isMicrophoneOn()).toBe(false);
+    const voice = await recorder.sendPreview();
+    expect(voice?.duration).toBe(5);
+    expect(await voice?.file.text()).toBe("recorded");
+  });
+
+  it.each([["at the same moment", 0], ["later", 200]])("is sent when the finger is lifted %s", async (_when, ms) => {
+    device.loseMicrophone();
+    await vi.advanceTimersByTimeAsync(ms);
+    const sending = recorder.stopAndSend();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await (await sending)?.file.text()).toBe("recorded");
+    expect(recorder.state.value).toBe("idle");
+    expect(await recorder.sendPreview()).toBeNull();
+  });
+
+  it("a recording is sent once, even if its end is reported twice", async () => {
+    const sending = Promise.all([recorder.stopAndSend(), recorder.stopAndSend()]);
+    await vi.advanceTimersByTimeAsync(200);
+    expect((await sending).map(Boolean)).toEqual([true, false]);
+  });
+});
+
 // Regression: only the last 50 samples (2.5 s) were sent, so a voice ending in
 // silence got a waveform of zeros — a row of equal dots.
 describe("useVoiceRecorder — sent waveform", () => {

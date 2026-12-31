@@ -3,6 +3,7 @@ import { isNative } from "@/shared/lib/platform";
 import { getRealGetUserMedia } from "@/shared/lib/native-webrtc";
 import { useBugReport } from "@/features/bug-report";
 import { tRaw } from "@/shared/lib/i18n";
+import { withTimeout } from "@/shared/lib/with-timeout";
 import { classifyMicError, sendDiag, SendError } from "./send-errors";
 import { reportSendError } from "./send-error-bus";
 import { interruptVoicePlayback } from "./use-audio-playback";
@@ -33,6 +34,8 @@ export function useVoiceRecorder() {
   const recordedBlob = ref<Blob | null>(null);
 
   let mediaRecorder: MediaRecorder | null = null;
+  /** Resolves once the recorder has stopped and its last data is here. */
+  let ended: Promise<void> = Promise.resolve();
   let audioStream: MediaStream | null = null;
   let audioContext: AudioContext | null = null;
   let analyser: AnalyserNode | null = null;
@@ -107,14 +110,26 @@ export function useVoiceRecorder() {
           : "audio/mp4";
       recordedMimeType = mimeType;
 
-      mediaRecorder = new MediaRecorder(audioStream, { mimeType });
+      const recorder = new MediaRecorder(audioStream, { mimeType });
+      mediaRecorder = recorder;
 
-      mediaRecorder.addEventListener("dataavailable", (e: BlobEvent) => {
+      recorder.addEventListener("dataavailable", (e: BlobEvent) => {
         if (e.data.size > 0) audioChunks.push(e.data);
+      });
+      ended = new Promise((resolve) => {
+        // Small delay to ensure any final dataavailable has been processed
+        recorder.addEventListener("stop", () => setTimeout(resolve, 100), { once: true });
+      });
+      // It ends by itself when the microphone goes away: a headset was switched
+      // off. The preview keeps what there is, and shows that it is over.
+      void ended.then(() => {
+        if (mediaRecorder !== recorder || isStopping) return;
+        sendDiag("voice:ended-by-device");
+        void stopAndPreview();
       });
 
       // Start without timeslice — one continuous stream, no chunk boundary artifacts
-      mediaRecorder.start();
+      recorder.start();
       startedAt = performance.now();
       duration.value = 0;
       waveformData.value = [];
@@ -167,36 +182,17 @@ export function useVoiceRecorder() {
   };
 
   /** Stop recording and get blob (used internally) */
-  const stopRecorder = (): Promise<Blob | null> => {
-    return new Promise((resolve) => {
-      if (!mediaRecorder || mediaRecorder.state === "inactive") {
-        resolve(null);
-        return;
-      }
-
-      isStopping = true;
-      let isFinished = false;
-      const finish = () => {
-        if (isFinished) return; // a stop event after the timeout
-        isFinished = true;
-        const blob = audioChunks.length > 0
-          ? new Blob(audioChunks, { type: recordedMimeType })
-          : null;
-        cleanup();
-        isStopping = false;
-        resolve(blob);
-      };
-      // Safety timeout — if stop event never fires, resolve after 3s
-      const timeout = setTimeout(finish, 3000);
-
-      mediaRecorder.addEventListener("stop", () => {
-        clearTimeout(timeout);
-        // Small delay to ensure any final dataavailable has been processed
-        setTimeout(finish, 100);
-      }, { once: true });
-      recordedSeconds = Math.round((performance.now() - startedAt) / 1000);
-      mediaRecorder.stop();
-    });
+  const stopRecorder = async (): Promise<Blob | null> => {
+    if (!mediaRecorder || isStopping) return null;
+    isStopping = true;
+    recordedSeconds = Math.round((performance.now() - startedAt) / 1000);
+    if (mediaRecorder.state !== "inactive") mediaRecorder.stop();
+    // Safety timeout — in case the stop event never fires
+    await withTimeout(ended, 3000, "Voice recorder").catch(() => {});
+    const blob = audioChunks.length > 0 ? new Blob(audioChunks, { type: recordedMimeType }) : null;
+    cleanup();
+    isStopping = false;
+    return blob;
   };
 
   /** Stop and immediately return blob + metadata for sending */
@@ -205,6 +201,8 @@ export function useVoiceRecorder() {
       press.release();
       return null;
     }
+    // The device has ended it, and only now the finger is lifted.
+    if (state.value === "preview") return sendPreview();
     const letGoAt = performance.now();
     const blob = await stopRecorder();
     if (!blob || blob.size === 0) {

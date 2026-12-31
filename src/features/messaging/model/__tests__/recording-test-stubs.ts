@@ -29,8 +29,13 @@ export function stubRecording() {
       return typeof value === "function" ? value.bind(real) : value;
     },
   }));
+  let endRecording = () => {};
   vi.stubGlobal("MediaRecorder", class extends EventTarget {
     static isTypeSupported() { return true; }
+    constructor() {
+      super();
+      endRecording = () => this.stop();
+    }
     state = "inactive";
     mimeType = "video/webm";
     start() {
@@ -45,5 +50,10 @@ export function stubRecording() {
       });
     }
   });
-  return { stream, getUserMedia, openAudioContext, pass, isMicrophoneOn: () => getUserMedia.mock.calls.length > 0 && track.stop.mock.calls.length === 0 };
+  return {
+    stream, getUserMedia, openAudioContext, pass,
+    isMicrophoneOn: () => getUserMedia.mock.calls.length > 0 && track.stop.mock.calls.length === 0,
+    /** The microphone goes away: a recorder then stops by itself. */
+    loseMicrophone: () => endRecording(),
+  };
 }
