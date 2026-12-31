@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/** Stays as long as `show` is set: useToast() hides it after the time asked for. */
 interface Props {
   message: string;
   type?: "info" | "success" | "error";
@@ -6,19 +7,12 @@ interface Props {
 }
 
 const props = withDefaults(defineProps<Props>(), { type: "info" });
-const emit = defineEmits<{ close: [] }>();
 
 const typeClasses = computed(() => ({
   info: "bg-color-bg-ac text-text-on-bg-ac-color",
   success: "bg-color-good text-white",
   error: "bg-color-bad text-white"
 }[props.type]));
-
-watch(() => props.show, (val) => {
-  if (val) {
-    setTimeout(() => emit("close"), 3000);
-  }
-});
 </script>
 
 <template>

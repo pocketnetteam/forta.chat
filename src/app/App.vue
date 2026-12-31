@@ -50,7 +50,7 @@ import { AppPages, AppRoutes, EAppProviders } from "./providers";
 
 const { t } = useI18n();
 
-const { message: toastMessage, type: toastType, show: toastShow, close: toastClose, toast: showToast } = useToast();
+const { message: toastMessage, type: toastType, show: toastShow, toast: showToast } = useToast();
 
 provide(EAppProviders.AppRoutes, AppRoutes);
 provide(EAppProviders.AppPages, AppPages);
@@ -525,7 +525,7 @@ onUnmounted(() => {
         <router-view class="h-full" />
       </transition>
     </div>
-    <Toast :message="toastMessage" :type="toastType" :show="toastShow" @close="toastClose" />
+    <Toast :message="toastMessage" :type="toastType" :show="toastShow" />
     <IncomingCallModal />
     <CallWindow />
     <CallStatusBar />
