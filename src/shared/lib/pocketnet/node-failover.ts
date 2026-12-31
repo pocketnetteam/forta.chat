@@ -120,6 +120,11 @@ function orderedCandidates(nodes: string[], start: number, nowMs: number): strin
   return [...healthy, ...disabled];
 }
 
+/** The order in which the next call would try these nodes. */
+export function healthyNodesFirst(nodes: string[]): string[] {
+  return orderedCandidates(nodes, stickyIndex, Date.now());
+}
+
 /** Reset all failover state (test isolation / explicit re-evaluation). */
 export function resetNodeFailover(): void {
   stickyIndex = 0;
