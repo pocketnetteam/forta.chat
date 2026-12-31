@@ -4,6 +4,7 @@ import { getRealGetUserMedia } from "@/shared/lib/native-webrtc";
 import { useBugReport } from "@/features/bug-report";
 import { tRaw } from "@/shared/lib/i18n";
 import { interruptVoicePlayback } from "./use-audio-playback";
+import { createRecordingPress } from "./recording-press";
 
 export type VideoRecorderState = "idle" | "recording" | "locked" | "preview";
 
@@ -35,6 +36,9 @@ export function useVideoCircleRecorder() {
   let durationTimer: ReturnType<typeof setInterval> | null = null;
   let videoChunks: Blob[] = [];
   let mimeType = "";
+  const press = createRecordingPress();
+  /** The recording is being turned into a file. */
+  let isStopping = false;
 
   const cleanup = () => {
     if (durationTimer) { clearInterval(durationTimer); durationTimer = null; }
@@ -49,12 +53,13 @@ export function useVideoCircleRecorder() {
     // The mic must not record the voice message playing out of the speaker.
     interruptVoicePlayback();
     try {
-      const t0 = Date.now();
       const gum = (isNative && getRealGetUserMedia()) || navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-      const stream = await gum({
+      const opened = await press.open(() => gum({
         video: { facingMode: "user", width: { ideal: 480 }, height: { ideal: 480 } },
         audio: true,
-      });
+      }));
+      if (!opened) return;
+      const { stream, isHandsFree } = opened;
 
       // Validate real tracks (not dummy from WebRTC proxy)
       const vt = stream.getVideoTracks();
@@ -86,17 +91,12 @@ export function useVideoCircleRecorder() {
       mediaRecorder.start(1000);
       duration.value = 0;
 
-      // If getUserMedia took >500ms, a permission dialog was likely shown,
-      // which breaks the touch-hold gesture. Auto-switch to "locked" (hands-free)
-      // so the user has visible send/cancel buttons.
-      const gumDelayMs = Date.now() - t0;
-      state.value = gumDelayMs > 500 ? "locked" : "recording";
+      state.value = isHandsFree ? "locked" : "recording";
 
       durationTimer = setInterval(() => {
         duration.value++;
-        if (duration.value >= MAX_DURATION) {
-          stopAndSend();
-        }
+        // Only a tap sends. The preview keeps the recording until then.
+        if (duration.value === MAX_DURATION) void stopAndPreview();
       }, 1000);
     } catch (e) {
       console.error("Failed to start video recording:", e);
@@ -112,19 +112,21 @@ export function useVideoCircleRecorder() {
         return;
       }
 
-      const timeout = setTimeout(() => {
+      isStopping = true;
+      let isFinished = false;
+      const finish = () => {
+        if (isFinished) return; // a stop event after the timeout
+        isFinished = true;
         const blob = videoChunks.length > 0 ? new Blob(videoChunks, { type: mimeType }) : null;
         cleanup();
+        isStopping = false;
         resolve(blob);
-      }, 3000);
+      };
+      const timeout = setTimeout(finish, 3000);
 
       mediaRecorder.addEventListener("stop", () => {
         clearTimeout(timeout);
-        setTimeout(() => {
-          const blob = videoChunks.length > 0 ? new Blob(videoChunks, { type: mimeType }) : null;
-          cleanup();
-          resolve(blob);
-        }, 100);
+        setTimeout(finish, 100);
       }, { once: true });
 
       mediaRecorder.stop();
@@ -132,6 +134,12 @@ export function useVideoCircleRecorder() {
   };
 
   const stopAndSend = async (): Promise<{ file: File; duration: number } | null> => {
+    if (press.isOpening()) {
+      press.release();
+      return null;
+    }
+    // It has reached its time limit, and only now the finger is lifted.
+    if (state.value === "preview") return sendPreview();
     const currentDuration = duration.value;
     const blob = await stopRecorder();
     if (!blob || blob.size === 0 || currentDuration < 1) {
@@ -173,10 +181,12 @@ export function useVideoCircleRecorder() {
   };
 
   const lock = () => {
+    press.lock();
     if (state.value === "recording") state.value = "locked";
   };
 
   const cancel = () => {
+    press.cancel();
     videoChunks = [];
     if (mediaRecorder && mediaRecorder.state !== "inactive") {
       mediaRecorder.stop();
@@ -186,9 +196,15 @@ export function useVideoCircleRecorder() {
     state.value = "idle";
   };
 
+  /** The composer goes away, and with it every button that could stop the
+   *  camera. A recording that is being sent is finished first. */
+  const dispose = () => {
+    if (!isStopping) cancel();
+  };
+
   return {
     state, duration, recordedBlob, videoStream,
     startRecording, startAndLock, stopAndSend, stopAndPreview, sendPreview,
-    lock, cancel,
+    lock, cancel, dispose,
   };
 }

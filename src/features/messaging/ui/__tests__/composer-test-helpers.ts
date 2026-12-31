@@ -124,3 +124,13 @@ export function mountComposer(rooms: Record<string, string>): ComposerHarness {
     },
   };
 }
+
+/** Holds the record button and slides up: the recording goes on hands-free. */
+export async function recordHandsFree(chat: ComposerHarness, isMicrophoneOn: () => boolean): Promise<void> {
+  await chat.wrapper.get(".rec-btn").trigger("mousedown", { clientY: 500 });
+  await vi.waitFor(() => { if (!isMicrophoneOn()) throw new Error("not recording yet"); });
+  await settle();
+  document.dispatchEvent(new MouseEvent("mousemove", { clientY: 300 }));
+  document.dispatchEvent(new MouseEvent("mouseup"));
+  await settle();
+}

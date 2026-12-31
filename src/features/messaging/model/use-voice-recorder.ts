@@ -7,6 +7,7 @@ import { withTimeout } from "@/shared/lib/with-timeout";
 import { classifyMicError, sendDiag, SendError } from "./send-errors";
 import { reportSendError } from "./send-error-bus";
 import { interruptVoicePlayback } from "./use-audio-playback";
+import { createRecordingPress } from "./recording-press";
 import { resampleWaveform, WAVEFORM_SAMPLES } from "./voice-waveform";
 
 export type RecorderState = "idle" | "recording" | "locked" | "preview";
@@ -35,6 +36,9 @@ export function useVoiceRecorder() {
   /** Every sample of the recording; `waveformData` keeps only the live tail. */
   let allSamples: number[] = [];
   let recordedMimeType = "";
+  const press = createRecordingPress();
+  /** The recording is being turned into a file. */
+  let isStopping = false;
 
   /** Compute RMS from frequency data (same as bastyon-chat generateRms) */
   const computeRms = (frequencies: Uint8Array): number => {
@@ -47,15 +51,19 @@ export function useVoiceRecorder() {
     interruptVoicePlayback();
     try {
       sendDiag("voice:start");
-      const t0 = Date.now();
       const gum = (isNative && getRealGetUserMedia()) || navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-      audioStream = await gum({
+      const opened = await press.open(() => gum({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
         },
-      });
+      }));
+      if (!opened) {
+        sendDiag("voice:let-go-before-start");
+        return;
+      }
+      audioStream = opened.stream;
 
       // Validate we got real audio tracks (not dummy from WebRTC proxy).
       // An empty track list is observable both when RECORD_AUDIO is silently
@@ -100,10 +108,7 @@ export function useVoiceRecorder() {
       waveformData.value = [];
       allSamples = [];
 
-      // If getUserMedia took >500ms, a permission dialog was likely shown,
-      // which breaks the touch-hold gesture. Auto-switch to "locked" (hands-free).
-      const gumDelayMs = Date.now() - t0;
-      state.value = gumDelayMs > 500 ? "locked" : "recording";
+      state.value = opened.isHandsFree ? "locked" : "recording";
 
       // Duration timer
       durationTimer = setInterval(() => {
@@ -157,25 +162,25 @@ export function useVoiceRecorder() {
         return;
       }
 
-      // Safety timeout — if stop event never fires, resolve after 3s
-      const timeout = setTimeout(() => {
+      isStopping = true;
+      let isFinished = false;
+      const finish = () => {
+        if (isFinished) return; // a stop event after the timeout
+        isFinished = true;
         const blob = audioChunks.length > 0
           ? new Blob(audioChunks, { type: recordedMimeType })
           : null;
         cleanup();
+        isStopping = false;
         resolve(blob);
-      }, 3000);
+      };
+      // Safety timeout — if stop event never fires, resolve after 3s
+      const timeout = setTimeout(finish, 3000);
 
       mediaRecorder.addEventListener("stop", () => {
         clearTimeout(timeout);
         // Small delay to ensure any final dataavailable has been processed
-        setTimeout(() => {
-          const blob = audioChunks.length > 0
-            ? new Blob(audioChunks, { type: recordedMimeType })
-            : null;
-          cleanup();
-          resolve(blob);
-        }, 100);
+        setTimeout(finish, 100);
       }, { once: true });
       mediaRecorder.stop();
     });
@@ -209,6 +214,10 @@ export function useVoiceRecorder() {
 
   /** Stop and immediately return blob + metadata for sending */
   const stopAndSend = async (): Promise<{ file: File; duration: number; waveform: number[] } | null> => {
+    if (press.isOpening()) {
+      press.release();
+      return null;
+    }
     const blob = await stopRecorder();
     if (!blob || blob.size === 0) {
       state.value = "idle";
@@ -261,12 +270,14 @@ export function useVoiceRecorder() {
   };
 
   const lock = () => {
+    press.lock();
     if (state.value === "recording") {
       state.value = "locked";
     }
   };
 
   const cancel = () => {
+    press.cancel();
     audioChunks = [];
     if (mediaRecorder && mediaRecorder.state !== "inactive") {
       mediaRecorder.stop();
@@ -276,9 +287,15 @@ export function useVoiceRecorder() {
     state.value = "idle";
   };
 
+  /** The composer goes away, and with it every button that could stop the
+   *  microphone. A recording that is being sent is finished first. */
+  const dispose = () => {
+    if (!isStopping) cancel();
+  };
+
   return {
     state, duration, waveformData, recordedBlob,
     startRecording, startAndLock, stopAndSend, stopAndPreview, sendPreview,
-    lock, cancel,
+    lock, cancel, dispose,
   };
 }

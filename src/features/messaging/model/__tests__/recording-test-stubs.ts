@@ -1,0 +1,34 @@
+import { vi } from "vitest";
+
+/** The recording APIs of a browser without a real microphone or camera. Undo with
+ *  `vi.unstubAllGlobals()`. */
+export function stubRecording() {
+  const track = { enabled: true, stop: vi.fn() };
+  const stream = { getTracks: () => [track], getAudioTracks: () => [track], getVideoTracks: () => [track] };
+  /** Replace the implementation to let it open later. */
+  const getUserMedia = vi.fn(async () => stream);
+
+  vi.stubGlobal("navigator", new Proxy(navigator, {
+    get: (real, key) => (key === "mediaDevices" ? { getUserMedia } : Reflect.get(real, key)),
+  }));
+  vi.stubGlobal("AudioContext", class {
+    createMediaStreamSource() { return { connect: () => {} }; }
+    createAnalyser() { return { fftSize: 0, frequencyBinCount: 4, getByteFrequencyData: () => {} }; }
+    async decodeAudioData() { return { duration: 5 }; }
+    async close() {}
+  });
+  vi.stubGlobal("MediaRecorder", class extends EventTarget {
+    static isTypeSupported() { return true; }
+    state = "inactive";
+    mimeType = "video/webm";
+    start() { this.state = "recording"; }
+    stop() {
+      this.state = "inactive";
+      queueMicrotask(() => {
+        this.dispatchEvent(Object.assign(new Event("dataavailable"), { data: new Blob(["recorded"], { type: "audio/webm" }) }));
+        this.dispatchEvent(new Event("stop"));
+      });
+    }
+  });
+  return { stream, getUserMedia, isMicrophoneOn: () => getUserMedia.mock.calls.length > 0 && track.stop.mock.calls.length === 0 };
+}

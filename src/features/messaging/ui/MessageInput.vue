@@ -179,6 +179,10 @@ onBeforeUnmount(() => {
     clearTimeout(peerKeysGraceTimer);
     peerKeysGraceTimer = null;
   }
+  // Leaving the chat switches the microphone and the camera off.
+  clearHoldTimer();
+  voiceRecorder.dispose();
+  videoRecorder.dispose();
   // Clean up any lingering recording mouse/move listeners
   document.removeEventListener("mouseup", handleGlobalMouseUp);
   document.removeEventListener("mousemove", handleGlobalMouseMove);
@@ -763,6 +767,16 @@ const handleRecordTouchEnd = () => {
   sendRec();
 };
 
+/** The system has taken the touch away, for a dialog or a call: no finger will end
+ *  the recording, so it goes on with its own Send and Cancel buttons. */
+const handleRecordTouchCancel = () => {
+  clearHoldTimer();
+  if (isHolding) lockRec();
+  isHolding = false;
+  isLocked = false;
+  isCancelling.value = false;
+};
+
 // Desktop: tap = toggle, hold = record, release = send, drag up = lock
 const mouseStartY = ref(0);
 const mouseStartX = ref(0);
@@ -1165,7 +1179,7 @@ const handleKitchenSelect = async (imageUrl: string) => {
             <button
               class="rec-btn flex h-10 w-10 min-h-tap min-w-tap items-center justify-center rounded-full text-text-on-main-bg-color/60 transition-colors hover:text-text-on-main-bg-color"
               @touchstart.prevent="handleRecordTouchStart" @touchmove="handleRecordTouchMove" @touchend="handleRecordTouchEnd"
-              @mousedown.prevent="handleRecordMouseDown">
+              @touchcancel="handleRecordTouchCancel" @mousedown.prevent="handleRecordMouseDown">
               <transition name="mode-icon" mode="out-in">
                 <svg v-if="isVideoMode" key="cam" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
                   <path d="M23 7l-7 5 7 5V7z" /><rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
