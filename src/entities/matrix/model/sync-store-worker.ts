@@ -14,6 +14,9 @@
  * it, and GuardedStoreWorker turns a dead worker into failed commands.
  */
 
+import { letOthersWork } from "@/shared/lib/yield-to-main";
+import { ReplyJoiner, type StoreMessage } from "./sync-store-parts";
+
 const PROBE_TIMEOUT_MS = 5_000;
 /** Max wait for in-flight store writes when a dropped client's worker is stopped. */
 const DRAIN_TIMEOUT_MS = 10_000;
@@ -22,11 +25,6 @@ const PROBE_SEQ = -1;
 /** userAgent of a WebView where the probe failed — skip the probe (and its
  *  timeout) on later launches until the WebView updates. */
 const UNSUPPORTED_UA_KEY = "matrix-sync-store-worker-unsupported-ua";
-
-interface StoreWorkerMessage {
-  command?: string;
-  seq?: number;
-}
 
 let supportVerdict: Promise<boolean> | null = null;
 const workerStores = new WeakSet<object>();
@@ -48,14 +46,24 @@ export class GuardedStoreWorker {
   private readonly pending = new Set<number>();
   private failed = false;
   private onDrained: (() => void) | null = null;
+  private readonly replies = new ReplyJoiner();
+  private reading: Promise<void> = Promise.resolve();
 
   constructor(private readonly worker: Worker) {
-    worker.onmessage = (e: MessageEvent<StoreWorkerMessage>) => {
-      const seq = e.data?.seq;
-      this.onmessage?.(e);
-      if (typeof seq === "number") this.settle(seq);
+    worker.onmessage = (e: MessageEvent<StoreMessage>) => {
+      // A message is unpacked when its `data` is read, and the parts of a large
+      // reply come in a burst: everybody else has a turn before each of them.
+      this.reading = this.reading.then(letOthersWork).then(() => this.read(e))
+        .catch((err) => console.error("[matrix] sync store: reply not handled:", err));
     };
     worker.onerror = (e) => this.fail(e.message || "worker error");
+  }
+
+  private read(e: MessageEvent<StoreMessage>): void {
+    if (this.failed || !this.replies.take(e.data)) return;
+    const seq = e.data?.seq;
+    this.onmessage?.(e);
+    if (typeof seq === "number") this.settle(seq);
   }
 
   postMessage(msg: { command: string; seq: number; args?: unknown[] }): void {
@@ -157,7 +165,7 @@ export function probeSyncStoreWorker(
       finish(false, e);
       return;
     }
-    worker.onmessage = (e: MessageEvent<StoreWorkerMessage>) => {
+    worker.onmessage = (e: MessageEvent<StoreMessage>) => {
       if (e.data?.seq !== PROBE_SEQ) return;
       if (e.data.command === "cmd_success") finish(true);
       else finish(false, e.data);

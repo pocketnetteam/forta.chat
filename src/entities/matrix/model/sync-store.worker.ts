@@ -11,7 +11,10 @@
 import "@/shared/lib/crypto-worker/worker-polyfills";
 
 import { IndexedDBStoreWorker } from "matrix-js-sdk-bastyon/lib/indexeddb-worker.js";
+import { splitReply } from "./sync-store-parts";
 
 const scope = self as unknown as Worker;
-const remoteWorker = new IndexedDBStoreWorker(scope.postMessage.bind(scope));
+const remoteWorker = new IndexedDBStoreWorker((reply) => {
+  for (const message of splitReply(reply)) scope.postMessage(message);
+});
 scope.onmessage = remoteWorker.onMessage;

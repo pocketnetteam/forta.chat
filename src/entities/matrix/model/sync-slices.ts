@@ -14,6 +14,7 @@
 import type { MatrixClient } from "matrix-js-sdk-bastyon/lib/browser-index.js";
 import type { ISyncResponse } from "matrix-js-sdk-bastyon/lib/sync-accumulator";
 import type { ISyncStateData } from "matrix-js-sdk-bastyon/lib/sync";
+import { letOthersWork } from "@/shared/lib/yield-to-main";
 
 export const ROOMS_PER_SLICE = 5;
 /** Others wait this long at most, plus one slice: less than a frame. */
@@ -55,16 +56,6 @@ export function sliceSyncResponse(data: ISyncResponse): ISyncResponse[] {
   Object.assign(slices[0], { account_data, presence, to_device });
   Object.assign(slices[slices.length - 1], last);
   return slices as ISyncResponse[];
-}
-
-/** A turn for everybody else, database answers included. Not yieldToMain():
- *  scheduler.yield() comes back before them. */
-function letOthersWork(): Promise<void> {
-  return new Promise((resolve) => {
-    const { port1, port2 } = new MessageChannel();
-    port1.onmessage = () => { port1.close(); resolve(); };
-    port2.postMessage(null);
-  });
 }
 
 /**
