@@ -1528,6 +1528,14 @@ export class MatrixClientService {
     return this.client?.getRoom(roomId);
   }
 
+  /** The state of a room as the server has it now, for a room /sync has not brought yet. */
+  async fetchRoomState(
+    roomId: string,
+  ): Promise<{ type: string; state_key: string; content: Record<string, unknown> }[]> {
+    if (!this.client) throw new Error("Client not initialized");
+    return this.client.roomState(roomId);
+  }
+
   /** Current Matrix /sync state, or null if the client is not initialized.
    *  "SYNCING" means initial sync finished and the client is doing incremental
    *  syncs — at that point all rooms are materialized into SDK memory (WEE-61).

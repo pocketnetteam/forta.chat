@@ -91,6 +91,12 @@ Detail reference for [AGENTS.md](../../AGENTS.md). See also [local-first-archite
 - A large `/sync` answer (the saved copy of the account at every start, a first load, a catch-up) reaches the SDK in slices of 5 chats, newest first, with pauses in which taps and database answers get their turn (`sync-slices.ts`). Until it is through, `getRooms()` has only a part of the chats: ask `hasAllRooms()` before deciding anything from a chat that is missing
 - Room members: `ensureRoomMembers()` (`ensure-room-members.ts`) before encryption decisions; peer keys for several rooms are fetched in one batch via `chatStore.preloadRoomKeys()`. `lazyLoadMembers` stays `false` (plan `docs/plans/2026-10-03-initial-sync-lazy-members.md`, phase II cancelled)
 
+### 1:1 chats (`features/contacts/model/direct-room.ts`)
+
+- The one place that finds or makes the private chat with an address (`getOrCreateRoom` in `use-contacts.ts` goes through it). A chat counts by its members: exactly these two accounts, not public.
+- The alias of a 1:1 chat (`tetatetid`) proves nothing. Only the first 7 characters of an address count in it, so a look-alike address shares it, and anybody can compute it and put a room of their own there. A room found by alias is checked, and left at once when it is not that chat.
+- After a start the SDK gets its chats in slices. Until `hasAllRooms()` a missing chat means "not loaded yet": `waitForDirectRooms` waits, and no alias is freed before.
+
 ### Vendored Pocketnet SDK (`public/js/lib/client/sdk.js`)
 - Loaded as a classic `<script>`, not bundled; edited in place. Mark each local change with a `Forta Chat:` comment and cover it in `src/app/providers/initializers/__tests__/sdk-*.test.ts` (sdk.js runs in a `vm` sandbox there).
 - `userInfo.load(addresses, light, update)` always sends `getuserprofile` in the short form (`[addresses, "1"]`), own profile included. The full form only adds `subscribes[]` / `subscribers[]` / `blocking[]` / `content`, which the chat never reads and which grow with the account's audience. The short form still carries every field the UserInfo transaction re-publishes on a profile edit (`a`, `s`, `l`, `b`, `r`, `k`), plus `reputation` and the `*_count` fields. `light` now selects only the cache: `userInfoFull` (10 min TTL, `userInfoFullFB` offline fallback) for the logged-in account, `userInfoLight` (~14 days) for peers. Subscriptions and blocks have their own SDK loaders (`getusersubscribes`, `self.blocking`) if they are ever needed.
