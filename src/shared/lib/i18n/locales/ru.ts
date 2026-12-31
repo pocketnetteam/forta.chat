@@ -855,6 +855,7 @@ export const ru: Record<TranslationKey, string> = {
   "wallet.senderPaysFees": "Комиссию платит отправитель",
   "wallet.receiverPaysFees": "Комиссию платит получатель",
   "wallet.sent": "Отправлено {amount} PKOIN",
+  "wallet.sentWithoutMessage": "PKOIN отправлены, но сообщение об этом не удалось добавить в чат.",
   "wallet.viewTransaction": "Посмотреть транзакцию",
   "wallet.enterAmount": "Введите сумму для продолжения",
   "wallet.calculateFirst": "Сначала рассчитайте комиссию",

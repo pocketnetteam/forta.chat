@@ -7,6 +7,7 @@ import { useMessages } from "@/features/messaging/model/use-messages";
 import { extractErrorMessage } from "../lib/extract-error";
 import { isTimeoutError, ERR_TOO_MANY_INPUTS } from "../lib/utxo";
 import type { TranslationKey } from "@/shared/lib/i18n";
+import { useToast } from "@/shared/lib/use-toast";
 import Modal from "@/shared/ui/modal/Modal.vue";
 
 const props = defineProps<{ show: boolean; receiverAddress: string; receiverName: string }>();
@@ -18,6 +19,17 @@ const authStore = useAuthStore();
 const { estimateFees, sendTransfer } = useWallet();
 const walletStore = useWalletStore();
 const { sendTransferMessage } = useMessages();
+const { toast } = useToast();
+
+const openChat = () => ({
+  address: props.receiverAddress,
+  name: props.receiverName,
+  roomId: chatStore.activeRoomId,
+});
+/** Who gets the money and which chat gets the message about it, taken when the
+ *  dialog opens. The props follow the open chat, and a tapped notification
+ *  opens another chat behind the dialog. */
+const target = ref(openChat());
 
 const amount = ref("");
 const message = ref("");
@@ -81,7 +93,7 @@ const calculateFees = async () => {
   retryAction.value = null;
   feesLoading.value = true;
   try {
-    fees.value = await estimateFees(props.receiverAddress, numericAmount.value, feeDirection.value);
+    fees.value = await estimateFees(target.value.address, numericAmount.value, feeDirection.value);
   } catch (e) {
     console.error("[wallet] calculate fees failed:", e);
     error.value = friendlyError(e, "wallet.operationFailed");
@@ -92,37 +104,62 @@ const calculateFees = async () => {
   }
 };
 
-const handleSend = async () => {
-  if (!canSend.value) return;
-  sending.value = true;
-  error.value = "";
-  retryAction.value = null;
+/** Post the message about a transfer that is already on its way. */
+const announce = async (txId: string, note: string | undefined, roomId: string | null): Promise<boolean> => {
+  if (!roomId) return false;
   try {
-    const txId = await sendTransfer(
-      props.receiverAddress,
-      numericAmount.value,
-      feeDirection.value,
-      message.value || undefined,
-    );
-    await sendTransferMessage(txId, message.value || undefined);
-    resetAndClose();
+    return await sendTransferMessage(txId, note, roomId);
   } catch (e) {
-    console.error("[wallet] send transfer failed:", e);
-    error.value = friendlyError(e, "wallet.transactionError");
-    retryAction.value = handleSend;
-  } finally {
-    sending.value = false;
+    console.error("[wallet] transfer message failed:", e);
+    return false;
   }
 };
 
-const resetAndClose = () => {
+const handleSend = async () => {
+  if (!canSend.value) return;
+  const { address, roomId } = target.value;
+  const note = message.value || undefined;
+  const sender = authStore.address;
+  sending.value = true;
+  error.value = "";
+  retryAction.value = null;
+
+  let txId: string;
+  try {
+    txId = await sendTransfer(address, numericAmount.value, feeDirection.value, note);
+  } catch (e) {
+    console.error("[wallet] send transfer failed:", e);
+    sending.value = false;
+    const reason = friendlyError(e, "wallet.transactionError");
+    if (!props.show) {
+      toast(reason, "error", 6000);
+      return;
+    }
+    error.value = reason;
+    retryAction.value = handleSend;
+    return;
+  }
+
+  // The money is gone: from here on nothing may offer the transfer again.
+  const announced = authStore.address === sender && await announce(txId, note, roomId);
+  if (!announced) toast(t("wallet.sentWithoutMessage"), "error", 6000);
+  sending.value = false;
+  resetAndClose();
+};
+
+const resetForm = () => {
   amount.value = "";
   message.value = "";
   feeDirection.value = "exclude";
   fees.value = null;
   error.value = "";
   retryAction.value = null;
-  sending.value = false;
+};
+
+/** A transfer still being sent keeps its form: closing only hides the dialog,
+ *  and opening it again shows the same transfer instead of a second one. */
+const resetAndClose = () => {
+  if (!sending.value) resetForm();
   emit("close");
 };
 
@@ -133,9 +170,20 @@ watch([amount, feeDirection], () => {
   retryAction.value = null;
 });
 
-// Refresh balance when modal opens
-watch(() => props.show, (v) => {
-  if (v) walletStore.refresh();
+watch(() => props.show, (shown) => {
+  if (!shown) return;
+  walletStore.refresh();
+  if (sending.value) return;
+  // The Android back button hides the dialog without resetAndClose.
+  resetForm();
+  target.value = openChat();
+});
+
+// The members and the display name of this chat can load after the dialog opened.
+watch(() => [props.receiverAddress, props.receiverName] as const, ([address, name]) => {
+  if (chatStore.activeRoomId !== target.value.roomId) return;
+  if (!target.value.address) target.value.address = address;
+  if (target.value.address === address) target.value.name = name;
 });
 </script>
 
@@ -151,7 +199,7 @@ watch(() => props.show, (v) => {
         </div>
         <div class="min-w-0 flex-1">
           <h3 class="text-base font-semibold text-text-color">{{ t("wallet.sendPkoin") }}</h3>
-          <p class="truncate text-xs text-text-on-main-bg-color">{{ receiverName }}</p>
+          <p class="truncate text-xs text-text-on-main-bg-color">{{ target.name }}</p>
         </div>
         <!-- Balance badge -->
         <div v-if="walletStore.balance !== null" class="shrink-0 rounded-lg bg-neutral-grad-0 px-2.5 py-1">

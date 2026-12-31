@@ -1555,11 +1555,12 @@ export function useMessages() {
     return { succeeded, failed };
   };
 
-  /** Announce a PKOIN transfer in the active chat the way Bastyon does: a plain
-   *  message with the `bastyon://i?stx=<txid>` link (plus the sender's note).
-   *  The receiving side renders it from the chain, see buildTransferMessageBody. */
-  const sendTransferMessage = async (txId: string, message?: string): Promise<boolean> =>
-    sendMessage(buildTransferMessageBody(txId, message), true);
+  /** Announce a PKOIN transfer the way Bastyon does: a plain message with the
+   *  `bastyon://i?stx=<txid>` link (plus the sender's note). The receiving side
+   *  renders it from the chain, see buildTransferMessageBody. `roomId` is the
+   *  receiver's chat: another one can be open by the time the money is sent. */
+  const sendTransferMessage = async (txId: string, message?: string, roomId?: string): Promise<boolean> =>
+    sendMessage(buildTransferMessageBody(txId, message), true, roomId);
 
   /** Send a poll (MSC3381 org.matrix.msc3381.poll.start) */
   const sendPoll = async (question: string, options: string[]) => {

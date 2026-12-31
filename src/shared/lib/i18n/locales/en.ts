@@ -854,6 +854,7 @@ export const en = {
   "wallet.senderPaysFees": "Sender pays fees",
   "wallet.receiverPaysFees": "Receiver pays fees",
   "wallet.sent": "Sent {amount} PKOIN",
+  "wallet.sentWithoutMessage": "PKOIN sent, but the message about it could not be added to the chat.",
   "wallet.viewTransaction": "View transaction",
   "wallet.enterAmount": "Enter amount to continue",
   "wallet.calculateFirst": "Calculate fees first",
