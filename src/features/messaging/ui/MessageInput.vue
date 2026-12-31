@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, nextTick, watch, computed, onBeforeUnmount, onMounted } from "vue";
+import { ref, nextTick, watch, computed, onBeforeUnmount } from "vue";
 import { useChatStore, MessageType } from "@/entities/chat";
 import { useThemeStore } from "@/entities/theme";
 import { stripMentionAddresses, stripBastyonLinks } from "@/shared/lib/message-format";
@@ -28,6 +28,7 @@ import { shouldSendOnEnter } from "../model/enter-key-behavior";
 import { isSendButtonVisible, isSendButtonDisabled } from "../model/send-button-state";
 import { insertEmojiAtCursor } from "../model/emoji-insertion";
 import { deriveInputLayout } from "../model/input-layout";
+import { useInputBarHeight } from "../model/use-input-bar-height";
 import { isPeerKeysOk } from "../model/peer-keys-ok";
 import { isNative } from "@/shared/lib/platform";
 import {
@@ -215,11 +216,6 @@ onBeforeUnmount(() => {
   // Clean up any lingering recording mouse/move listeners
   document.removeEventListener("mouseup", handleGlobalMouseUp);
   document.removeEventListener("mousemove", handleGlobalMouseMove);
-  // Stop tracking input bar height + clear the CSS custom property so the
-  // picker doesn't reference a stale value on the next chat mount.
-  inputResizeObserver?.disconnect();
-  inputResizeObserver = null;
-  document.documentElement.style.removeProperty("--message-input-height");
 });
 
 // --- Edit/reply ---
@@ -855,20 +851,6 @@ const handleRecordMouseDown = (e: MouseEvent) => {
 // Root ref for overlay positioning
 const inputRootRef = ref<HTMLElement | null>(null);
 
-// Expose input bar height as a CSS custom property so the emoji picker can
-// dock above it on mobile instead of overlapping the textarea.
-let inputResizeObserver: ResizeObserver | null = null;
-onMounted(() => {
-  if (!inputRootRef.value) return;
-  const update = () => {
-    const h = inputRootRef.value?.getBoundingClientRect().height ?? 0;
-    document.documentElement.style.setProperty("--message-input-height", `${h}px`);
-  };
-  update();
-  inputResizeObserver = new ResizeObserver(update);
-  inputResizeObserver.observe(inputRootRef.value);
-});
-
 // Video circle overlay
 const overlayVideoRef = ref<HTMLVideoElement | null>(null);
 watch(() => videoRecorder.videoStream.value, (stream) => {
@@ -880,6 +862,7 @@ watch(overlayVideoRef, (el) => {
 
 // --- Misc ---
 const showEmojiPicker = ref(false);
+useInputBarHeight(inputRootRef, showEmojiPicker);
 const emojiPickerPos = ref({ x: 0, y: 0 });
 
 defineExpose({ addMediaFiles, sendOtherFiles });

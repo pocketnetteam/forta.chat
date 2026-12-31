@@ -110,6 +110,19 @@ describe("EmojiPicker — publishes --emoji-picker-height", () => {
     expect(getVar()).toBe("0px");
   });
 
+  it("leaves <html> alone while it is closed: every opened chat mounts one", async () => {
+    document.documentElement.style.removeProperty(CSS_VAR);
+    const change = vi.spyOn(document.documentElement.style, "setProperty");
+    const wrapper = mount(EmojiPicker, {
+      props: { show: false, mode: "input", x: 0, y: 0 },
+      attachTo: document.body,
+    });
+    await nextTick();
+    wrapper.unmount();
+    expect(change).not.toHaveBeenCalled();
+    change.mockRestore();
+  });
+
   it("does not publish height for reaction mode (popover near button)", async () => {
     const wrapper = mount(EmojiPicker, {
       props: { show: true, mode: "reaction", x: 100, y: 200 },
