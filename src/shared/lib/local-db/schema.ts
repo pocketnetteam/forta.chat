@@ -237,6 +237,7 @@ export interface LocalAttachment {
   encryptionSecrets?: Record<string, unknown>;
   status: "local" | "uploading" | "uploaded" | "failed";
   uploadProgress?: number;       // 0-100
+  mp3Starts?: number;            // Conversions of this recording that were started (outgoing-voice.ts)
 }
 
 /** Listened voice message marker (persisted locally) */

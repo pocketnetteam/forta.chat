@@ -32,6 +32,10 @@ Detail reference for [AGENTS.md](../../AGENTS.md). Versions are ranges from `pac
 - QR login / profile sharing: `qrcode` (local generation), `qr-scanner` (decoder fallback in a worker)
 - Crypto: `@noble/secp256k1`, `miscreant`, `pbkdf2`, `bn.js`, `create-hash`; `underscore` in `matrix-crypto.ts` for every ordering step that feeds key derivation (same library as bastyon-chat `pcrypto.js`, so sort/uniq/iteration semantics match exactly)
 - UI/media: `emoji-kitchen-mart`, `virtua`, `vue-virtual-scroller`, `heic2any`, `audio-recorder-polyfill`, `file-saver`
+- Voice messages leave as MP3, because not every client plays the WebM that MediaRecorder writes: LAME 3.100 as
+  WebAssembly (`src/shared/lib/voice-mp3/`, a file in the repository, not an npm package), started by the outbox
+  (`shared/lib/local-db/outgoing-voice.ts`). LAME is under the LGPL: it stays a file of its own, and
+  `public/licenses/lame/` stays in every build.
 - Video: `@videojs/html` 10.0.1 (exact) — one player for PeerTube post videos (`PeerTubePlayer.vue`, HLS) and
   video attachments in messages (`MessageBubble.vue`, plain `<video>` in the skin), shell `VideoJsFrame.vue`,
   skin subclass `<forta-video-skin>` (`shared/lib/video-js/forta-video-skin.ts`, overrides go into its shadow root).
