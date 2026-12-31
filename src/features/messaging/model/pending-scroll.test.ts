@@ -34,10 +34,10 @@ describe("MessageList wiring", () => {
   // file-url-cache-lifetime.test.ts.
   const source = readFileSync(resolve(__dirname, "../ui/MessageList.vue"), "utf-8");
 
-  it("takes the pending target only once the open room has settled, then scrolls to it", () => {
+  it("takes the pending target only once the open room has settled with all its rows, then scrolls to it", () => {
     expect(source).toMatch(/import \{ pendingScroll, takePendingScroll \} from "\.\.\/model\/pending-scroll"/);
     expect(source).toMatch(
-      /watch\(\s*\[pendingScroll, settled, switching,[\s\S]{0,400}?if \(!settled\.value \|\| switching\.value\) return;[\s\S]{0,300}?takePendingScroll\(chatStore\.activeRoomId\)[\s\S]{0,120}?scrollToMessage\(messageId\)/,
+      /watch\(\s*\[pendingScroll, settled, switching,[\s\S]{0,400}?if \(!settled\.value \|\| switching\.value \|\| isFirstPicture\.value\) return;[\s\S]{0,300}?takePendingScroll\(chatStore\.activeRoomId\)[\s\S]{0,120}?scrollToMessage\(messageId\);\s*\},\s*\{ immediate: true, flush: "post" \}/,
     );
   });
 });
