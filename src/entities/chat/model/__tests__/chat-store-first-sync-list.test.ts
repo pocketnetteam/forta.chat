@@ -6,6 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setActivePinia } from "pinia";
+import { watch } from "vue";
 import { createTestingPinia } from "@pinia/testing";
 import { hexEncode } from "@/shared/lib/matrix/functions";
 
@@ -23,6 +24,7 @@ let sdkRooms = makeRooms(0);
 /** False while the SDK works through the saved account, a few chats at a time. */
 let allRooms = true;
 const retryFirstSync = vi.fn();
+const sendReadReceipt = vi.fn(async (_event: { getId(): string }) => true);
 const kit = {
   client: { getUserId: () => ME },
   isTetatetChat: () => true,
@@ -42,6 +44,7 @@ vi.mock("@/entities/matrix", () => ({
     getSyncState: () => "SYNCING",
     client: { pushRules: undefined },
     retryFirstSync,
+    sendReadReceipt,
   }),
 }));
 /** Holds the build between two steps. */
@@ -167,6 +170,70 @@ describe("the chat list after the first sync of a big account", () => {
     await pass(1_000);
     expect(store.dexieRoomMap.get("!own:s")?.unreadCount).toBe(0);
     expect(setUnreadCount).not.toHaveBeenCalled();
+  });
+
+  describe("a chat with 3 unread messages, which the SDK counts until the next answer of the server", () => {
+    let receiptAt: string;
+    const events = ["$older", "$last"].map((id, i) => ({ getId: () => id, getTs: () => 1 + i, getContent: () => ({}) }));
+    const room = {
+      ...makeRooms(1)[0], getUnreadNotificationCount: () => 3, getLiveTimeline: () => ({ getEvents: () => events }),
+      hasUserReadEvent: (_user: string, id: string) => id === "$older" || id === receiptAt,
+    };
+    /** Every count the list has had. */
+    const countsAfterStart = async () => {
+      const counts: number[] = [];
+      const stop = watch(() => store.rooms[0]?.unreadCount, (count) => { counts.push(count); }, { flush: "sync" });
+      sdkRooms = [room] as never;
+      store.refreshRooms("PREPARED");
+      await pass(5_000);
+      stop();
+      expect(store.dexieRoomMap.get(room.roomId)?.unreadCount).toBe(counts[counts.length - 1]);
+      return counts;
+    };
+    beforeEach(async () => {
+      receiptAt = "$older";
+      sendReadReceipt.mockImplementation(async (event) => { receiptAt = event.getId(); return true; });
+      signIn();
+      store.setChatDbKit({
+        rooms: {
+          getAllRooms: async () => [{ id: room.roomId, name: "Room 0", membership: "join", members: [], unreadCount: 0, updatedAt: 2, lastMessageTimestamp: 2 }],
+          observeRoomChanges: () => () => {}, bulkSyncRooms: vi.fn(async () => {}), setUnreadCount: vi.fn(async () => {}),
+          markAsRead: vi.fn(async () => true),
+        },
+        eventWriter: { enableBatching: vi.fn(), getClearedAtTs: () => undefined },
+        messages: {},
+      } as never);
+      await pass(100);
+    });
+
+    it("has none left when it was read to its end here", async () => {
+      receiptAt = "$last";
+      expect(await countsAfterStart()).toEqual([0]);
+    });
+
+    it("keeps them when it was read in part", async () => {
+      expect(await countsAfterStart()).toEqual([3]);
+    });
+
+    it("has none left when it was read before the SDK knew it", async () => {
+      await store.advanceInboundWatermark(room.roomId, 2);
+      await pass(200);
+      expect(sendReadReceipt).not.toHaveBeenCalled();
+      expect(await countsAfterStart()).toEqual([0]);
+    });
+
+    it("has none left when the receipt for its end had to wait after the one before", async () => {
+      await countsAfterStart();
+      for (const readUpTo of [1, 2]) {
+        await store.advanceInboundWatermark(room.roomId, readUpTo);
+        await pass(200);
+      }
+      expect(receiptAt).toBe("$older");
+      store.markRoomChanged(room.roomId);
+      store.refreshRooms("SYNCING");
+      await pass(200);
+      expect(store.rooms[0].unreadCount).toBe(0);
+    });
   });
 
   it("is rebuilt once when the app is back after hours: with the connection, not before it", async () => {

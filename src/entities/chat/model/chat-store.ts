@@ -180,6 +180,19 @@ function readCallRuleSinces(myUserId: string): CallRuleSinces | null {
   }
 }
 
+/** Is the newest event the SDK has read by us? Counts a receipt that was just
+ *  sent and that no answer of the server confirms yet. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function isReadToTheEnd(room: any, myUserId: string): boolean {
+  try {
+    const events = room.getLiveTimeline?.()?.getEvents?.() ?? [];
+    const newestId = events[events.length - 1]?.getId?.();
+    return !!newestId && room.hasUserReadEvent?.(myUserId, newestId) === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The room's unread count for the chat list: the server's count without the call
  * hangups a peer sent, which the server counts once the account has the hangup push
@@ -193,6 +206,9 @@ function roomUnreadCount(
   callRules: CallRuleSinces | null = readCallRuleSinces(myUserId),
 ): number {
   const total = (room.getUnreadNotificationCount?.("total") as number) ?? 0;
+  // The SDK keeps the server's count until the next answer: a chat read in the
+  // first seconds after a start got its badge back when the list was built.
+  if (total > 0 && isReadToTheEnd(room, myUserId)) return 0;
   if (!callRules) return total;
   try {
     const { hangupSince, selectAnswerSince } = callRules;
@@ -3536,13 +3552,17 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     // answer, which has the messages of the hours offline. They are written as
     // they come once there is a list; without one, the newest chats lost them to
     // the history backfill and showed them many seconds later.
-    if (state === "PREPARED" && !roomsInitialized.value) refreshRoomsImmediate();
+    if (state === "PREPARED" && !roomsInitialized.value) {
+      flushPendingReadWatermarks();
+      refreshRoomsImmediate();
+    }
     if (refreshDebounceTimer) clearTimeout(refreshDebounceTimer);
     refreshDebounceTimer = setTimeout(() => {
       refreshDebounceTimer = null;
-      refreshRoomsImmediate();
-      // Retry pending read watermarks — timeline may now have the events we need
+      // Retry pending read watermarks — timeline may now have the events we need.
+      // Before the list: it takes a chat for read once the receipt is on its way.
       flushPendingReadWatermarks();
+      refreshRoomsImmediate();
     }, 150);
   };
 
@@ -4246,6 +4266,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       }
 
       console.info("[chat-store] sdk room materialized, replaying open path:", roomId);
+      // Read before the SDK knew the chat: now the server can be told.
+      const readUpTo = pendingReadWatermarks.get(roomId);
+      if (readUpTo) commitReadWatermark(roomId, readUpTo).catch(logCatch("[chat-store] Queued read receipt"));
       try {
         // Crypto first: messages parsed without it would be written to
         // Dexie as "[encrypted]" and need a second decryption pass.
