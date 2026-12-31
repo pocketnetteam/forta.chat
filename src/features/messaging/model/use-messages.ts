@@ -11,10 +11,9 @@ import { truncateMessage } from "@/shared/lib/message-format";
 import { useConnectivity } from "@/shared/lib/connectivity";
 import { enqueue, dequeue, getQueue } from "@/shared/lib/offline-queue";
 import type { QueuedMessage } from "@/shared/lib/offline-queue";
-import { isChatDbReady, getChatDb, describeSendError, isFileTooLargeError } from "@/shared/lib/local-db";
+import { isChatDbReady, getChatDb, isFileTooLargeError } from "@/shared/lib/local-db";
 import { detectUrl, fetchPreview } from "./use-link-preview";
-import { invalidateDownloadCache, getDecryptedBlobForMessage } from "./use-file-download";
-import { registerUploadAbort, unregisterUploadAbort, abortUpload } from "./upload-abort-registry";
+import { getDecryptedBlobForMessage } from "./use-file-download";
 import { withTimeout } from "@/shared/lib/with-timeout";
 import type { LocalMessageStatus } from "@/shared/lib/local-db/schema";
 import { useBugReport } from "@/features/bug-report";
@@ -26,42 +25,13 @@ import { reportSendError } from "./send-error-bus";
 import { optimizeChatImage } from "@/shared/lib/upload-image";
 import { isOverUploadLimit } from "@/shared/lib/media-upload-limit";
 
-/** Per-phase media pipeline timeouts. Splitting the old single 5-minute cap
- *  lets us surface phase-specific failures (e.g. crypto hang vs upload stall)
- *  instead of a generic "timed out" after the user has already waited 5 min. */
-const ENCRYPT_TIMEOUT_MS = 30_000;
-const UPLOAD_TIMEOUT_MS = 4 * 60 * 1000;
-const SEND_EVENT_TIMEOUT_MS = 20_000;
+/** A GIF or a sticker comes from its own host. Longer than this, the user taps again. */
+const REMOTE_IMAGE_TIMEOUT_MS = 30_000;
 
 /** Bulk forward is sequential (WEE-98) — cap each item so one hung media
  *  download/upload can't block every later message. Covers the worst-case
  *  media chain: download+decrypt source blob, encrypt, upload, send. */
 const FORWARD_ITEM_TIMEOUT_MS = 5 * 60 * 1000;
-
-/** Minimum interval between Dexie writes of upload progress. A large file
- *  (~20MB) over a slow link produces hundreds of progress callbacks per second;
- *  writing each one was observed to saturate the IndexedDB write lock on
- *  older Android WebViews and freeze the chat UI mid-send. */
-const UPLOAD_PROGRESS_WRITE_INTERVAL_MS = 500;
-
-/** Build a progress callback that throttles its effective Dexie writes. */
-function makeThrottledProgress(
-  write: (percent: number) => void,
-): (progress: { loaded: number; total: number }) => void {
-  let lastWriteAt = 0;
-  let lastPercent = -1;
-  return (progress) => {
-    const percent = progress.total > 0 ? Math.round((progress.loaded / progress.total) * 100) : 0;
-    const now = Date.now();
-    // Always flush the terminal "100%" so the UI never sticks at 97%.
-    const isFinal = percent === 100 && lastPercent !== 100;
-    if (!isFinal && now - lastWriteAt < UPLOAD_PROGRESS_WRITE_INTERVAL_MS) return;
-    if (percent === lastPercent) return;
-    lastWriteAt = now;
-    lastPercent = percent;
-    write(percent);
-  };
-}
 
 const MIME_EXT_FALLBACK: Record<string, string> = {
   heic: "image/heic",
@@ -116,7 +86,7 @@ export async function convertHeicToJpeg(file: File): Promise<File> {
   }
 }
 
-/** Track which clientIds are already being cancelled (prevent double invocation) */
+/** Uploads that are being cancelled: a second tap must not start again. */
 const cancellingSet = new Set<string>();
 
 /** Clean up a cancelled upload: mark message, revoke blob, remove pending ops */
@@ -125,7 +95,6 @@ async function handleUploadCancelled(
   clientId: string,
   localBlobUrl?: string,
 ): Promise<void> {
-  // Guard: prevent double invocation from both abort catch and cancelMediaUpload
   if (cancellingSet.has(clientId)) return;
   cancellingSet.add(clientId);
 
@@ -364,13 +333,6 @@ export function useMessages() {
     // the two send paths symmetric.
     const processedFile = await convertHeicToJpeg(file);
 
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) {
-      sendDiag("file:matrix-not-ready");
-      reportSendError(new SendError("matrixNotReady", "Matrix client not ready", { fileName: file.name, kind: "file" }));
-      return false;
-    }
-
     // Determine message type from MIME (with fallback for HEIC/extension-only files).
     // Audio MIME deliberately routes to MessageType.file: voice recordings have
     // their own send path (sendAudio) and audio attachments coming from the
@@ -459,6 +421,10 @@ export function useMessages() {
       /** Destination captured at the tap; the open chat may change meanwhile. */
       roomId?: string;
       forwardedFrom?: { senderId: string; senderName?: string };
+      /** Event body without a caption: the title of a GIF. */
+      body?: string;
+      /** Measured from the file when omitted. */
+      dimensions?: { w: number; h: number };
     } = {},
   ): Promise<boolean> => {
     sendDiag("image:start", { name: file?.name, size: file?.size });
@@ -482,14 +448,7 @@ export function useMessages() {
     // skipped: the sender already optimized it and a second encode only loses quality.
     const processedFile = options.forwardedFrom ? converted : await optimizeChatImage(converted);
 
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) {
-      sendDiag("image:matrix-not-ready");
-      reportSendError(new SendError("matrixNotReady", "Matrix client not ready", { fileName: file.name, kind: "image" }));
-      return false;
-    }
-
-    const dimensions = await getImageDimensions(processedFile);
+    const dimensions = options.dimensions ?? await getImageDimensions(processedFile);
     const imageMime = resolveMime(processedFile);
     const localBlobUrl = URL.createObjectURL(processedFile);
 
@@ -510,7 +469,7 @@ export function useMessages() {
         const localMsg = await dbKit.messages.createLocal({
           roomId,
           senderId: authStore.address ?? "",
-          content: options.caption || processedFile.name,
+          content: options.caption || options.body || processedFile.name,
           type: MessageType.image,
           fileInfo: {
             name: processedFile.name,
@@ -544,7 +503,7 @@ export function useMessages() {
             mimeType: imageMime,
             msgtype: "m.image",
             attachmentId,
-            body: options.caption || "Image",
+            body: options.caption || options.body || "Image",
             eventInfo: {
               w: dimensions.w,
               h: dimensions.h,
@@ -711,12 +670,6 @@ export function useMessages() {
     if (isOverUploadLimit(file.size)) {
       console.warn(`[use-messages] Video circle too large: ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
       reportSendError(new SendError("fileTooLarge", `Video too large: ${file.name}`, { fileName: file.name, kind: "file" }, false));
-      return false;
-    }
-
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) {
-      reportSendError(new SendError("matrixNotReady", "Matrix client not ready", { fileName: file.name, kind: "file" }));
       return false;
     }
 
@@ -1251,7 +1204,6 @@ export function useMessages() {
     if (isServerEventId(messageId) || !isChatDbReady()) return false;
     const dbKit = getChatDb();
     if (await dbKit.eventWriter.deleteUnsentMessage(messageId, forEveryone)) {
-      abortUpload(messageId);
       await dbKit.syncEngine.cancelMediaUpload(messageId);
       return true;
     }
@@ -1688,398 +1640,56 @@ export function useMessages() {
     }
   };
 
-  /** Send a GIF message (fetches GIF from URL, uploads to Matrix as image) */
-  const sendGif = async (gifUrl: string, info?: { w?: number; h?: number; title?: string }) => {
+  /** Send a picture that another host holds: a sticker, a GIF. It is fetched
+   *  here and then goes through the outbox like a photo. */
+  const sendRemoteImage = async (
+    url: string,
+    file: { name: string; type: string },
+    options: { body?: string; dimensions?: { w: number; h: number } } = {},
+  ): Promise<boolean> => {
     const roomId = chatStore.activeRoomId;
-    if (!roomId || !gifUrl) return;
-
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) return;
-
-    const w = info?.w ?? 300;
-    const h = info?.h ?? 300;
-
-    // Fetch the GIF as blob (before Dexie insert — we need the file)
-    const response = await fetch(gifUrl);
-    if (!response.ok) {
-      console.error("Failed to fetch GIF:", response.status);
-      return;
-    }
-    const blob = await response.blob();
-    const file = new File([blob], "animation.gif", { type: "image/gif" });
-    const localBlobUrl = URL.createObjectURL(file);
-
-    // Dexie-first path
-    if (isChatDbReady()) {
-      try {
-        const dbKit = getChatDb();
-        const localMsg = await dbKit.messages.createLocal({
-          roomId,
-          senderId: authStore.address ?? "",
-          content: info?.title || "GIF",
-          type: MessageType.image,
-          fileInfo: {
-            name: file.name,
-            type: file.type,
-            size: file.size,
-            url: localBlobUrl,
-            w,
-            h,
-          },
-          localBlobUrl,
-          uploadProgress: 0,
-        });
-
-        // Async upload pipeline (with per-phase timeouts)
-        (async () => {
-          try {
-            const gifMime = resolveMime(file);
-            const roomCrypto = await getSendCrypto(roomId);
-
-            let fileToUpload: Blob = file;
-            let secrets: Record<string, unknown> | undefined;
-
-            if (roomCrypto?.canBeEncrypt()) {
-              const encrypted = await withTimeout(
-                roomCrypto.encryptFile(file),
-                ENCRYPT_TIMEOUT_MS,
-                "GIF encrypt",
-              );
-              secrets = encrypted.secrets;
-              fileToUpload = encrypted.file;
-            }
-
-            const onProgress = makeThrottledProgress((percent) => {
-              dbKit.messages.updateUploadProgress(localMsg.clientId, percent);
-            });
-            const gifUpload = new AbortController();
-            const url = await withTimeout(
-              matrixService.uploadContent(fileToUpload, onProgress, gifUpload.signal),
-              UPLOAD_TIMEOUT_MS,
-              "GIF upload",
-            ).catch((e: unknown) => {
-              // The timeout does not stop the upload: abort it, or it keeps
-              // sending and writing progress after the message failed.
-              gifUpload.abort();
-              throw e;
-            });
-
-            const content: Record<string, unknown> = {
-              body: info?.title || "GIF",
-              msgtype: "m.image",
-              url,
-              info: {
-                w,
-                h,
-                mimetype: gifMime,
-                size: file.size,
-                ...(secrets ? { secrets } : {}),
-              },
-            };
-
-            const serverEventId = await withTimeout(
-              matrixService.sendEncryptedText(roomId, content, localMsg.clientId),
-              SEND_EVENT_TIMEOUT_MS,
-              "GIF send event",
-            );
-
-            const serverFileInfo: FileInfo = {
-              name: file.name,
-              type: gifMime,
-              size: file.size,
-              url,
-              w,
-              h,
-              ...(secrets ? { secrets: secrets as FileInfo["secrets"] } : {}),
-            };
-            await dbKit.messages.confirmMediaSent(localMsg.clientId, serverEventId, serverFileInfo, roomId);
-
-            invalidateDownloadCache(localMsg.clientId);
-            setTimeout(() => URL.revokeObjectURL(localBlobUrl), 5000);
-          } catch (e) {
-            console.error("Failed to send GIF (Dexie path):", e);
-            const current = await dbKit.messages.getByClientId(localMsg.clientId);
-            if (current && current.status !== "synced") {
-              await dbKit.db.messages.where("clientId").equals(localMsg.clientId).modify({
-                status: "failed" as import("@/shared/lib/local-db/schema").LocalMessageStatus,
-                uploadProgress: undefined,
-                sendError: describeSendError(e),
-              });
-            }
-          }
-        })();
-
-        return;
-      } catch (e) {
-        console.warn("[use-messages] Dexie sendGif failed, falling back to legacy:", e);
-      }
-    }
-
-    // Legacy path
-    sendGifLegacy(file, roomId, localBlobUrl, w, h, info, matrixService);
-  };
-
-  /** Legacy sendGif — fallback when Dexie is not ready */
-  const sendGifLegacy = async (
-    file: File,
-    roomId: string,
-    localBlobUrl: string,
-    w: number,
-    h: number,
-    info: { w?: number; h?: number; title?: string } | undefined,
-    matrixService: ReturnType<typeof getMatrixClientService>,
-  ) => {
-    const tempId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-    const message: Message = {
-      id: tempId,
-      roomId,
-      senderId: authStore.address ?? "",
-      content: info?.title || "GIF",
-      timestamp: Date.now(),
-      status: MessageStatus.sending,
-      type: MessageType.image,
-      fileInfo: {
-        name: file.name,
-        type: file.type,
-        size: file.size,
-        url: localBlobUrl,
-        w,
-        h,
-      },
-    };
-    chatStore.addMessage(roomId, message);
-
+    if (!roomId || !url) return false;
+    let image: File;
     try {
-      const roomCrypto = await getSendCrypto(roomId);
-
-      let fileToUpload: Blob = file;
-      let secrets: Record<string, unknown> | undefined;
-
-      if (roomCrypto?.canBeEncrypt()) {
-        const encrypted = await roomCrypto.encryptFile(file);
-        secrets = encrypted.secrets;
-        fileToUpload = encrypted.file;
-      }
-
-      const url = await matrixService.uploadContent(fileToUpload);
-
-      const content: Record<string, unknown> = {
-        body: info?.title || "GIF",
-        msgtype: "m.image",
-        url,
-        info: {
-          w,
-          h,
-          mimetype: file.type,
-          size: file.size,
-          ...(secrets ? { secrets } : {}),
-        },
-      };
-
-      const serverEventId = await matrixService.sendEncryptedText(roomId, content);
-      if (serverEventId) {
-        chatStore.updateMessageIdAndStatus(roomId, tempId, serverEventId, MessageStatus.sent);
-      } else {
-        chatStore.updateMessageStatus(roomId, tempId, MessageStatus.sent);
-      }
-    } catch (e) {
-      console.error("Failed to send GIF:", e);
-      chatStore.updateMessageStatus(roomId, tempId, MessageStatus.failed);
+      image = await withTimeout(fetch(url).then(async (response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return new File([await response.blob()], file.name, { type: file.type });
+      }), REMOTE_IMAGE_TIMEOUT_MS, "Picture download");
+    } catch (cause) {
+      console.error("[sendRemoteImage] Could not fetch the picture:", cause);
+      reportSendError(new SendError("uploadFailed", "Could not fetch the picture", { fileName: file.name, kind: "image", cause }));
+      return false;
     }
+    return sendImage(image, { ...options, roomId });
   };
 
-  /** Retry the persisted send. Only legacy uploads depend on a live blob URL. */
+  /** Send a GIF from the picker (an m.image event). */
+  const sendGif = (gifUrl: string, info?: { w?: number; h?: number; title?: string }): Promise<boolean> =>
+    sendRemoteImage(gifUrl, { name: "animation.gif", type: "image/gif" }, {
+      body: info?.title || "GIF",
+      dimensions: { w: info?.w ?? 300, h: info?.h ?? 300 },
+    });
+
+  /** Retry the persisted send: the original attachment, voice metadata and
+   *  transaction ID. The server may have the event already, only its answer
+   *  was lost. */
   const retryMediaUpload = async (message: Message) => {
     if (message.status !== MessageStatus.failed || !message.fileInfo) return;
     // nginx 413 / M_TOO_LARGE — retrying the same bytes cannot succeed.
     if (isFileTooLargeError(message.sendError)) return;
 
-    const roomId = message.roomId;
-    if (!isChatDbReady()) return;
-
-    const dbKit = getChatDb();
-
-    // Find the local message by clientId (_key is the stable clientId)
-    const mKey = (message as Message & { _key?: string })._key;
-    if (!mKey) return;
-
-    const localMsg = await dbKit.messages.getByClientId(mKey);
+    // `_key` is the stable clientId.
+    if (!message._key || !isChatDbReady()) return;
+    const { db, messages, syncEngine } = getChatDb();
+    const localMsg = await messages.getByClientId(message._key);
     if (!localMsg || localMsg.eventId || localMsg.status !== "failed") return;
 
-    // Keep the original attachment, voice metadata and txnId. The SDK may
-    // already have uploaded the bytes before losing the response to the PUT.
-    const queued = await dbKit.db.pendingOps.where("clientId").equals(mKey)
-      .filter(op => op.type === "send_file" && op.roomId === roomId).first();
-    if (queued) {
-      if (queued.status === "failed") await dbKit.syncEngine.retryOperation(queued.id!);
-      return;
-    }
-
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) return;
-
-    // Try to recover the blob from the still-alive blob URL
-    const blobUrl = localMsg.localBlobUrl || localMsg.fileInfo?.url;
-    if (!blobUrl) return;
-
-    let file: File;
-    try {
-      const resp = await fetch(blobUrl);
-      if (!resp.ok) throw new Error("Blob URL expired");
-      const blob = await resp.blob();
-      file = new File([blob], localMsg.fileInfo?.name || "file", {
-        type: localMsg.fileInfo?.type || "application/octet-stream",
-      });
-    } catch {
-      console.error("[retry] Blob URL no longer valid — user must re-send the file");
-      return;
-    }
-
-    // Reset status to pending with progress
-    await dbKit.db.messages.update(localMsg.localId!, {
-      status: "pending" as import("@/shared/lib/local-db/schema").LocalMessageStatus,
-      uploadProgress: 0,
-    });
-    // WEE-64: mirror the reset onto the chat-list preview (still-last guard
-    // inside the repository) so the sidebar shows "отправляется" during retry.
-    await dbKit.rooms.syncLastMessageLocalStatus(roomId, localMsg.timestamp, "pending");
-
-    // Re-run upload pipeline (with abort support)
-    const controller = registerUploadAbort(localMsg.clientId);
-    const { signal } = controller;
-
-    try {
-      const checkAbort = () => {
-        if (signal.aborted) throw new DOMException("Upload cancelled", "AbortError");
-      };
-
-      // Phase 1: Encrypt
-      checkAbort();
-      await dbKit.db.messages.where("clientId").equals(localMsg.clientId)
-        .modify({ uploadPhase: "encrypting" });
-
-      const roomCrypto = await getSendCrypto(roomId);
-      let fileToUpload: Blob = file;
-      let secrets: Record<string, unknown> | undefined;
-
-      if (roomCrypto?.canBeEncrypt()) {
-        const encrypted = await withTimeout(
-          roomCrypto.encryptFile(file),
-          ENCRYPT_TIMEOUT_MS,
-          "Media retry encrypt",
-        );
-        secrets = encrypted.secrets;
-        fileToUpload = encrypted.file;
-      }
-
-      // Phase 2: Upload
-      checkAbort();
-      await dbKit.db.messages.where("clientId").equals(localMsg.clientId)
-        .modify({ uploadPhase: "uploading" });
-
-      const onProgress = makeThrottledProgress((percent) => {
-        dbKit.messages.updateUploadProgress(localMsg.clientId, percent);
-      });
-      const url = await withTimeout(
-        matrixService.uploadContent(fileToUpload, onProgress, signal),
-        UPLOAD_TIMEOUT_MS,
-        "Media retry upload",
-      );
-
-      // Phase 3: Send event
-      checkAbort();
-      await dbKit.db.messages.where("clientId").equals(localMsg.clientId)
-        .modify({ uploadPhase: "sending_event", uploadProgress: 100 });
-
-      // Build event content based on message type
-      const fi = localMsg.fileInfo!;
-      let content: Record<string, unknown>;
-
-      if (localMsg.type === "image") {
-        content = {
-          body: fi.caption || "Image",
-          msgtype: "m.image",
-          url,
-          info: {
-            w: fi.w, h: fi.h, mimetype: fi.type, size: fi.size,
-            ...(secrets ? { secrets } : {}),
-            ...(fi.caption ? { caption: fi.caption } : {}),
-            ...(fi.captionAbove != null ? { captionAbove: fi.captionAbove } : {}),
-          },
-        };
-      } else if (localMsg.type === "audio") {
-        const intWaveform = fi.waveform?.map((v: number) => Math.round(v * 1024));
-        content = {
-          body: "Audio",
-          msgtype: "m.audio",
-          url,
-          info: {
-            mimetype: fi.type, size: Math.round(fi.size),
-            duration: typeof fi.duration === "number" && Number.isFinite(fi.duration) && fi.duration > 0
-              ? Math.round(fi.duration * 1000)
-              : undefined,
-            waveform: intWaveform,
-            ...(secrets ? { secrets } : {}),
-          },
-        };
-      } else if (localMsg.type === "videoCircle") {
-        content = {
-          body: "Video message",
-          msgtype: "m.video",
-          url,
-          info: {
-            mimetype: fi.type, size: Math.round(fi.size), w: 480, h: 480,
-            duration: fi.duration ? Math.round(fi.duration * 1000) : undefined,
-            videoNote: true,
-            [MSC3245_VIDEO_NOTE_KEY]: true,
-            ...(secrets ? { secrets } : {}),
-          },
-        };
-      } else {
-        // Generic file (m.file)
-        const fileBody: Record<string, unknown> = {
-          name: fi.name, type: fi.type, size: fi.size, url,
-        };
-        if (secrets) fileBody.secrets = secrets;
-        content = { body: JSON.stringify(fileBody), msgtype: "m.file" };
-      }
-
-      const serverEventId = await withTimeout(
-        matrixService.sendEncryptedText(roomId, content, localMsg.clientId),
-        SEND_EVENT_TIMEOUT_MS,
-        "Media retry send event",
-      );
-      await dbKit.messages.confirmMediaSent(localMsg.clientId, serverEventId, {
-        ...fi,
-        url,
-        secrets: secrets as FileInfo["secrets"],
-      }, roomId);
-
-      invalidateDownloadCache(localMsg.clientId);
-      const blobToRevoke = localMsg.localBlobUrl;
-      if (blobToRevoke) setTimeout(() => URL.revokeObjectURL(blobToRevoke), 5000);
-    } catch (e) {
-      if (signal.aborted) {
-        const blobUrl = localMsg.localBlobUrl || localMsg.fileInfo?.url;
-        await handleUploadCancelled(dbKit, localMsg.clientId, blobUrl);
-      } else {
-        console.error("[retry] Upload failed again:", e);
-        const current = await dbKit.messages.getByClientId(localMsg.clientId);
-        if (current && current.status !== "synced") {
-          await dbKit.db.messages.where("clientId").equals(localMsg.clientId).modify({
-            status: "failed" as LocalMessageStatus,
-            uploadProgress: undefined,
-            uploadPhase: undefined,
-            sendError: describeSendError(e),
-          });
-          // WEE-64: the media retry pipeline bypasses SyncEngine, so mirror the
-          // failed badge onto the chat-list preview (still-last guard in the repo).
-          await dbKit.rooms.syncLastMessageLocalStatus(roomId, localMsg.timestamp, "failed");
-        }
-      }
-    } finally {
-      unregisterUploadAbort(localMsg.clientId);
-    }
+    const queued = await db.pendingOps.where("clientId").equals(message._key)
+      .filter(op => op.type === "send_file" && op.roomId === message.roomId).first();
+    if (queued?.status === "failed") await syncEngine.retryOperation(queued.id!);
+    // A GIF that failed in an older build: it was never in the outbox, and its
+    // bytes were gone with the next start of the app.
+    else if (!queued) useToast().toast(tRaw("errors.send.attachmentMissing"), "error");
   };
 
   /** Retry by stable local identity. The queue checks the current DB state atomically. */
@@ -2116,10 +1726,6 @@ export function useMessages() {
     // Can only cancel pending or failed uploads
     if (localMsg.status !== "pending" && localMsg.status !== "failed") return;
 
-    // Two abort paths coexist while sendVideoCircle / sendGif still use
-    // the in-component IIFE + upload-abort-registry. sendFile/Image/Audio
-    // route through SyncEngine — abort signal lives there.
-    abortUpload(mKey);
     await dbKit.syncEngine.cancelMediaUpload(mKey);
 
     // Race guard: if Phase 3 (sendEncryptedText) resolved between the
@@ -2153,6 +1759,7 @@ export function useMessages() {
     sendImage,
     sendMessage,
     sendPoll,
+    sendRemoteImage,
     sendReply,
     sendVideoCircle,
     sendTransferMessage,

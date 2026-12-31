@@ -62,7 +62,7 @@ const chatStore = useChatStore();
 const themeStore = useThemeStore();
 const { t } = useI18n();
 const { toast } = useToast();
-const { sendMessage, sendFile, sendImage, sendAudio, sendVideoCircle, sendReply, sendForward, forwardMessages, editMessage, setTyping, sendPoll, sendGif } = useMessages();
+const { sendMessage, sendFile, sendImage, sendAudio, sendVideoCircle, sendReply, sendForward, forwardMessages, editMessage, setTyping, sendPoll, sendGif, sendRemoteImage } = useMessages();
 const mediaUpload = useMediaUpload();
 
 /** Drop oversized picks before preview/send — homeserver rejects above 25 MB. */
@@ -1021,13 +1021,7 @@ const handleGifSelect = async (gif: { gifUrl: string; width: number; height: num
 };
 
 const handleKitchenSelect = async (imageUrl: string) => {
-  try {
-    const response = await fetch(imageUrl);
-    if (!response.ok) return;
-    const blob = await response.blob();
-    const file = new File([blob], "emoji-kitchen.png", { type: blob.type || "image/png" });
-    await sendImage(file);
-  } catch (e) { console.error("Failed to send kitchen emoji:", e); }
+  await sendRemoteImage(imageUrl, { name: "emoji-kitchen.png", type: "image/png" });
 };
 </script>
 

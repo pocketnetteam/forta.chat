@@ -12,6 +12,7 @@ import {
 } from "@/shared/lib/local-db/__tests__/sync-engine-test-helpers";
 
 let h: OutboundHarness;
+const server = vi.hoisted(() => ({ isReachable: true }));
 
 vi.mock("@/shared/lib/local-db", () => ({
   isChatDbReady: () => true,
@@ -20,7 +21,7 @@ vi.mock("@/shared/lib/local-db", () => ({
 
 vi.mock("@/entities/matrix", () => ({
   getMatrixClientService: vi.fn(() => ({
-    isReady: () => true,
+    isReady: () => server.isReachable,
     uploadContent: vi.fn(),
     sendEncryptedText: vi.fn(),
     setTyping: vi.fn(),
@@ -98,6 +99,7 @@ const counts = async () => [
 describe("outgoing attachments are saved whole or not at all", () => {
   beforeEach(async () => {
     setActivePinia(createPinia());
+    server.isReachable = true;
     h = createOutboundHarness({ cryptoPreset: "publicPlaintext" });
     await h.db.open();
     await seedRoom(h.db);
@@ -111,6 +113,7 @@ describe("outgoing attachments are saved whole or not at all", () => {
 
   const sends: [string, () => Promise<boolean>][] = [
     ["file", () => useMessages().sendFile(file("a.pdf", "application/pdf"))],
+    ["photo", () => useMessages().sendImage(file("p.gif", "image/gif"), { dimensions: { w: 1, h: 1 } })],
     ["video circle", () => useMessages().sendVideoCircle(file("c.mp4", "video/mp4"), { duration: 1 })],
   ];
 
@@ -120,6 +123,12 @@ describe("outgoing attachments are saved whole or not at all", () => {
     const [job] = await h.db.pendingOps.toArray();
     const [bubble] = await h.db.messages.toArray();
     expect(job.clientId).toBe(bubble.clientId);
+  });
+
+  it.each(sends)("%s: waits in the outbox while the chat server is not reachable", async (_name, send) => {
+    server.isReachable = false;
+    expect(await send()).toBe(true);
+    expect(await counts()).toEqual([1, 1, 1]);
   });
 
   it.each(sends)("%s: nothing is left behind when the job cannot be saved", async (_name, send) => {
