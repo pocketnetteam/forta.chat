@@ -185,6 +185,12 @@ function send<T>(
   });
 }
 
+/** Requests the worker has not answered yet. It serves them in order, so this
+ *  is what a newly opened chat has to wait behind. */
+export function pendingCryptoRequests(): number {
+  return pending.size;
+}
+
 /** Matches the bridge's own infrastructure failures ("Worker error: ...",
  *  "Worker terminated") as opposed to application errors forwarded from the
  *  worker (e.g. a deterministic decrypt failure). The prefix and this

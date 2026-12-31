@@ -1,3 +1,4 @@
+import { openShown, openStep } from "@/shared/lib/open-trace";
 import { getPerfCounts, perfMark } from "@/shared/lib/perf-markers";
 
 /** Counters worth reporting per room open: Dexie write transactions started
@@ -33,9 +34,10 @@ export interface RoomOpenTrace {
  * 2026-09-28-chat-open-local-first, stage 0). Emits `performance` marks
  * `room-open:<step>` for the Performance panel and a single
  * `[room-open] …` console line with the step offsets and how many Dexie
- * writes / scrollbacks ran between the open and the reveal.
+ * writes / scrollbacks ran between the open and the reveal. The steps also
+ * go into the "[open]" lines, which every build writes (shared/lib/open-trace).
  */
-export function createRoomOpenTrace(roomId: string): RoomOpenTrace {
+export function createRoomOpenTrace(roomId: string, countMessages: () => number = () => 0): RoomOpenTrace {
   const startedAt = performance.now();
   const countsAtStart = new Map(TRACED_COUNTERS.map((c) => [c, getPerfCounts().get(c) ?? 0]));
   const steps: string[] = [];
@@ -46,6 +48,7 @@ export function createRoomOpenTrace(roomId: string): RoomOpenTrace {
   const mark = (step: string, detail?: string | number): void => {
     if (settled) return;
     perfMark(`room-open:${step}`);
+    openStep(roomId, step, detail);
     const offset = Math.round(performance.now() - startedAt);
     steps.push(detail === undefined ? `${step}@${offset}` : `${step}=${detail}@${offset}`);
   };
@@ -54,6 +57,7 @@ export function createRoomOpenTrace(roomId: string): RoomOpenTrace {
     if (settled) return;
     mark("settled");
     settled = true;
+    openShown(roomId, countMessages);
     if (!isTraceLogEnabled()) return;
     const counts = (): string => TRACED_COUNTERS.map(
       (c) => `${c}=${(getPerfCounts().get(c) ?? 0) - (countsAtStart.get(c) ?? 0)}`,
