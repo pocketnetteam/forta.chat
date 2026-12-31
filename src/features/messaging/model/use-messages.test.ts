@@ -142,34 +142,6 @@ describe("useMessages", () => {
     });
   });
 
-  // ─── sendTransferMessage ──────────────────────────────────────
-
-  describe("sendTransferMessage", () => {
-    const TXID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-
-    it("sends a plain Bastyon stx link, not a JSON body with unverifiable amount/parties", async () => {
-      await messaging.sendTransferMessage(TXID);
-
-      expect(mockSendText).toHaveBeenCalled();
-      const body = (mockSendText.mock.calls[0] as any[])[1] as string;
-      expect(body).toBe(`bastyon://i?stx=${TXID}`);
-      expect(body).not.toContain("_transfer");
-
-      // Shown like any message with a transaction link (TransactionLinkCard).
-      const msgs = chatStore.messages["!room:server"];
-      expect(msgs).toHaveLength(1);
-      expect(msgs[0].type).toBe(MessageType.text);
-      expect(msgs[0].transferInfo).toBeUndefined();
-    });
-
-    it("puts the sender's note before the link", async () => {
-      await messaging.sendTransferMessage(TXID, "  Payment for lunch ");
-
-      const body = (mockSendText.mock.calls[0] as any[])[1] as string;
-      expect(body).toBe(`Payment for lunch\nbastyon://i?stx=${TXID}`);
-    });
-  });
-
   // ─── sendPoll ─────────────────────────────────────────────────
 
   describe("sendPoll", () => {

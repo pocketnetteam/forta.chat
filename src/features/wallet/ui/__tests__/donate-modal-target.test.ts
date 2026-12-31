@@ -1,16 +1,17 @@
 // @vitest-environment happy-dom
 /** The PKOIN dialog belongs to the person it was opened for. Its props follow the
- *  open chat, and a tapped notification can open another chat behind it. */
+ *  open chat, and a tapped notification can open another chat behind it. What
+ *  becomes of the payment itself: donate-modal-payments.test.ts. */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { flushPromises, mount, type VueWrapper } from "@vue/test-utils";
 import { computed, defineComponent, h, ref } from "vue";
 
-const TX = "ab".repeat(32);
-const { sendTransfer, sendTransferMessage, toast } = vi.hoisted(() => ({
-  sendTransfer: vi.fn<(to: string, amount: number, fee: string, note?: string) => Promise<string>>(),
-  sendTransferMessage: vi.fn<(txId: string, note?: string, roomId?: string) => Promise<boolean>>(),
+type Sent = TransferRequest & { state: "sent"; announced: boolean };
+const { sendTransfer, toast } = vi.hoisted(() => ({
+  sendTransfer: vi.fn<(request: TransferRequest) => Promise<Sent>>(),
   toast: vi.fn(),
 }));
+const sent = (request: TransferRequest, announced = true): Sent => ({ ...request, state: "sent", announced });
 const activeRoomId = ref<string | null>("!anna");
 
 vi.mock("@/shared/lib/i18n", () => ({ useI18n: () => ({ t: (key: string) => key, locale: { value: "en" } }) }));
@@ -18,8 +19,9 @@ vi.mock("@/shared/lib/use-toast", () => ({ useToast: () => ({ toast }) }));
 vi.mock("@/entities/chat", () => ({
   useChatStore: () => ({ get activeRoomId() { return activeRoomId.value; } }),
 }));
-vi.mock("@/entities/auth", () => ({ useAuthStore: () => ({ address: "PMe" }) }));
-vi.mock("@/features/messaging/model/use-messages", () => ({ useMessages: () => ({ sendTransferMessage }) }));
+vi.mock("../../model/payments-store", () => ({
+  usePaymentsStore: () => ({ unanswered: [], openPaymentTo: () => undefined, byId: () => undefined }),
+}));
 vi.mock("../../model/use-wallet", () => ({
   useWallet: () => ({ estimateFees: vi.fn(async () => 0.001), sendTransfer }),
 }));
@@ -31,6 +33,7 @@ vi.mock("@/shared/ui/modal/Modal.vue", () => ({
   default: { name: "ModalStub", props: ["show"], emits: ["close"], template: "<div v-if='show'><slot /></div>" },
 }));
 
+import type { TransferRequest } from "../../model/use-wallet";
 import DonateModal from "../DonateModal.vue";
 
 const PEOPLE: Record<string, { address: string; name: string }> = {
@@ -71,11 +74,14 @@ async function prepare(w: VueWrapper, amount: string, note?: string): Promise<vo
 }
 
 /** A broadcast the test answers by hand. */
-function heldBroadcast(): { done: (txId: string) => void; fail: (e: Error) => void } {
-  let done!: (txId: string) => void;
+function heldBroadcast(): { done: () => void; fail: (e: Error) => void } {
+  let done!: () => void;
   let fail!: (e: Error) => void;
-  sendTransfer.mockImplementationOnce(() => new Promise<string>((resolve, reject) => { done = resolve; fail = reject; }));
-  return { done: txId => done(txId), fail: e => fail(e) };
+  sendTransfer.mockImplementationOnce((request) => new Promise<Sent>((resolve, reject) => {
+    done = () => resolve(sent(request));
+    fail = reject;
+  }));
+  return { done: () => done(), fail: e => fail(e) };
 }
 
 describe("DonateModal: receiver and chat of a transfer", () => {
@@ -83,8 +89,7 @@ describe("DonateModal: receiver and chat of a transfer", () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
-    sendTransfer.mockResolvedValue(TX);
-    sendTransferMessage.mockResolvedValue(true);
+    sendTransfer.mockImplementation(async (request) => sent(request));
     people.value = PEOPLE;
     activeRoomId.value = "!anna";
     shown.value = false;
@@ -102,8 +107,9 @@ describe("DonateModal: receiver and chat of a transfer", () => {
     await sendButton(w)!.trigger("click");
     await flushPromises();
 
-    expect(sendTransfer.mock.calls).toEqual([["PAnna", 50, "exclude", "for lunch"]]);
-    expect(sendTransferMessage.mock.calls).toEqual([[TX, "for lunch", "!anna"]]);
+    expect(sendTransfer.mock.calls).toEqual([[{
+      receiver: "PAnna", receiverName: "Anna", amount: 50, feeDirection: "exclude", roomId: "!anna", note: "for lunch",
+    }]]);
   });
 
   it("posts the message in the receiver's chat when another one opens during the broadcast", async () => {
@@ -112,10 +118,10 @@ describe("DonateModal: receiver and chat of a transfer", () => {
     await sendButton(w)!.trigger("click");
     activeRoomId.value = "!boss";
     await flushPromises();
-    broadcast.done(TX);
+    broadcast.done();
     await flushPromises();
 
-    expect(sendTransferMessage.mock.calls).toEqual([[TX, undefined, "!anna"]]);
+    expect(sendTransfer.mock.calls[0][0].roomId).toBe("!anna");
     // Nothing of it is to be seen in the chat that is open now.
     expect(toast.mock.calls).toEqual([["wallet.sent", "success", expect.any(Number)]]);
   });
@@ -124,7 +130,7 @@ describe("DonateModal: receiver and chat of a transfer", () => {
     await prepare(w, "50");
     await sendButton(w)!.trigger("click");
     await flushPromises();
-    expect(sendTransferMessage).toHaveBeenCalledTimes(1);
+    expect(sendTransfer).toHaveBeenCalledTimes(1);
     expect(toast).not.toHaveBeenCalled();
   });
 
@@ -139,22 +145,19 @@ describe("DonateModal: receiver and chat of a transfer", () => {
     await sendButton(boost)!.trigger("click");
     await flushPromises();
 
-    expect(sendTransferMessage).not.toHaveBeenCalled();
+    expect(sendTransfer.mock.calls[0][0]).toMatchObject({ receiver: "PAuthor", roomId: null, note: undefined });
     expect(toast.mock.calls).toEqual([["wallet.sent", "success", expect.any(Number)]]);
     expect(boost.emitted("close")).toHaveLength(1);
   });
 
-  it.each([
-    ["is not saved", () => sendTransferMessage.mockResolvedValueOnce(false)],
-    ["throws", () => sendTransferMessage.mockRejectedValueOnce(new Error("db closed"))],
-  ])("does not offer the transfer again when its message %s", async (_name, breakMessage) => {
-    breakMessage();
+  it("does not offer the transfer again when its message could not be saved", async () => {
+    sendTransfer.mockImplementationOnce(async (request) => sent(request, false));
     await prepare(w, "50");
     await sendButton(w)!.trigger("click");
     await flushPromises();
 
     expect(shown.value).toBe(false);
-    expect(toast).toHaveBeenCalledWith("wallet.sentWithoutMessage", "error", expect.any(Number));
+    expect(toast).toHaveBeenCalledWith("wallet.sentWithoutMessage", "info", expect.any(Number));
     await openDialog(w);
     expect(button(w, /^wallet\.retry/)).toBeUndefined();
     expect(sendTransfer).toHaveBeenCalledTimes(1);
@@ -165,12 +168,12 @@ describe("DonateModal: receiver and chat of a transfer", () => {
     await prepare(w, "50");
     await sendButton(w)!.trigger("click");
     await flushPromises();
-    expect(sendTransferMessage).not.toHaveBeenCalled();
+    expect(shown.value).toBe(true);
 
     await button(w, /^wallet\.retry/)!.trigger("click");
     await flushPromises();
     expect(sendTransfer).toHaveBeenCalledTimes(2);
-    expect(sendTransferMessage).toHaveBeenCalledTimes(1);
+    expect(shown.value).toBe(false);
   });
 
   it("cannot start a second transfer by closing and opening it during the broadcast", async () => {
@@ -185,12 +188,11 @@ describe("DonateModal: receiver and chat of a transfer", () => {
     await openDialog(w);
     expect(w.text()).toContain("Anna");
     expect(sendButton(w)!.attributes("disabled")).toBeDefined();
-    broadcast.done(TX);
+    broadcast.done();
     await flushPromises();
 
     expect(shown.value).toBe(false);
     expect(sendTransfer).toHaveBeenCalledTimes(1);
-    expect(sendTransferMessage.mock.calls).toEqual([[TX, "for lunch", "!anna"]]);
     await openDialog(w);
     expect(w.text()).toContain("Boss");
   });
@@ -231,6 +233,6 @@ describe("DonateModal: receiver and chat of a transfer", () => {
     await prepare(w, "5");
     await sendButton(w)!.trigger("click");
     await flushPromises();
-    expect(sendTransfer.mock.calls[0][0]).toBe("PAnna");
+    expect(sendTransfer.mock.calls[0][0].receiver).toBe("PAnna");
   });
 });

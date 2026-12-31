@@ -94,18 +94,6 @@ describe("use-messages legacy path guards plaintext fallback", () => {
     expect(section).toContain("sendForward(");
     expect(section).not.toMatch(/matrixService\.send/);
   });
-
-  it("sendTransferMessage goes through the guarded sendMessage path", () => {
-    const source = getUseMessagesSource();
-    // A transfer is a plain stx-link message now: it must reuse sendMessage
-    // (whose legacy path refuses plaintext) rather than a send of its own.
-    const fnIdx = source.indexOf("const sendTransferMessage = async");
-    expect(fnIdx).toBeGreaterThan(-1);
-    const end = source.indexOf("const sendPoll =", fnIdx);
-    const section = source.slice(fnIdx, end > -1 ? end : fnIdx + 4000);
-    expect(section).toContain("sendMessage(");
-    expect(section).not.toMatch(/matrixService\.sendText/);
-  });
 });
 
 describe("shared error tag ensures consistent log grep", () => {
@@ -124,7 +112,7 @@ describe("shared error tag ensures consistent log grep", () => {
   it("every use-messages throw uses the shared tag", () => {
     const source = getUseMessagesSource();
     const throws = source.match(/throw new Error\(`\$\{ENCRYPTION_REQUIRED_NO_KEYS\}/g) ?? [];
-    // sendMessage legacy (also carries transfers), drainOfflineQueue, sendReply legacy,
+    // sendMessage legacy, drainOfflineQueue, sendReply legacy,
     // sendForward legacy (also carries bulk forwards), editMessage legacy — 5 sites.
     expect(throws.length).toBe(5);
   });

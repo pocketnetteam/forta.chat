@@ -33,11 +33,10 @@ vi.mock("../../model/wallet-store", () => ({
   formatPkoin: (n: number) => n.toFixed(2),
 }));
 
-vi.mock("@/entities/chat", () => ({ useChatStore: () => ({}) }));
-vi.mock("@/entities/auth", () => ({ useAuthStore: () => ({ address: "PSender" }) }));
-vi.mock("@/features/messaging/model/use-messages", () => ({
-  useMessages: () => ({ sendTransferMessage: vi.fn() }),
+vi.mock("../../model/payments-store", () => ({
+  usePaymentsStore: () => ({ unanswered: [], openPaymentTo: () => undefined, byId: () => undefined }),
 }));
+vi.mock("@/entities/chat", () => ({ useChatStore: () => ({}) }));
 
 // Modal stub: always render its default slot so we can inspect inner UI.
 vi.mock("@/shared/ui/modal/Modal.vue", () => ({

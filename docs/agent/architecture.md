@@ -94,6 +94,12 @@ Detail reference for [AGENTS.md](../../AGENTS.md). See also [local-first-archite
 ### Pinia stores
 - `useAuthStore()` (auth, sessions, Matrix init), `useChatStore()` (rooms, active room, metadata), `useUserStore()`, `useCallStore()` (WebRTC), `useChannelStore()`, `useThemeStore()`, `useLocaleStore()`, `useTorStore()`, `useMediaStore()`, local-ai and ai-chat stores
 
+### PKOIN payments (`src/features/wallet/`)
+- One confirmed intent to pay leads to at most one payment. `useWallet().sendTransfer` is the only place that pays somebody. It stores the signed transaction before it is broadcast, in a database of its own (`lib/payment-db.ts`, `forta-payments`): that is no cache and outlives a sign-out.
+- States: `unanswered` (nobody can tell: only the same bytes go out again, no new payment to this person, its coins are set aside), `sent`, and `released` (refused, or unknown to the nodes for an hour: a new transaction may replace it). All transactions signed for one payment spend the same `coin`, so the chain can take only one of them.
+- The broadcast goes through `callGatewayOnce()`. `Api.rpc` and `callPocketnetRpc()` repeat a call on other nodes and report only the last answer, so a refusal could hide that an earlier node has taken the payment.
+- The chat message about a payment has the ID of the payment as its `clientId` (`features/messaging/model/transfer-message.ts`), so there is only one. The signed transaction is never logged; log lines hold the start of the transaction ID, state and time.
+
 ### Calls (`src/features/video-calls/model/`)
 - `useCallService()` in `call-service.ts` is a facade over `call-outgoing`, `call-incoming`, `call-answer`, `call-media`; event wiring in `call-events`, timers in `call-timers`, the single exit in `finalize-call`.
 - One owner per call resource, keyed by `callId`: the JS exit (`finalizeCall`), the native exit (`CallTeardown`), the ringer (`IncomingRinger`), the Telecom slot, and the audio routing (`AudioRouter` owner, `AudioRouterOwnership`). A late action for another call is dropped, not applied.
