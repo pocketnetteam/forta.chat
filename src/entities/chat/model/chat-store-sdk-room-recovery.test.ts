@@ -290,21 +290,20 @@ describe("active room recovers once the SDK materializes it", () => {
     store.setActiveRoom(null);
 
     sdkRoom = makeSdkRoom();
-    // Past the watcher's 4s head start plus a poll tick, so a watcher that
-    // ignored the room switch would have fired by now.
-    await new Promise((r) => setTimeout(r, 6_000));
+    // Several polls: a watcher that ignored the room switch would have fired by now.
+    await new Promise((r) => setTimeout(r, 500));
 
     expect(pcrypto.addRoom).not.toHaveBeenCalled();
-  }, 20_000);
+  });
 
   it("does not start a watcher when the room is already in the SDK", async () => {
     await waitFor(() => store.sortedRooms.length === 1);
     sdkRoom = makeSdkRoom();
 
     store.setActiveRoom(ROOM_ID);
-    await new Promise((r) => setTimeout(r, 6_000));
+    await new Promise((r) => setTimeout(r, 500));
 
     // The normal open path owns this case; the watcher must stay out of it.
     expect(pcrypto.addRoom).not.toHaveBeenCalled();
-  }, 20_000);
+  });
 });

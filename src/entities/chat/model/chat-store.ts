@@ -4166,18 +4166,51 @@ export const useChatStore = defineStore(NAMESPACE, () => {
    *  room switch invalidates the previous watcher instead of leaving it to
    *  poll for a room the user has already navigated away from. */
   let _sdkRoomRecoveryGen = 0;
-  /** Poll cadence while waiting for the SDK to materialize the active room. */
-  const SDK_ROOM_RECOVERY_POLL_MS = 1_000;
-  /** Head start given to the open path before the watcher takes over.
-   *  `loadRoomMessages({ waitForSdk: true })` parks ~3s for the same room, so
-   *  a room that arrives that quickly needs no recovery at all. Overlap is
-   *  harmless either way — loads of the same room are coalesced — this just
-   *  keeps the watcher out of the case the open path already covers. */
-  const SDK_ROOM_RECOVERY_INITIAL_DELAY_MS = 4_000;
+  /** An opened chat is often not in the SDK yet: the list comes from Dexie
+   *  seconds before the SDK has read its saved copy of a large account. Such a
+   *  chat is late, not gone, so its room is looked for often (a Map lookup). */
+  const SDK_ROOM_POLL_MS = 100;
   /** Upper bound on the watch. Past this the room is not "late", it is absent
    *  (left elsewhere, or sync is down), and a user-visible error beats an
    *  invisible poll running for the rest of the session. */
-  const SDK_ROOM_RECOVERY_BUDGET_MS = 60_000;
+  const SDK_ROOM_BUDGET_MS = 60_000;
+  /** `loadRoomMessages({ waitForSdk: true })` gives up earlier. */
+  const SDK_ROOM_LOAD_WAIT_MS = 3_000;
+
+  const hasSdkRoom = (roomId: string): boolean => {
+    try {
+      return !!getMatrixClientService().getRoom(roomId);
+    } catch {
+      // Matrix service not constructed yet — treat as "not there", retry.
+      return false;
+    }
+  };
+
+  const pollForSdkRoom = async (roomId: string): Promise<boolean> => {
+    const visit = roomVisitGeneration;
+    const deadline = Date.now() + SDK_ROOM_BUDGET_MS;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, SDK_ROOM_POLL_MS));
+      if (roomVisitGeneration !== visit) return false;
+      if (hasSdkRoom(roomId)) return true;
+    }
+    return false;
+  };
+
+  let sdkRoomWait: { roomId: string; visit: number; found: Promise<boolean> } | null = null;
+
+  /** Everything in an opened chat that needs the SDK's room waits here, so that
+   *  it all starts the moment the room is there. Resolves to false when the
+   *  user left the chat or the room did not come. */
+  const waitForSdkRoom = (roomId: string): Promise<boolean> => {
+    if (hasSdkRoom(roomId)) return Promise.resolve(true);
+    if (sdkRoomWait?.roomId !== roomId || sdkRoomWait.visit !== roomVisitGeneration) {
+      sdkRoomWait = {
+        roomId, visit: roomVisitGeneration, found: openSpan(roomId, "room", pollForSdkRoom(roomId)),
+      };
+    }
+    return sdkRoomWait.found;
+  };
 
   const cancelSdkRoomRecovery = () => { _sdkRoomRecoveryGen++; };
 
@@ -4201,43 +4234,33 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     const gen = ++_sdkRoomRecoveryGen;
     const stale = () => gen !== _sdkRoomRecoveryGen || activeRoomId.value !== roomId;
 
-    const sdkRoom = (): unknown => {
-      try {
-        return getMatrixClientService().getRoom(roomId);
-      } catch {
-        // Matrix service not constructed yet — treat as "not there", retry.
-        return null;
-      }
-    };
-
     // Already materialized: the normal open path handles it.
-    if (sdkRoom()) return;
+    if (hasSdkRoom(roomId)) return;
 
     void (async () => {
-      const deadline = Date.now() + SDK_ROOM_RECOVERY_BUDGET_MS;
-      await new Promise((r) => setTimeout(r, SDK_ROOM_RECOVERY_INITIAL_DELAY_MS));
-      while (Date.now() < deadline) {
-        if (stale()) return;
-        if (!sdkRoom()) {
-          await new Promise((r) => setTimeout(r, SDK_ROOM_RECOVERY_POLL_MS));
-          continue;
-        }
-
-        console.info("[chat-store] sdk room materialized, replaying open path:", roomId);
-        try {
-          // Crypto first: messages parsed without it would be written to
-          // Dexie as "[encrypted]" and need a second decryption pass.
-          await ensureRoomCrypto(roomId);
-          if (stale()) return;
-          await loadRoomMessages(roomId);
-          if (stale()) return;
-          await checkPeerKeys(roomId);
-        } catch (e) {
-          console.warn("[chat-store] sdk room recovery failed for", roomId, e);
-        }
+      const found = await waitForSdkRoom(roomId);
+      if (stale()) return;
+      if (!found) {
+        console.warn("[chat-store] sdk room never materialized within budget:", roomId);
         return;
       }
-      console.warn("[chat-store] sdk room never materialized within budget:", roomId);
+
+      console.info("[chat-store] sdk room materialized, replaying open path:", roomId);
+      try {
+        // Crypto first: messages parsed without it would be written to
+        // Dexie as "[encrypted]" and need a second decryption pass.
+        await ensureRoomCrypto(roomId);
+        if (stale()) return;
+        await checkPeerKeys(roomId);
+        if (stale()) return;
+        // As in any opening: what sync brought, and the server only if nothing
+        // is there. Older history comes from the prefetch, which waited too.
+        const count = await loadRoomMessages(roomId, { scrollback: false });
+        if (count || stale() || activeMessages.value.length > 0) return;
+        await loadRoomMessages(roomId);
+      } catch (e) {
+        console.warn("[chat-store] sdk room recovery failed for", roomId, e);
+      }
     })();
   };
 
@@ -6924,15 +6947,21 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     if (!roomId || firstPage.visit === visit) return;
     if (dexieWindowMeta.get(rows)?.roomId !== roomId || restoredSnapshots.has(rows)) return;
     const room = dexieRoomMap.get(roomId);
-    const matrixService = getMatrixClientService();
-    if (room?.membership !== "join" || !matrixService.getRoom(roomId)) return;
+    if (room?.membership !== "join") return;
     const gap = room.gapToken ?? undefined;
     const isMissingOnScreen = gap ? isHoleOnScreen(rows, room.gapBeforeTs) : rows.length < FIRST_PAGE_SIZE;
     if (!isMissingOnScreen) return;
-    const page = loadMessagesFirst(roomId, gap
-      ? openSpan(roomId, "hole", matrixService.fetchMessagesPage(roomId, gap, FIRST_PAGE_SIZE), (p) => p.chunk.length)
-      : requestOlderPage(roomId, FIRST_PAGE_SIZE, room, () => rows.find((m) => m.eventId?.startsWith("$"))));
-    firstPage = { visit, askedAt: Date.now(), gap, page };
+    const ask = async () => {
+      if (!(await waitForSdkRoom(roomId)) || !firstPage.page) return undefined;
+      firstPage.askedAt = Date.now();
+      if (!gap) {
+        return requestOlderPage(roomId, FIRST_PAGE_SIZE, room, () => rows.find((m) => m.eventId?.startsWith("$")));
+      }
+      const hole = getMatrixClientService().fetchMessagesPage(roomId, gap, FIRST_PAGE_SIZE);
+      return openSpan(roomId, "hole", hole, (p) => p.chunk.length);
+    };
+    const page = loadMessagesFirst(roomId, ask());
+    firstPage = { visit, askedAt: 0, gap, page };
     // Failed before anyone waited for it: it is asked for again.
     page.catch(() => { if (firstPage.page === page) firstPage.page = undefined; });
   });
@@ -7024,10 +7053,12 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       // When called from MessageList (user opened a room), SDK may still be
       // processing the sync — wait briefly. Background preloads should NOT wait.
       if (!matrixRoom && waitForSdk) {
-        for (let attempt = 0; attempt < 5 && !matrixRoom; attempt++) {
-          await new Promise(r => setTimeout(r, 600));
-          matrixRoom = matrixService.getRoom(roomId) as any;
-        }
+        await Promise.race([
+          waitForSdkRoom(roomId),
+          new Promise((r) => setTimeout(r, SDK_ROOM_LOAD_WAIT_MS)),
+        ]);
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        matrixRoom = matrixService.getRoom(roomId) as any;
       }
       if (!matrixRoom) {
         console.warn("[chat-store] loadRoomMessages: room not found:", roomId);
@@ -7335,10 +7366,11 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   const prefetchOlderHistory = async (roomId: string): Promise<boolean> => {
     try {
       const matrixService = getMatrixClientService();
+      // Opened before the SDK has read it: that says nothing about its history.
+      if (!(await waitForSdkRoom(roomId))) return false;
+      if (activeRoomId.value !== roomId) return false;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const matrixRoom = matrixService.getRoom(roomId) as any;
-      if (!matrixRoom) return false;
-      if (activeRoomId.value !== roomId) return false;
       const visit = roomVisitGeneration;
       const isAborted = () => roomVisitGeneration !== visit;
 
@@ -8812,6 +8844,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     rooms.value = [];
     roomsMap.clear();
     activeRoomId.value = null;
+    roomVisitGeneration++;
     messages.value = {};
     typing.value = {};
     replyingTo.value = null;
@@ -9028,6 +9061,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     checkHistoryContinuity,
     scheduleContinuityChecks,
     refreshOpenedRoom,
+    waitForSdkRoom,
     endRoomOpenQuiet,
     backfillRoom,
     backfillActiveRoomId,

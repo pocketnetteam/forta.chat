@@ -32,6 +32,8 @@ const reaction = (id: string, target: string, ts: number): Raw => ({
   type: "m.reaction", content: { "m.relates_to": { rel_type: "m.annotation", event_id: target, key: "👍" } }, event_id: id, sender: "@peer:s", origin_server_ts: ts,
 });
 
+/** False: the SDK has not read its copy of the account yet. */
+let isInSdk = true;
 let liveEvents: Raw[] = [];
 let liveBackToken: string | null = null;
 let pages: Record<string, { chunk: Raw[]; end: string | null; after?: Promise<void> }> = {};
@@ -42,6 +44,7 @@ const fetchMessagesPage = vi.fn(async (_room: string, from: string, _limit: numb
   return { chunk: page.chunk.map((e) => ({ ...e })), end: page.end };
 });
 const fetchTokenBefore = vi.fn(async (_room: string, _eventId: string): Promise<string | null> => "ctx0");
+const scrollback = vi.fn(async () => {});
 
 const matrixRoom = () => ({
   roomId: ROOM,
@@ -57,7 +60,7 @@ const matrixRoom = () => ({
 
 vi.mock("@/entities/matrix", () => ({
   getMatrixClientService: vi.fn(() => ({
-    getRoom: vi.fn(() => matrixRoom()),
+    getRoom: vi.fn(() => (isInSdk ? matrixRoom() : null)),
     getRooms: vi.fn(() => [matrixRoom()]),
     isReady: vi.fn(() => true),
     getUserId: vi.fn(() => "@me:s"),
@@ -65,7 +68,7 @@ vi.mock("@/entities/matrix", () => ({
     getIgnoredMatrixUserIds: vi.fn(() => [] as string[]),
     matrixId: vi.fn((id: string) => id),
     isMe: vi.fn((id: string) => id === "@me:s"),
-    scrollback: vi.fn(async () => {}),
+    scrollback,
     fetchMessagesPage,
     fetchTokenBefore,
   })),
@@ -108,11 +111,13 @@ beforeEach(async () => {
   messages = new MessageRepository(db, { address: "me", getMatrixId: () => "@me:s" });
   rooms = new RoomRepository(db);
   writer = new EventWriter(db, messages, rooms, new UserRepository(db));
+  isInSdk = true;
   liveEvents = [];
   liveBackToken = null;
   pages = {};
   fetchMessagesPage.mockClear();
   fetchTokenBefore.mockClear();
+  scrollback.mockClear();
 
   setActivePinia(createTestingPinia({ stubActions: false }));
   store = useChatStore();
@@ -436,6 +441,62 @@ describe("older history of the chat being opened", () => {
     await Promise.all([first, again]);
     expect(await messages.getByEventId("$a1")).toBeTruthy();
     expect(asked("pa")).toBe(1);
+  });
+});
+
+describe("a chat opened before the SDK has read it", () => {
+  beforeEach(async () => {
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    isInSdk = false;
+    liveEvents = [text("$n1", 1_000), text("$n2", 1_100)];
+    liveBackToken = "b0";
+    pages = {
+      b0: { chunk: [text("$h2", 500)], end: "b1" },
+      b1: { chunk: [text("$h1", 400)], end: "b2" },
+    };
+    await db.messages.bulkAdd([storedRow("$n1", 1_000)]);
+  });
+
+  /** On screen with its stored rows; the reveal has asked for older messages. */
+  const openChat = async () => {
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(() => expect(store.activeMessagesRoomId).toBe(ROOM));
+    const older = store.prefetchNextBatch(ROOM);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(fetchMessagesPage).not.toHaveBeenCalled();
+    return { older };
+  };
+
+  // vi.waitFor gives up after a second.
+  it("gets what sync brought and one page of older messages the moment the room is there", async () => {
+    const { older } = await openChat();
+    isInSdk = true;
+
+    await vi.waitFor(() => expect(fetchMessagesPage).toHaveBeenCalledWith(ROOM, "b0", 20));
+    await expect(older).resolves.toBe(true); // there is more to scroll to
+    await vi.waitFor(async () => expect(await storedIds()).toEqual(["$h1", "$h2", "$n1", "$n2"]));
+    expect(fetchMessagesPage.mock.calls.map(([, from]) => from)).toEqual(["b0", "b1"]);
+    expect(scrollback).not.toHaveBeenCalled(); // the same messages once more
+  });
+
+  it("asks the server when neither Dexie nor sync has a message", async () => {
+    await db.messages.clear();
+    liveEvents = [];
+    await openChat();
+    isInSdk = true;
+    await vi.waitFor(() => expect(scrollback).toHaveBeenCalled());
+  });
+
+  it.each([
+    ["left", () => store.setActiveRoom(null)],
+    ["signed out", () => store.cleanup()],
+  ])("asks for nothing once the user %s", async (_why, leave) => {
+    const { older } = await openChat();
+    leave();
+    isInSdk = true;
+    await expect(older).resolves.toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(fetchMessagesPage).not.toHaveBeenCalled();
   });
 });
 

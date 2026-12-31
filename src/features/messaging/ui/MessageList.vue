@@ -839,7 +839,11 @@ const openRoom = async (roomId: string | null) => {
       // on login / after logout).
       hasClearedHistory: () => isChatDbReady() && !!getChatDb().eventWriter.getClearedAtTs(roomId),
       waitForFirstEmission: (ms) => waitForFirstEmission(roomId, ms),
-      loadFromMemory: () => chatStore.loadRoomMessages(roomId, { scrollback: false }),
+      loadFromMemory: async () => {
+        // Just after a start the SDK may not have read this chat yet.
+        await chatStore.waitForSdkRoom(roomId);
+        return chatStore.loadRoomMessages(roomId, { scrollback: false });
+      },
       needsOlder: () => isBannerMissing(),
       loadOlder: () => Promise.race([
         chatStore.prefetchNextBatch(roomId),
