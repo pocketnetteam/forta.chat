@@ -8832,7 +8832,8 @@ addToFunction = function (f, action) {
 
 /* JQUERY */
 
-if (typeof window != 'undefined') {
+// Forta Chat: jQuery is not part of the chat, and retry() asked for it every 20 ms for as long as the app ran.
+if (typeof window != 'undefined' && window.jQuery) {
 
 	retry(function () {
 
