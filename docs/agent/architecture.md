@@ -65,14 +65,16 @@ Detail reference for [AGENTS.md](../../AGENTS.md). See also [local-first-archite
 
 ### Repositories
 - Encapsulate Dexie table access with domain-aware queries: `MessageRepository.createLocal()`, `RoomRepository.upsertRoom()`, `UserRepository.upsertUser()`
+- IndexedDB runs the write transactions of a table one after another. Small changes of a chat row (unread count, read marks, history hole) go through `RoomRepository`, where they share the transaction that still waits for its turn (`patchRoom()`); a method that writes the same fields another way calls `closeBatch()` first, so the order of the calls stays
 - Reactive reads through `useLiveQuery()`
 
 ### EventWriter
 - Parses and atomically writes Matrix events to Dexie: messages, reactions, edits, redactions, read receipts; transactional writes
 
 ### Opening a chat and history continuity
-- Opening a room reads Dexie only: `MessageList` branches on a 1-row peek (`room-open-plan.ts`, `room-open-load.ts`); the network is awaited only for a room with no rows, under an 8 s budget with "Retry". A recent room shows its last liveQuery emission in the first frame (`chatStore` room snapshots).
+- Opening a room reads Dexie only: `MessageList` branches on a 1-row peek (`room-open-plan.ts`, `room-open-load.ts`); a room with no rows shows the messages `/sync` left in the SDK's memory and fills up once it is on screen (`use-history-pagination.ts` keeps asking while the list is too short to scroll). The network is awaited only when memory has nothing either, under an 8 s budget with "Retry", or for up to 2.5 s when the unread banner lies above those messages. A page of older history shows its newest 12 messages while the rest is still decrypted. A recent room shows its last liveQuery emission in the first frame (`chatStore` room snapshots).
 - Dexie knows where its history has holes: a limited `/sync` (`Room.timelineReset`) marks `LocalRoom.gapToken` (+ `gapBeforeTs`, `gapAnchorTs`); `entities/chat/model/history-backfill.ts` pages `/messages` back in the background until the anchor. Scroll-up pages from `LocalRoom.paginationToken`, not SDK scrollback, so the SDK's in-memory timeline does not grow.
+- On a slow line everything that loads at the same time shares it, so the opened chat goes first (`shared/lib/network/open-chat-line.ts`): the page of messages its screen misses is asked for as soon as the stored rows are read (20 messages; the hole after hours offline before older history), then its own photos, voices and circles, each near the screen. Media that loads by itself (`download(…, { automatic: true })`) stops when another chat is opened; what the user tapped is never stopped or held back. In the backfill queue the opened chat starts at once, the running one goes on after it.
 - History loads parse only events Dexie lacks (`entities/chat/lib/timeline-parse-plan.ts`); one event classifier serves the parser and the plan. `loadRoomMessages` stays for rooms with no rows and list previews.
 - Diagnostics: every build logs `[open]` lines per open — tap, steps and waits (keys, history page, decryption, store) with ids and times only (`shared/lib/open-trace.ts`). `localStorage["forta-chat:perf"]="1"` adds the `[room-open]` line with write/request counters; `scripts/device-e2e/measure-room-open.mjs` measures on a device. Plan: `docs/plans/2026-09-28-chat-open-local-first.md`.
 
@@ -84,7 +86,9 @@ Detail reference for [AGENTS.md](../../AGENTS.md). See also [local-first-archite
 - Wrapper around the Matrix SDK and E2E crypto: client service, per-room crypto instances, key management
 - `decryptEvent()`, `encryptEvent()`, `getRoomMembers()`, `fetchEventContext()`
 - E2E is Bastyon's Pcrypto (`matrix-crypto.ts`: secp256k1 + AES-SIV, AES-CBC for files), not Olm/Megolm; the SDK's Rust crypto is never initialised and the build replaces it with a throwing stub (`scripts/lib/vite-stub-rust-crypto.mjs`; the build fails if its WASM reaches a chunk)
+- Text is encrypted and decrypted in `shared/lib/crypto-worker/`. In a private chat every message has its own key (it depends on the block height), so the key derivation (`shared-keys.ts`) decides how fast a history page becomes readable. The worker answers one text at a time: a message being sent first, then the open chat (`focusCryptoRoom()`), then the rest
 - The SDK's IndexedDB sync store runs in a Web Worker where the WebView supports it (`sync-store-worker.ts`: probed once, falls back to the main thread; a failed probe is remembered per userAgent)
+- A large `/sync` answer (the saved copy of the account at every start, a first load, a catch-up) reaches the SDK in slices of 5 chats, newest first, with pauses in which taps and database answers get their turn (`sync-slices.ts`). Until it is through, `getRooms()` has only a part of the chats: ask `hasAllRooms()` before deciding anything from a chat that is missing
 - Room members: `ensureRoomMembers()` (`ensure-room-members.ts`) before encryption decisions; peer keys for several rooms are fetched in one batch via `chatStore.preloadRoomKeys()`. `lazyLoadMembers` stays `false` (plan `docs/plans/2026-10-03-initial-sync-lazy-members.md`, phase II cancelled)
 
 ### Vendored Pocketnet SDK (`public/js/lib/client/sdk.js`)

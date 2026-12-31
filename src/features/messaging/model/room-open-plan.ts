@@ -5,9 +5,11 @@
 
 /** How a room open gets its first screen of messages.
  *  - `cached`: Dexie has rows — show them, the network is never on the path.
- *  - `network`: nothing local — load from the SDK/server under a time budget.
+ *  - `memory`: nothing in Dexie, but sync already brought the newest messages —
+ *    decrypt and show those; older ones follow once the chat is on screen.
+ *  - `network`: nothing local — load from the server under a time budget.
  *  - `empty`: nothing local and history was cleared — show the empty state. */
-export type RoomOpenBranch = "cached" | "network" | "empty";
+export type RoomOpenBranch = "cached" | "memory" | "network" | "empty";
 
 /**
  * Pick the room-open branch from what Dexie actually holds (a 1-row peek),

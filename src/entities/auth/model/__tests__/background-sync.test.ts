@@ -133,6 +133,29 @@ describe("BackgroundSyncManager", () => {
     expect(globalThis.fetch).toHaveBeenCalledTimes(1);
   });
 
+  it("polls within 30 s again after the app is back, one poll at a time", async () => {
+    let answer = () => {};
+    globalThis.fetch = vi.fn(() => new Promise<Response>((resolve) => {
+      answer = () => resolve({ ok: true, json: () => Promise.resolve(makeSyncResponse({})) } as Response);
+    }));
+    mgr.setAppState(false);
+    mgr.demote(OPTS);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    mgr.setAppState(true);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+
+    // The app goes and comes back while the answer is still on its way.
+    mgr.setAppState(false);
+    mgr.setAppState(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    answer();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+  });
+
   it("updates sync token from response next_batch", async () => {
     const body1 = makeSyncResponse({ "!r:hs": 1 }, "batch_new");
     const body2 = makeSyncResponse({ "!r:hs": 2 }, "batch_newer");

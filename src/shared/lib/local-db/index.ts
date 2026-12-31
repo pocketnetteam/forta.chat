@@ -180,19 +180,24 @@ export function initChatDb(
   }, rooms, fetchRawEventFromServer, preloadKeysFn);
 
   // --- Event-driven decryption retry triggers ---
-  const debouncedRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  // Every start reports the keys of hundreds of rooms within seconds. They are
+  // retried together: four transactions for each room held up the messages of
+  // the chat being opened.
+  const roomsToRetry = new Set<string>();
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
   const retryRoomDebounced = (roomId: string) => {
-    const existing = debouncedRetryTimers.get(roomId);
-    if (existing) clearTimeout(existing);
-    debouncedRetryTimers.set(roomId, setTimeout(() => {
-      debouncedRetryTimers.delete(roomId);
-      // Recover ONLY the room's newest persisted "[encrypted]" message (queue
+    roomsToRetry.add(roomId);
+    retryTimer ??= setTimeout(() => {
+      retryTimer = undefined;
+      const roomIds = [...roomsToRetry];
+      roomsToRetry.clear();
+      // Recover ONLY a room's newest persisted "[encrypted]" message (queue
       // may have drifted/died, e.g. after the 502 key-outage) so the sidebar
       // preview refreshes on key arrival — the rest of the history decrypts
       // lazily as bubbles scroll into view. Also retry any live queue jobs.
-      decryptionWorker.recoverLatestStuckMessages(roomId).catch(logCatch("[local-db] Stuck message recovery on key arrival"));
-      decryptionWorker.retryForRoom(roomId);
-    }, 500));
+      decryptionWorker.recoverLatestStuckMessages(roomIds).catch(logCatch("[local-db] Stuck message recovery on key arrival"));
+      decryptionWorker.retryForRooms(roomIds).catch(logCatch("[local-db] Decryption retry on key arrival"));
+    }, 500);
   };
 
   // Trigger: online transition — retry all waiting jobs
@@ -204,8 +209,7 @@ export function initChatDb(
   const disposeRetryTriggers = () => {
     disposed = true;
     window.removeEventListener("online", onOnline);
-    for (const timer of debouncedRetryTimers.values()) clearTimeout(timer);
-    debouncedRetryTimers.clear();
+    clearTimeout(retryTimer);
     decryptionWorker.dispose();
     // Stop SyncEngine's 30s watchdog interval — without this, every user
     // switch / logout leaves the previous SyncEngine's watchdog ticking

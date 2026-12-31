@@ -5,7 +5,8 @@
  * A limited /sync leaves Dexie with older history, a hole, and the newest
  * events. The room remembers the hole as a `/messages` token (LocalRoom
  * .gapToken); this queue pages back from it, one room at a time, until a page
- * reaches history Dexie already has. The active room goes first. Chat
+ * reaches history Dexie already has. The active room goes first: it starts at
+ * once, and the room being worked on goes on after it. Chat
  * specifics (parsing, Dexie, the SDK) come in through `startPass`, so the
  * queue itself is testable with fakes.
  */
@@ -74,12 +75,15 @@ export function createHistoryBackfill(deps: HistoryBackfillDeps): HistoryBackfil
   const queue: string[] = [];
   const failures = new Map<string, number>();
   const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  let running = false;
+  /** One room, and beside it the one the user opened. */
+  const running = new Set<string>();
+  /** The room the user opened, until its pass has ended. */
+  let front: string | null = null;
   let stopped = false;
   let idleWaiters: Array<() => void> = [];
 
   const notifyIdle = () => {
-    if (running || queue.length > 0 || retryTimers.size > 0) return;
+    if (running.size > 0 || queue.length > 0 || retryTimers.size > 0) return;
     const waiters = idleWaiters;
     idleWaiters = [];
     for (const w of waiters) w();
@@ -91,12 +95,14 @@ export function createHistoryBackfill(deps: HistoryBackfillDeps): HistoryBackfil
     return exp / 2 + (exp / 2) * random();
   };
 
-  /** One pass: true = the room needs another pass (page limit hit). */
+  /** One pass: true = the room needs another pass (page limit hit, or the
+   *  opened room needs the line). */
   const runPass = async (roomId: string): Promise<boolean> => {
     const pass = await deps.startPass(roomId);
     let token = pass.token;
     for (let pages = 0; token && pages < maxPages; pages++) {
       if (stopped) return false;
+      if (front !== null && front !== roomId) return true;
       const page = await pass.fetchPage(token);
       const reachedStored = await pass.ingestPage(page.chunk);
       token = reachedStored || !page.end ? null : page.end;
@@ -105,34 +111,45 @@ export function createHistoryBackfill(deps: HistoryBackfillDeps): HistoryBackfil
     return !!token;
   };
 
-  const pump = async (): Promise<void> => {
-    if (running || stopped) return;
-    running = true;
+  const reportActive = () => {
+    const [first = null] = running;
+    deps.onActiveChange?.(front !== null && running.has(front) ? front : first);
+  };
+
+  const runRoom = async (roomId: string): Promise<void> => {
+    running.add(roomId);
+    reportActive();
+    let finished = false;
     try {
-      while (!stopped && queue.length > 0 && deps.canRun()) {
-        const roomId = queue.shift()!;
-        deps.onActiveChange?.(roomId);
-        let finished = false;
-        try {
-          deps.beforePass?.(roomId, [...queue]);
-          const more = await runPass(roomId);
-          finished = !more;
-          failures.delete(roomId);
-          if (more && !queue.includes(roomId)) queue.push(roomId);
-        } catch (e) {
-          const attempt = (failures.get(roomId) ?? 0) + 1;
-          failures.set(roomId, attempt);
-          console.warn("[history-backfill] pass failed for %s (attempt %d):", roomId, attempt, e);
-          if (attempt < maxAttempts) scheduleRetry(roomId, retryDelay(attempt));
-        } finally {
-          deps.onPassEnd?.(roomId, { finished });
-        }
-      }
+      // The opened room does not wait for what the others need.
+      deps.beforePass?.(roomId, roomId === front ? [] : [...queue]);
+      const more = await runPass(roomId);
+      finished = !more;
+      failures.delete(roomId);
+      if (more && !stopped && !queue.includes(roomId)) queue.push(roomId);
+    } catch (e) {
+      const attempt = (failures.get(roomId) ?? 0) + 1;
+      failures.set(roomId, attempt);
+      console.warn("[history-backfill] pass failed for %s (attempt %d):", roomId, attempt, e);
+      if (attempt < maxAttempts) scheduleRetry(roomId, retryDelay(attempt));
     } finally {
-      running = false;
-      deps.onActiveChange?.(null);
-      notifyIdle();
+      running.delete(roomId);
+      if (front === roomId) front = null;
+      deps.onPassEnd?.(roomId, { finished });
+      reportActive();
+      pump();
     }
+  };
+
+  const pump = (): void => {
+    while (!stopped && queue.length > 0) {
+      const roomId = queue[0];
+      if (running.size > 0 && (roomId !== front || running.has(roomId))) return;
+      if (!deps.canRun()) return;
+      queue.shift();
+      void runRoom(roomId);
+    }
+    notifyIdle();
   };
 
   const scheduleRetry = (roomId: string, delayMs: number) => {
@@ -141,7 +158,7 @@ export function createHistoryBackfill(deps: HistoryBackfillDeps): HistoryBackfil
       retryTimers.delete(roomId);
       if (stopped) return;
       if (!queue.includes(roomId)) queue.push(roomId);
-      void pump();
+      pump();
     }, delayMs));
   };
 
@@ -151,6 +168,7 @@ export function createHistoryBackfill(deps: HistoryBackfillDeps): HistoryBackfil
     if (!retryTimers.has(roomId)) failures.delete(roomId);
     const at = queue.indexOf(roomId);
     if (opts?.front) {
+      front = roomId;
       if (at > 0) queue.splice(at, 1);
       if (at !== 0) queue.unshift(roomId);
       // The user is looking at it: don't make them wait out a backoff.
@@ -162,12 +180,12 @@ export function createHistoryBackfill(deps: HistoryBackfillDeps): HistoryBackfil
     } else if (at === -1) {
       queue.push(roomId);
     }
-    void pump();
+    pump();
   };
 
   return {
     enqueue,
-    kick: () => { void pump(); },
+    kick: () => { pump(); },
     whenIdle: () =>
       new Promise<void>((resolve) => {
         idleWaiters.push(resolve);

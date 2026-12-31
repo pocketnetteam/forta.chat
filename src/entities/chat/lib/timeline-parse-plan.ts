@@ -68,6 +68,26 @@ export function pageEventIds(raws: ReadonlyArray<RawEvent | null>, count: number
   return ids;
 }
 
+/** Rows that fill the screen under the messages already shown. */
+export const FIRST_SCREEN_ROWS = 12;
+
+/** Splits the ids to parse into the ones to show first — the newest — and the
+ *  rest. Decrypting a page of 50 takes a second or more on a phone, and nothing
+ *  used to appear before its last message was through. */
+export function newestFirst(
+  raws: ReadonlyArray<RawEvent | null>,
+  parseOnly: ReadonlySet<string>,
+  count = FIRST_SCREEN_ROWS,
+): ReadonlySet<string>[] {
+  if (parseOnly.size <= count) return [parseOnly];
+  const newest = new Set<string>();
+  for (let i = raws.length - 1; i >= 0 && newest.size < count; i--) {
+    const id = raws[i]?.event_id as string | undefined;
+    if (id && parseOnly.has(id)) newest.add(id);
+  }
+  return [newest, new Set([...parseOnly].filter((id) => !newest.has(id)))];
+}
+
 /** Would parsing this stored row again change it? Mirrors the repairs
  *  bulkInsert applies to existing rows: an undecrypted body
  *  (encryptedRepairPatch), and a hangup stored as not missed that now reads

@@ -1359,6 +1359,7 @@ export class Pcrypto {
           try {
             // All heavy crypto (ECDH + pbkdf2 + AES-SIV) runs in Worker thread
             return await workerDecrypt({
+              room: roomId,
               users: workerUsers,
               myId,
               privateKeys,

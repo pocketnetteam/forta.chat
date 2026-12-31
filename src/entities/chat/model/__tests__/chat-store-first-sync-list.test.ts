@@ -20,6 +20,8 @@ const makeRooms = (count: number) => Array.from({ length: count }, (_, i) => ({
 }));
 const ROOMS = 120; // more than two of the 50-room steps
 let sdkRooms = makeRooms(0);
+/** False while the SDK works through the saved account, a few chats at a time. */
+let allRooms = true;
 const retryFirstSync = vi.fn();
 const kit = {
   client: { getUserId: () => ME },
@@ -32,6 +34,7 @@ vi.mock("@/entities/matrix", () => ({
     getRoom: (id: string) => sdkRooms.find((r) => r.roomId === id),
     getRooms: () => sdkRooms,
     isReady: () => true,
+    hasAllRooms: () => allRooms,
     getRoomAccountData: () => null,
     getIgnoredMatrixUserIds: () => [],
     matrixId: (id: string) => id,
@@ -65,6 +68,7 @@ describe("the chat list after the first sync of a big account", () => {
     vi.useFakeTimers();
     for (const m of ["log", "warn", "error", "info", "debug"] as const) vi.spyOn(console, m).mockImplementation(() => {});
     sdkRooms = [];
+    allRooms = true;
     gate = null;
     setActivePinia(createTestingPinia({ stubActions: false }));
     store = useChatStore();
@@ -100,6 +104,51 @@ describe("the chat list after the first sync of a big account", () => {
     expect(store.sortedRooms).toHaveLength(ROOMS);
     expect(store.isRoomListLoading).toBe(false);
     expect(store.firstSyncProgress).toBeNull();
+  });
+
+  it("is not built from the part of the chats the SDK has so far", async () => {
+    signIn();
+    allRooms = false;
+    sdkRooms = makeRooms(30);
+    store.refreshRooms();
+    await store.refreshRoomsNow();
+    await pass(1_000);
+    expect(store.sortedRooms).toHaveLength(0);
+    allRooms = true;
+    await firstSyncLands();
+    expect(store.sortedRooms).toHaveLength(ROOMS);
+  });
+
+  it("is there before the SDK goes on with the next answer, and is built once", async () => {
+    const members = vi.spyOn(kit, "getRoomMembers");
+    signIn();
+    sdkRooms = makeRooms(ROOMS);
+    store.refreshRooms("PREPARED"); // the next line of the SDK takes the messages that waited on the server
+    expect(store.roomsInitialized).toBe(true);
+    await pass(1_000);
+    expect(store.sortedRooms).toHaveLength(ROOMS);
+    expect(members).toHaveBeenCalledTimes(ROOMS);
+  });
+
+  it("does not store thousands of old invitations again at every start", async () => {
+    const invitation = (id: string, date: number) => ({
+      ...makeRooms(1)[0], roomId: id, name: "Invitation", selfMembership: "invite",
+      currentState: { getStateEvents: () => [], getMember: () => ({ event: { origin_server_ts: date } }) },
+    });
+    const stored = (id: string, date: number) => ({ id, name: "Invitation", membership: "invite", members: [], unreadCount: 0, updatedAt: date, lastMessageTimestamp: date });
+    const bulkSyncRooms = vi.fn(async (_rows: Array<{ id: string; lastMessageTimestamp?: number }>) => {});
+    sdkRooms = [invitation("!old:s", 1_000), invitation("!again:s", 3_000), invitation("!new:s", 2_000)] as never;
+    signIn();
+    store.setChatDbKit({
+      rooms: { getAllRooms: async () => [stored("!old:s", 1_000), stored("!again:s", 1_000)], observeRoomChanges: () => () => {}, bulkSyncRooms },
+      eventWriter: { enableBatching: vi.fn(), getClearedAtTs: () => undefined },
+      messages: {},
+    } as never);
+    await pass(100);
+    store.refreshRooms("PREPARED");
+    await pass(1_000);
+    const written = bulkSyncRooms.mock.calls.flatMap(([rows]) => rows);
+    expect(written.map((r) => [r.id, r.lastMessageTimestamp])).toEqual([["!again:s", 3_000], ["!new:s", 2_000]]);
   });
 
   it("is empty at once for an account without chats", async () => {

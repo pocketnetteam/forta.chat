@@ -27,6 +27,7 @@ import {
 } from "./sync-store-worker";
 import { deleteIndexedDb, startSyncStoreWithReset } from "./sync-store-reset";
 import { attachSyncTransport, SyncTransport, type FirstSyncProgress } from "./sync-transport";
+import { sliceLargeSyncs } from "./sync-slices";
 import { createSendTimeoutFetch, queueMessagesPerRoom, retryRateLimitOnly, sendInFlightError, STALE_LOCAL_ECHO_MS } from "./send-transport";
 import {
   pickLiveMatrixHost,
@@ -97,6 +98,8 @@ export class MatrixClientService {
   /** Clients inside startClient(): the SDK forgets a stop it gets there, the
    *  client syncs on and no later stop reaches it. */
   private readonly starting = new Set<MatrixClient>();
+  /** Clients whose list of chats is still being filled, see hasAllRooms(). */
+  private readonly filling = new Set<MatrixClient>();
   private db: ChatStorageInstance | null = null;
   private sdk = sdk;
   store: Record<string, unknown> | null = null;
@@ -613,6 +616,10 @@ export class MatrixClientService {
     this.syncTransport.useFirstSyncStore(
       createFirstSyncStore(`${userData.user_id}|${syncFilter?.filterId ?? "none"}`), () => !accountOnDisk);
     if (userClient.http) attachSyncTransport(userClient.http, () => syncFilter?.filterId);
+    sliceLargeSyncs(userClient, (loading) => {
+      if (loading) this.filling.add(userClient);
+      else this.filling.delete(userClient);
+    });
     this.starting.add(userClient);
     try {
       await userClient.startClient({
@@ -1273,6 +1280,12 @@ export class MatrixClientService {
 
   isChatsReady(): boolean {
     return this.chatsReady;
+  }
+
+  /** False while the SDK works through the saved copy of the account or a first
+   *  /sync: getRooms() has only a part of the chats then. "PREPARED" follows. */
+  hasAllRooms(): boolean {
+    return !this.client || !this.filling.has(this.client);
   }
 
   /** Send text message. `txnId` is the Matrix transaction ID used for

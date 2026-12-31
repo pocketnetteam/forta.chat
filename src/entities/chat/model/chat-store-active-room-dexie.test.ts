@@ -45,6 +45,7 @@ const GROUP_ROOM = {
 function makeKit(rooms: unknown[]) {
   return {
     rooms: {
+      setUnreadCount: vi.fn(async () => {}),
       getAllRooms: vi.fn(async () => rooms),
       observeRoomChanges: vi.fn(() => () => {}),
       bulkSyncRooms: vi.fn(async () => {}),

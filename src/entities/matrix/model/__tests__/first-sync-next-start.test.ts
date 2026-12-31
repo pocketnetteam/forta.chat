@@ -101,6 +101,26 @@ describe("a saved first answer, used ten hours later", () => {
   });
 });
 
+describe("while the SDK works through a whole account", () => {
+  it("its list of chats counts as incomplete until the sync is reported", async () => {
+    const rooms = 60;
+    let whenPrepared: [boolean, number] | null = null;
+    const first = await startApp(new SimServer({ buildMs: 5_000, bodyMs: 500, rooms }), {
+      onSync: (state) => {
+        if (state === "PREPARED") whenPrepared ??= [first.service.hasAllRooms(), first.service.getRooms().length];
+      },
+    });
+    app = first;
+    const whenCreated: boolean[] = [];
+    (first.service.client as unknown as { on(event: string, cb: () => void): void })
+      .on("Room", () => { whenCreated.push(first.service.hasAllRooms()); });
+    expect(first.service.hasAllRooms()).toBe(true);
+    await untilLoaded(first);
+    expect(whenCreated).toEqual(Array(rooms).fill(false));
+    expect(whenPrepared).toEqual([true, rooms]);
+  });
+});
+
 describe("the next start of a big account", () => {
   const sdkStore = LocalIndexedDBStoreBackend.prototype as unknown as {
     init: () => Promise<void>;

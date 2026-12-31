@@ -11,6 +11,7 @@ import type {
   DecryptRequest,
   EncryptRequest,
   DecryptFileRequest,
+  FocusRequest,
 } from "./crypto.worker";
 
 // ---------------------------------------------------------------------------
@@ -19,7 +20,16 @@ import type {
 
 let worker: Worker | null = null;
 let nextId = 1;
-const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+const pending = new Map<
+  number,
+  { resolve: (v: unknown) => void; reject: (e: Error) => void; isFile: boolean }
+>();
+
+/** The chat on screen. Kept here as well, for a worker created later. */
+let focusedRoom: string | null = null;
+
+/** When the worker last answered a text request (or was created). */
+let lastTextAnswerAt = 0;
 
 /** Liveness cap for text encrypt/decrypt requests. The bridge's `send()`
  *  used to settle ONLY on a worker response, an `onerror`, or an explicit
@@ -33,8 +43,18 @@ const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Err
  *  in matrix-crypto (`_encrypt` / `_decrypt`) fire instead.
  *  20 s is orders of magnitude above the legitimate cost (pbkdf2 ×1 +
  *  secp256k1 + AES-SIV is milliseconds) and below SyncEngine's
- *  MESSAGE_ENCRYPT_TIMEOUT_MS (30 s), so the fallback always wins the race. */
+ *  MESSAGE_ENCRYPT_TIMEOUT_MS (30 s), so the fallback always wins the race.
+ *
+ *  A decrypt request may wait longer: after hours offline hundreds of them
+ *  queue up. For those the cap is the time since the worker last answered,
+ *  not since they were sent. The main thread is no help against a long queue:
+ *  it would freeze the screen over messages the worker still works through. */
 export const WORKER_REQUEST_TIMEOUT_MS = 20_000;
+
+/** A timer that fires this late means the main thread was not running. */
+const FROZEN_MS = 1_000;
+/** Then the answers that arrived meanwhile are read first. */
+const AFTER_FREEZE_MS = 1_000;
 
 /** Longer cap for `decryptFile`: PBKDF2 + AES-CBC over a transferred buffer
  *  can legitimately take a while on low-end devices for large attachments.
@@ -73,11 +93,15 @@ function getWorker(): Worker {
       throw e;
     }
     const owner = worker;
+    lastTextAnswerAt = Date.now();
+    if (focusedRoom) tellFocus(worker);
     worker.onmessage = (e: MessageEvent<WorkerResponse>) => {
       if (worker !== owner) return;
       workerEverResponded = true;
       const { id, result, error } = e.data;
       const p = pending.get(id);
+      // Files are decrypted beside the text queue, so they say nothing about it.
+      if (!p?.isFile) lastTextAnswerAt = Date.now();
       if (!p) return;
       pending.delete(id);
       // Check presence, not truthiness: an empty error string (e.g. a
@@ -141,8 +165,29 @@ function send<T>(
     // fallbacks (main-thread crypto) fire; for the send path this cap must
     // stay below SyncEngine's MESSAGE_ENCRYPT_TIMEOUT_MS (30 s) so the
     // fallback wins the race instead of the engine timing out the attempt.
-    const timer = setTimeout(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let dueAt = 0;
+    let frozenOnce = false;
+    const waitAnother = (ms: number) => {
+      dueAt = Date.now() + ms;
+      timer = setTimeout(onDeadline, ms);
+    };
+    /** Time a request past its cap still gets, 0 = none. */
+    const moreTime = (): number => {
+      if (worker !== w) return 0;
+      // This thread stood still (a freeze, or the phone suspended the app):
+      // the answer may lie in its queue already.
+      if (!frozenOnce && Date.now() - dueAt > FROZEN_MS) {
+        frozenOnce = true;
+        return AFTER_FREEZE_MS;
+      }
+      if (msg.type !== "decrypt") return 0;
+      return Math.max(0, lastTextAnswerAt + timeoutMs - Date.now());
+    };
+    const onDeadline = () => {
       if (settled) return;
+      const more = moreTime();
+      if (more > 0) return waitAnother(more);
       settled = true;
       pending.delete(id);
       reject(
@@ -158,8 +203,10 @@ function send<T>(
         discardWorker(new Error("Worker error: unavailable after request timeout"));
         workerSupported = false;
       }
-    }, timeoutMs);
+    };
+    waitAnother(timeoutMs);
     pending.set(id, {
+      isFile: msg.type === "decryptFile",
       resolve: (v: unknown) => {
         if (settled) return;
         settled = true;
@@ -185,8 +232,19 @@ function send<T>(
   });
 }
 
-/** Requests the worker has not answered yet. It serves them in order, so this
- *  is what a newly opened chat has to wait behind. */
+function tellFocus(w: Worker): void {
+  w.postMessage({ type: "focus", room: focusedRoom } satisfies FocusRequest);
+}
+
+/** Names the chat on screen: the worker reads its messages before those of
+ *  other chats, also the ones that wait already. */
+export function focusCryptoRoom(room: string | null): void {
+  if (room === focusedRoom) return;
+  focusedRoom = room;
+  if (worker) tellFocus(worker);
+}
+
+/** Requests the worker has not answered yet, of all chats. */
 export function pendingCryptoRequests(): number {
   return pending.size;
 }
@@ -238,6 +296,7 @@ export interface CryptoUser {
  * Returns the decrypted plaintext string.
  */
 export function workerDecrypt(params: {
+  room: string;
   users: CryptoUser[];
   myId: string;
   privateKeys: string[];

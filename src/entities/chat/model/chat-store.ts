@@ -29,6 +29,7 @@ import {
   classifyTimelineEvent,
   describeTimeline,
   isTimelineStoredInDexie,
+  newestFirst,
   pageEventIds,
   selectEventIdsToParse,
 } from "../lib/timeline-parse-plan";
@@ -56,8 +57,9 @@ import { beginOpenTrace, openSpan } from "@/shared/lib/open-trace";
 import { perfMark, perfMeasure, perfCount } from "@/shared/lib/perf-markers";
 import { signalChatsInteractive } from "@/shared/lib/boot-signals";
 import { yieldToMain, yieldEveryN } from "@/shared/lib/yield-to-main";
+import { afterMessages, loadMessagesFirst } from "@/shared/lib/network/open-chat-line";
 import { runInBatches } from "@/shared/lib/run-in-batches";
-import { isCryptoWorkerSupported, pendingCryptoRequests } from "@/shared/lib/crypto-worker/bridge";
+import { focusCryptoRoom, isCryptoWorkerSupported, pendingCryptoRequests } from "@/shared/lib/crypto-worker/bridge";
 import { createPatchScheduler } from "@/shared/lib/patch-scheduler";
 import { createBurstCoalescer } from "@/shared/lib/burst-coalescer";
 import { isNative } from "@/shared/lib/platform";
@@ -67,7 +69,7 @@ import { tRaw } from "@/shared/lib/i18n";
 import { parseCallLinkBody, callLinkPreview } from "@/shared/lib/call-link";
 
 
-import type { ChatDbKit, ParsedMessage, LocalRoom } from "@/shared/lib/local-db";
+import type { ChatDbKit, ParsedMessage, LocalMessage, LocalRoom } from "@/shared/lib/local-db";
 import type { RoomChange } from "@/shared/lib/local-db";
 import { ChatDatabase, useLiveQuery, localToMessage, localToMessages, deriveOutboundStatus, readUserAliases, needsSystemPreviewRepair } from "@/shared/lib/local-db";
 import { logCatch } from "@/shared/lib/log-catch";
@@ -1332,7 +1334,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     perfCount(`unreadCount:${source}`);
 
     if (chatDbKitRef.value) {
-      chatDbKitRef.value.db.rooms.update(roomId, { unreadCount: safeCount })
+      chatDbKitRef.value.rooms.setUnreadCount(roomId, safeCount)
         .catch((e: unknown) => console.warn(`[chat-store] _setUnreadCount(${source}) Dexie write failed:`, e));
     }
   };
@@ -2787,7 +2789,8 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         if (!prev
           || prev.name !== r.name
           || prev.unreadCount !== r.unreadCount
-          || (r.lastMessage?.timestamp ?? 0) !== (prev.lastMessageTimestamp ?? 0)
+          // As it is stored below: an invitation has no message, only its date.
+          || (r.lastMessage?.timestamp || r.updatedAt || 0) !== (prev.lastMessageTimestamp ?? 0)
           || prev.membership !== (r.membership ?? "join")
           || prev.avatar !== r.avatar
           || (prev.historyVisibility ?? null) !== (hv ?? null)
@@ -3444,6 +3447,8 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     if (!matrixService.isReady() || !kit) {
       return;
     }
+    // A list built now would lack chats; the refresh of "PREPARED" is next.
+    if (matrixService.hasAllRooms?.() === false) return;
 
     refreshIgnoredMatrixUserCache();
 
@@ -3542,6 +3547,11 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       if (lastSyncState !== "PREPARED") lastSyncState = state;
       syncState.value = state;
     }
+    // The first list at once: after this call the SDK goes on with the next
+    // answer, which has the messages of the hours offline. They are written as
+    // they come once there is a list; without one, the newest chats lost them to
+    // the history backfill and showed them many seconds later.
+    if (state === "PREPARED" && !roomsInitialized.value) refreshRoomsImmediate();
     if (refreshDebounceTimer) clearTimeout(refreshDebounceTimer);
     refreshDebounceTimer = setTimeout(() => {
       refreshDebounceTimer = null;
@@ -3889,22 +3899,13 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
       if (updates.length === 0) return;
 
-      // Route every update through the single writer — bulks Dexie writes
-      // into one transaction and patches in-memory state synchronously.
-      await dbKit.db.transaction("rw", dbKit.db.rooms, async () => {
-        for (const { id, count } of updates) {
-          await dbKit.db.rooms.update(id, { unreadCount: count });
-        }
-      });
-
-      console.log(`[chat-store] synced unreadCount from Matrix for ${updates.length} room(s)`);
-
-      // Sync in-memory state through the unified writer so dexieRoomMap,
-      // rooms ref, and sortedRooms all update consistently (the Dexie write
-      // above already happened in a single tx for atomicity).
+      // The single writer patches dexieRoomMap, rooms and sortedRooms; its
+      // Dexie writes share one transaction (RoomRepository.patchRoom).
       for (const { id, count } of updates) {
         setUnreadCountFromMatrix(id, count);
       }
+
+      console.log(`[chat-store] synced unreadCount from Matrix for ${updates.length} room(s)`);
     } catch (e) {
       console.warn("[chat-store] syncAllUnreadFromMatrix failed:", e);
     }
@@ -4314,6 +4315,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     }
     if (roomId !== previousRoomId) {
       traceRoomOpen(roomId);
+      focusCryptoRoom(roomId);
       if (roomId) beginRoomOpenQuiet();
       else endRoomOpenQuiet();
       // Pins of the room being entered — a Dexie read, no longer tied to the
@@ -6480,6 +6482,8 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   // ═══ History continuity in Dexie (plan 2026-09-28, stage 3) ═══
 
   const HISTORY_PAGE_SIZE = 50;
+  /** Enough to fill the screen of a chat that has only what sync brought. */
+  const FIRST_PAGE_SIZE = 20;
   const RELATION_WINDOW_MAX = 1_000;
   /** Rooms whose window is kept at once (the open room plus recent passes). */
   const RELATION_WINDOW_ROOMS = 8;
@@ -6547,8 +6551,13 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     const candidates = [...describeTimeline(page).messageEventIds, ...hangupIds];
     const parseOnly = await planTimelineParse(roomId, all, timeline, candidates);
     rememberRelations(roomId, page);
-    if (parseOnly.size > 0) {
-      const msgs = await parseTimelineEvents(all, roomId, { parseOnly });
+    // The open chat shows the newest part while the rest is still decrypted.
+    const parts = parseOnly.size === 0 ? []
+      : roomId === activeRoomId.value ? newestFirst(all, parseOnly) : [parseOnly];
+    const parsing = parts.map((ids) => parseTimelineEvents(all, roomId, { parseOnly: ids }));
+    for (const part of parsing) part.catch(() => { /* reported by the await below */ });
+    for (const part of parsing) {
+      const msgs = await part;
       if (dbKit !== chatDbKitRef.value) return;
       if (msgs.length > 0) {
         perfCount("dexie:rw:open");
@@ -6629,6 +6638,10 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     return first?.origin_server_ts as number | undefined;
   };
 
+  /** Fewer rows after the hole than the screen has room for. */
+  const isHoleOnScreen = (rows: LocalMessage[], gapBeforeTs = 0) =>
+    rows.filter((m) => m.timestamp >= gapBeforeTs).length < FIRST_PAGE_SIZE;
+
   /** One backfill pass: write what the SDK holds in memory, then describe
    *  the hole (if any) for the queue to page through. */
   const startBackfillPass = async (roomId: string) => {
@@ -6679,7 +6692,12 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     const matrixService = getMatrixClientService();
     return {
       token,
-      fetchPage: (from: string) => {
+      fetchPage: async (from: string) => {
+        const isOpen = roomId === activeRoomId.value;
+        const asked = isOpen && await takeFirstPage(from);
+        if (asked) return asked;
+        // The page the open chat waits for comes first.
+        if (!isOpen) await afterMessages();
         perfCount("net:messages");
         return matrixService.fetchMessagesPage(roomId, from, HISTORY_PAGE_SIZE);
       },
@@ -6867,41 +6885,105 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     for (const roomId of toQueue) backfillRoom(roomId);
   };
 
-  /**
-   * One page of older history for scroll-up, from the token stored in Dexie:
-   * the SDK's in-memory timeline no longer grows with pagination, and after a
-   * restart the page continues where the last one ended. The first token comes
-   * from `/context` of the oldest stored message (or the live timeline when
-   * nothing is stored). Resolves true while more history exists, false at
-   * the start of the room; undefined when no token can be found (caller
-   * falls back to SDK scrollback). Throws on network errors.
-   */
-  const pageOlderFromServer = async (roomId: string): Promise<boolean | undefined> => {
-    const dbKit = chatDbKitRef.value;
-    if (!dbKit) return undefined;
-    const room = await dbKit.rooms.getRoom(roomId);
+  /** Asks the server for the page before the room's oldest stored message.
+   *  Resolves to false at the start of the room, to undefined when no token
+   *  can be found. Rejects on network errors. */
+  const requestOlderPage = async (
+    roomId: string,
+    limit: number,
+    room: LocalRoom | undefined,
+    oldestStored: () => LocalMessage | undefined | Promise<LocalMessage | undefined>,
+  ) => {
     if (!room) return undefined;
     if (room.hasMoreHistory === false) return false;
     const matrixService = getMatrixClientService();
 
     let token = room.paginationToken;
     if (!token) {
-      const oldest = await dbKit.messages.getOldestServerMessage(roomId, dbKit.eventWriter.getClearedAtTs(roomId));
-      if (oldest?.eventId) {
-        token = (await openSpan(roomId, "token", matrixService.fetchTokenBefore(roomId, oldest.eventId))) ?? undefined;
-      } else {
+      const oldest = await oldestStored();
+      // The live timeline leads to what precedes it: no request when it begins
+      // with our oldest message — every chat first opened after a sync.
+      const [firstLiveRowId] = describeTimeline(liveTimelineRaws(roomId)).rowEventIds;
+      if (!oldest?.eventId || oldest.eventId === firstLiveRowId) {
         const matrixRoom = matrixService.getRoom(roomId) as
           | { getLiveTimeline?: () => { getPaginationToken?: (dir: string) => string | null } }
           | null;
         token = matrixRoom?.getLiveTimeline?.()?.getPaginationToken?.("b") ?? undefined;
       }
+      if (!token && oldest?.eventId) {
+        token = (await openSpan(roomId, "token", matrixService.fetchTokenBefore(roomId, oldest.eventId))) ?? undefined;
+      }
     }
     if (!token) return undefined;
 
     perfCount("net:messages");
-    const page = await openSpan(roomId, "page", matrixService.fetchMessagesPage(roomId, token, HISTORY_PAGE_SIZE), (p) => p.chunk.length);
+    return openSpan(roomId, "page", matrixService.fetchMessagesPage(roomId, token, limit), (p) => p.chunk.length);
+  };
+
+  /** The page the open chat misses first, until the code that stores it takes
+   *  it. `gap` is the token of the hole it belongs to. */
+  let firstPage: { visit: number; askedAt: number; gap?: string; page?: ReturnType<typeof requestOlderPage> } =
+    { visit: -1, askedAt: 0 };
+  /** Older ones are asked for again: a message may have been deleted since. */
+  const FIRST_PAGE_MAX_AGE_MS = 10_000;
+
+  // A chat with only the messages of sync cannot fill the screen, and after hours
+  // offline a hole follows the newest few. What is missing is asked for as soon as
+  // the stored rows are read, not after they are drawn, and the page is short: a
+  // slow line brings it in half the time.
+  watch(dexieMessages, (rows) => {
+    const roomId = activeRoomId.value;
+    const visit = roomVisitGeneration;
+    if (!roomId || firstPage.visit === visit) return;
+    if (dexieWindowMeta.get(rows)?.roomId !== roomId || restoredSnapshots.has(rows)) return;
+    const room = dexieRoomMap.get(roomId);
+    const matrixService = getMatrixClientService();
+    if (room?.membership !== "join" || !matrixService.getRoom(roomId)) return;
+    const gap = room.gapToken ?? undefined;
+    const isMissingOnScreen = gap ? isHoleOnScreen(rows, room.gapBeforeTs) : rows.length < FIRST_PAGE_SIZE;
+    if (!isMissingOnScreen) return;
+    const page = loadMessagesFirst(roomId, gap
+      ? openSpan(roomId, "hole", matrixService.fetchMessagesPage(roomId, gap, FIRST_PAGE_SIZE), (p) => p.chunk.length)
+      : requestOlderPage(roomId, FIRST_PAGE_SIZE, room, () => rows.find((m) => m.eventId?.startsWith("$"))));
+    firstPage = { visit, askedAt: Date.now(), gap, page };
+    // Failed before anyone waited for it: it is asked for again.
+    page.catch(() => { if (firstPage.page === page) firstPage.page = undefined; });
+  });
+
+  const takeFirstPage = (gap?: string) => {
+    const { visit, askedAt, page } = firstPage;
+    if (visit !== roomVisitGeneration || firstPage.gap !== gap) return undefined;
+    firstPage.page = undefined;
+    return Date.now() - askedAt < FIRST_PAGE_MAX_AGE_MS ? page : undefined;
+  };
+
+  /**
+   * One page of older history for scroll-up, from the token stored in Dexie:
+   * the SDK's in-memory timeline no longer grows with pagination, and after a
+   * restart the page continues where the last one ended. The first token comes
+   * from the live timeline when that begins with the oldest stored message (or
+   * nothing is stored), else from `/context` of that message. Resolves true
+   * while more history exists, false at the start of the room; undefined when
+   * no token can be found (caller falls back to SDK scrollback). Throws on
+   * network errors.
+   */
+  const pageOlderFromServer = async (
+    roomId: string,
+    asked?: ReturnType<typeof requestOlderPage>,
+  ): Promise<boolean | undefined> => {
+    const dbKit = chatDbKitRef.value;
+    if (!dbKit) return undefined;
+    const page = await (asked ?? requestOlderPage(
+      roomId, HISTORY_PAGE_SIZE, await dbKit.rooms.getRoom(roomId),
+      () => dbKit.messages.getOldestServerMessage(roomId, dbKit.eventWriter.getClearedAtTs(roomId)),
+    ));
+    if (!page) return page;
     await ingestRawHistory(roomId, page.chunk);
     await dbKit.rooms.setPaginationToken(roomId, page.end ?? undefined, !!page.end);
+    // Replies on screen whose quoted message came with this page (or is older).
+    if (roomId === activeRoomId.value) {
+      enrichUnresolvedReplies(roomId).catch(logCatch("[chat-store] Reply preview enrichment"));
+    }
     return !!page.end;
   };
 
@@ -7173,7 +7255,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     }
   };
 
-  /** Load more (older) messages for a room. Returns false if no more available.
+  /** Load more (older) messages for a room. Returns false if no more available;
+   *  rejects when the server could not be asked, so that one failed request on
+   *  a bad line does not end the history until the chat is opened again.
    *  Pages `/messages` from the token stored in Dexie (stage 3); falls back to
    *  SDK scrollback only when no token can be found. */
   const loadMoreMessages = async (roomId: string): Promise<boolean> => {
@@ -7197,13 +7281,8 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
       const prevCount = getTimelineEvents(matrixRoom).length;
 
-      try {
-        perfCount("net:scrollback");
-        await matrixService.scrollback(roomId, 50);
-      } catch (e) {
-        console.warn("[chat-store] loadMoreMessages scrollback failed:", e);
-        return false;
-      }
+      perfCount("net:scrollback");
+      await matrixService.scrollback(roomId, 50);
 
       const newCount = getTimelineEvents(matrixRoom).length;
       if (newCount <= prevCount) return false; // no more messages
@@ -7232,21 +7311,41 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
       return true;
     } catch (e) {
-      console.error("[chat-store] loadMoreMessages error:", e);
-      return false;
+      console.warn("[chat-store] loadMoreMessages scrollback failed:", e);
+      throw e;
     }
   };
 
+  /** Running prefetches. Per room: with one flag for all, a chat opened while
+   *  the previous one was still loading got no page at all and stayed at the
+   *  few messages of the first sync — too short to scroll for more. */
+  const prefetchRuns = new Map<string, { visit: number; done: Promise<boolean> }>();
+
   /** Prefetch one batch of older messages into Dexie (background, no UI).
-   *  Calls Matrix scrollback once (25 messages), writes to IndexedDB only.
    *  Does NOT touch any reactive UI state — data sits silently in Dexie
    *  until expandMessageWindow() reads it on scroll-up.
-   *  Returns true if there are more messages to fetch. */
-  let prefetchInFlight = false;
-  const PREFETCH_LOOKAHEAD_ROWS = 50;
+   *  Returns true if there are more messages to fetch; rejects when the server
+   *  could not be asked, which says nothing about the history. */
   const prefetchNextBatch = async (roomId: string): Promise<boolean> => {
-    if (prefetchInFlight) return true;
-    prefetchInFlight = true;
+    const visit = roomVisitGeneration;
+    const running = prefetchRuns.get(roomId);
+    if (running?.visit === visit) return running.done;
+    const run = {
+      visit,
+      // Opened again while the last visit's page is still on its way: use that
+      // one instead of asking for it twice.
+      done: (running?.done.catch(() => true) ?? Promise.resolve(true)).then(() => prefetchOlderHistory(roomId)),
+    };
+    prefetchRuns.set(roomId, run);
+    try {
+      return await run.done;
+    } finally {
+      if (prefetchRuns.get(roomId) === run) prefetchRuns.delete(roomId);
+    }
+  };
+
+  const PREFETCH_LOOKAHEAD_ROWS = 50;
+  const prefetchOlderHistory = async (roomId: string): Promise<boolean> => {
     try {
       const matrixService = getMatrixClientService();
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -7270,20 +7369,26 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         if (isAborted()) return false;
       }
 
+      // A short window (a chat with only the messages of the first sync) takes
+      // the first page itself: one more, or the first scroll-up has to wait.
+      const windowIsFull = dexieMessages.value.length >= messageWindowSize.value;
+      const asked = takeFirstPage();
+      if (!asked) {
+        // A hole nearer to the newest messages is being loaded.
+        await afterMessages();
+        if (isAborted()) return false;
+      }
       try {
-        const paged = await pageOlderFromServer(roomId);
+        let paged = await pageOlderFromServer(roomId, asked);
+        if (paged && !windowIsFull && !isAborted()) paged = (await pageOlderFromServer(roomId)) ?? paged;
         if (paged !== undefined) return paged;
       } catch (e) {
         console.warn("[chat-store] prefetch /messages failed, falling back to scrollback:", e);
       }
 
       const prevCount = getTimelineEvents(matrixRoom).length;
-      try {
-        perfCount("net:scrollback");
-        await matrixService.scrollback(roomId, 25);
-      } catch {
-        return false;
-      }
+      perfCount("net:scrollback");
+      await matrixService.scrollback(roomId, 25);
 
       const newCount = getTimelineEvents(matrixRoom).length;
       if (newCount <= prevCount) return false; // no more history
@@ -7306,9 +7411,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       return true;
     } catch (e) {
       console.warn("[chat-store] prefetchNextBatch error:", e);
-      return false;
-    } finally {
-      prefetchInFlight = false;
+      throw e;
     }
   };
 
@@ -8093,11 +8196,21 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     roomId: string,
     eventId: string,
     receiptTs: number,
+    room?: { findEventById?: (id: string) => { getSender?: () => string | undefined; getTs?: () => number } | undefined },
   ): Promise<number> => {
     // 1. In-memory (fast path — works for active room)
     const roomMessages = messages.value[roomId];
     const msg = roomMessages?.find(m => m.id === eventId);
     if (msg?.timestamp) return msg.timestamp;
+
+    // The SDK reports a receipt for every message that comes in, from its author:
+    // a read per message of a catch-up. My own messages may be stored with the
+    // time of this device, so for them the stored row decides.
+    const event = room?.findEventById?.(eventId);
+    if (event?.getSender?.() !== getMatrixClientService().getUserId()) {
+      const sentAt = event?.getTs?.();
+      if (sentAt) return sentAt;
+    }
 
     // 2. Dexie (background rooms where messages.value is empty)
     if (chatDbKitRef.value) {
@@ -8141,7 +8254,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
             _setUnreadCount(roomId, 0, "ownReceipt");
 
             // Async: resolve precise timestamp, then commit watermark to Dexie
-            resolveReceiptTimestamp(roomId, eventId, receiptTs).then(timestamp => {
+            resolveReceiptTimestamp(roomId, eventId, receiptTs, roomObj).then(timestamp => {
               if (timestamp > 0 && chatDbKitRef.value) {
                 chatDbKitRef.value.rooms.markAsRead(roomId, timestamp).catch(logCatch("[chat-store] Own read receipt write"));
               }
@@ -8151,7 +8264,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
           // Other user's receipt → advance outbound watermark (they read our messages)
           if (chatDbKitRef.value) {
-            resolveReceiptTimestamp(roomId, eventId, receiptTs).then(timestamp => {
+            resolveReceiptTimestamp(roomId, eventId, receiptTs, roomObj).then(timestamp => {
               if (timestamp > 0 && chatDbKitRef.value) {
                 chatDbKitRef.value.eventWriter.writeReceipt({
                   eventId,

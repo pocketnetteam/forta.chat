@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import Dexie from "dexie";
 import "fake-indexeddb/auto";
 import { RoomRepository, needsSystemPreviewRepair } from "./room-repository";
@@ -50,6 +50,79 @@ describe("RoomRepository", () => {
 
   afterEach(async () => {
     await db.delete();
+  });
+
+  // ── patchRoom ───────────────────────────────────────────────────
+
+  describe("changes of single rows", () => {
+    const A = "!a:s";
+    const B = "!b:s";
+    /** Something long that has the table, like the refresh of the list after a start. */
+    const holdTable = () => {
+      const rows = db.backendDB().transaction("rooms", "readwrite").objectStore("rooms");
+      let held = true;
+      const goOn = () => { if (held) rows.get(A).onsuccess = goOn; };
+      goOn();
+      return () => { held = false; };
+    };
+
+    beforeEach(() => db.rooms.bulkPut([makeLocalRoom({ id: A }), makeLocalRoom({ id: B, lastReadOutboundTs: 900 })]));
+
+    it("of a whole catch-up share the transaction that waits for its turn", async () => {
+      const release = holdTable();
+      const transaction = vi.spyOn(db, "transaction");
+      const changes: Array<Promise<unknown>> = [];
+      for (let i = 1; i <= 50; i++) {
+        for (const id of [A, B, "!unknown:s"]) changes.push(repo.setUnreadCount(id, i), repo.updateOutboundWatermark(id, i));
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      changes.push(repo.updateOutboundWatermark(A, 7)); // an older one that comes late
+      release();
+      await Promise.all(changes);
+      expect(transaction).toHaveBeenCalledTimes(1);
+      expect(await repo.getRoom(A)).toMatchObject({ unreadCount: 50, lastReadOutboundTs: 50 });
+      expect(await repo.getRoom(B)).toMatchObject({ unreadCount: 50, lastReadOutboundTs: 900 });
+    });
+
+    it("stay in order with the refresh of the list between them", async () => {
+      const release = holdTable();
+      const all = [
+        repo.setUnreadCount(A, 3),
+        repo.setUnreadCount(B, 3),
+        repo.bulkSyncRooms([{ id: A, serverUnreadCount: 0 }, { id: B, serverUnreadCount: 0 }]), // read on another device
+        repo.setUnreadCount(B, 1), // and then one more message
+      ];
+      release();
+      await Promise.all(all);
+      expect((await repo.getRoom(A))!.unreadCount).toBe(0);
+      expect((await repo.getRoom(B))!.unreadCount).toBe(1);
+    });
+
+    it("see the row as the change before them left it", async () => {
+      const release = holdTable();
+      const read = Promise.all([repo.markAsRead(A, 5), repo.markAsRead(A, 4), repo.markAsRead("!unknown:s", 4)]);
+      const holes = Promise.all([repo.setGap(A, "t1", { beforeTs: 50 }), repo.setGap(A, "t2", { beforeTs: 80 }), repo.setGap(B, "t3"), repo.setGap(B, null)]);
+      release();
+      expect(await read).toEqual([true, false, false]);
+      await holes;
+      expect(await repo.getRoom(A)).toMatchObject({ lastReadInboundTs: 5, unreadCount: 0, gapToken: "t2", gapBeforeTs: 50 });
+      expect((await repo.getRoom(B))!.gapToken).toBeNull();
+    });
+
+    it("inside a transaction are a part of it", async () => {
+      await expect(db.transaction("rw", db.rooms, async () => {
+        await repo.setUnreadCount(A, 7);
+        throw new Error("undo");
+      })).rejects.toThrow("undo");
+      expect((await repo.getRoom(A))!.unreadCount).toBe(0);
+    });
+
+    it("report a failed transaction, and the next ones are stored", async () => {
+      vi.spyOn(db, "transaction").mockRejectedValueOnce(new Error("disk full"));
+      await expect(repo.setUnreadCount(A, 5)).rejects.toThrow("disk full");
+      await repo.setUnreadCount(A, 6);
+      expect((await repo.getRoom(A))!.unreadCount).toBe(6);
+    });
   });
 
   // ── bulkSyncRooms ───────────────────────────────────────────────

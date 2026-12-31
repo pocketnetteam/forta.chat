@@ -47,6 +47,17 @@ describe("MessageBubble — image spinner watchdog (WEE-90 H3)", () => {
     expect(block).toContain("imageInViewport");
   });
 
+  it("counts from the last sign of life, and not while the photo waits its turn", () => {
+    // On a slow line a photo that was still loading was called failed after 20 s.
+    const source = getSource();
+    expect(source).toMatch(
+      /watch\(\(\) => \[fileState\.value\.phase, fileState\.value\.loadedBytes\], \(\) => \{\s*clearImageLoadTimer\(\);\s*syncImageLoadWatchdog\(\);/,
+    );
+    const start = source.indexOf("const imageSpinnerActive");
+    expect(source.slice(start, source.indexOf(");", start)))
+      .toContain("!(fileState.value.loading && fileState.value.phase === null)");
+  });
+
   it("guards the timeout write so a late objectUrl/error isn't clobbered", () => {
     const source = getSource();
     const start = source.indexOf("const syncImageLoadWatchdog");

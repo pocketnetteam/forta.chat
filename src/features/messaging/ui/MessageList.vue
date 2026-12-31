@@ -14,7 +14,7 @@ import { useFileDownload } from "../model/use-file-download";
 import { useScrollToMessage, toMessage } from "../model/use-scroll-to-message";
 import { useHistoryPagination } from "../model/use-history-pagination";
 import { isCacheLikelyStale, type RoomOpenBranch } from "../model/room-open-plan";
-import { runRoomOpenLoad, type RoomOpenLoadResult } from "../model/room-open-load";
+import { runRoomOpenLoad, ROOM_OPEN_BANNER_BUDGET_MS, type RoomOpenLoadResult } from "../model/room-open-load";
 import { createRoomOpenTrace } from "../model/room-open-trace";
 import { getChatDb, isChatDbReady } from "@/shared/lib/local-db";
 import { useToast } from "@/shared/lib/use-toast";
@@ -673,10 +673,10 @@ const waitForFirstEmission = (roomId: string, timeoutMs: number): Promise<boolea
     );
   });
 
-/** Resolve when the room shows any message, when the user switches away, or after `timeoutMs`. */
-const waitForAnyMessages = (roomId: string, timeoutMs: number): Promise<void> =>
+/** Resolve when `ready()` turns true, when the user switches away, or after `timeoutMs`. */
+const waitInRoom = (roomId: string, ready: () => boolean, timeoutMs: number): Promise<void> =>
   new Promise<void>((resolve) => {
-    if (chatStore.activeMessages.length > 0) {
+    if (ready()) {
       resolve();
       return;
     }
@@ -688,10 +688,8 @@ const waitForAnyMessages = (roomId: string, timeoutMs: number): Promise<void> =>
     };
     const timer = setTimeout(finish, timeoutMs);
     stop = watch(
-      () => [chatStore.activeMessages.length, chatStore.activeRoomId] as const,
-      ([len, activeId]) => {
-        if (activeId !== roomId || len > 0) finish();
-      },
+      () => chatStore.activeRoomId !== roomId || ready(),
+      (done) => { if (done) finish(); },
     );
   });
 
@@ -795,6 +793,10 @@ const openRoom = async (roomId: string | null) => {
     }
   }
 
+  /** The unread banner goes above the first unread message, which may be
+   *  older than the messages shown so far. */
+  const isBannerMissing = () => scrollToBanner && !virtualItems.value.some((item) => item.type === "unread-banner");
+
   // If no anchor was set, do normal load.
   // Guard: verify messages belong to the TARGET room, not stale liveQuery data
   // from the previous room (useLiveQuery intentionally keeps stale data during re-subscription).
@@ -831,8 +833,14 @@ const openRoom = async (roomId: string | null) => {
       // on login / after logout).
       hasClearedHistory: () => isChatDbReady() && !!getChatDb().eventWriter.getClearedAtTs(roomId),
       waitForFirstEmission: (ms) => waitForFirstEmission(roomId, ms),
+      loadFromMemory: () => chatStore.loadRoomMessages(roomId, { scrollback: false }),
+      needsOlder: () => isBannerMissing(),
+      loadOlder: () => Promise.race([
+        chatStore.prefetchNextBatch(roomId),
+        waitInRoom(roomId, () => !isBannerMissing(), ROOM_OPEN_BANNER_BUDGET_MS),
+      ]),
       loadFromNetwork: () => loadMessages(roomId),
-      waitForMessages: (ms) => waitForAnyMessages(roomId, ms),
+      waitForMessages: (ms) => waitInRoom(roomId, () => chatStore.activeMessages.length > 0, ms),
       hasMessages: () => chatStore.activeMessages.length > 0,
       setLoading: (value) => { loading.value = value; },
       trace: trace.mark,
@@ -861,7 +869,8 @@ const openRoom = async (roomId: string | null) => {
     void refreshInBackground();
   };
   const refreshInBackground = async () => {
-    if (!openResult || openResult.branch === "network" || isStale()) return;
+    // "memory" / "network": what the SDK holds was written a moment ago.
+    if (!openResult || openResult.branch === "network" || openResult.branch === "memory" || isStale()) return;
     if (usingDexie) {
       // Dexie knows its holes (plan 2026-09-28, stage 3): a continuous room
       // needs nothing — no parse, no network, no writes. Events the SDK holds
@@ -952,7 +961,11 @@ const openRoom = async (roomId: string | null) => {
 
     // Prefetch first batch of older messages into Dexie so they're
     // ready when user scrolls up — zero network latency on scroll path.
-    startPrefetch(roomId);
+    // A chat that shows only what sync brought gets the rest of its screen here.
+    startPrefetch(roomId, () => {
+      const list = getScrollContainer();
+      return !!list && list.scrollHeight > list.clientHeight + 1;
+    });
 
     // Grace period is now handled inside useUnreadBanner (dismiss lock).
 

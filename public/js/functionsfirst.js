@@ -3,10 +3,13 @@ RifTicker = function(){
     var queue = []
     var rif = null
     var empty = 0
+    // Forta Chat: runs only while there is something to do; it used to wake the phone 100 times a second for as long as the app ran.
+    var ticker = null
 
 
     self.add = function(f){
         var i = queue.push(f) - 1
+        if (!ticker) ticker = setInterval(exe, 10)
         return i
     }
 
@@ -58,13 +61,11 @@ RifTicker = function(){
             if (empty == 500){
                 queue.splice(0, queue.length);
                 empty = 0
+                clearInterval(ticker)
+                ticker = null
             }
         }
     }
-
-    setInterval(() => {
-        exe()
-    }, 10)
 
     return self
 }

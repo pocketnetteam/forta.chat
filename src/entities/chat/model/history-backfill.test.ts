@@ -131,6 +131,99 @@ describe("createHistoryBackfill", () => {
   });
 });
 
+describe("createHistoryBackfill — the opened room", () => {
+  /** Rooms with holes of `count` pages; each page comes when the test says so. */
+  const holes = (count: Record<string, number>) => {
+    const waiting: Array<{ id: string; answer: () => void }> = [];
+    const asked: string[] = [];
+    const left = new Map(Object.entries(count));
+    const startPass = async (id: string): Promise<BackfillPass> => ({
+      token: left.get(id) ? `t${left.get(id)}` : null,
+      fetchPage: (token) => new Promise((resolve) => {
+        asked.push(`${id} ${token}`);
+        waiting.push({ id, answer: () => {
+          const rest = left.get(id)! - 1;
+          left.set(id, rest);
+          resolve({ chunk: [ev("$x")], end: rest ? `t${rest}` : null });
+        } });
+      }),
+      ingestPage: async () => false,
+      saveToken: async () => {},
+    });
+    const answer = async (id: string) => {
+      const at = waiting.findIndex((w) => w.id === id);
+      waiting.splice(at, 1)[0].answer();
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    return { startPass, asked, answer };
+  };
+
+  it("does not wait for the page of another room, which goes on afterwards", async () => {
+    vi.useFakeTimers();
+    const { startPass, asked, answer } = holes({ "!a": 3, "!open": 2 });
+    const active: Array<string | null> = [];
+    const queuedAtStart: Array<[string, readonly string[]]> = [];
+    const bf = createHistoryBackfill({
+      canRun: () => true, startPass,
+      onActiveChange: (id) => { active.push(id); },
+      beforePass: (id, queued) => { queuedAtStart.push([id, queued]); },
+    });
+    bf.enqueue("!a");
+    bf.enqueue("!b");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(asked).toEqual(["!a t3"]);
+
+    bf.enqueue("!open", { front: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(asked).toEqual(["!a t3", "!open t2"]);
+    expect(active.at(-1)).toBe("!open");
+    expect(queuedAtStart.at(-1)).toEqual(["!open", []]); // its keys do not wait for those of the others
+
+    await answer("!a"); // the page that was on its way is used, the next one waits
+    expect(asked).toHaveLength(2);
+    await answer("!open");
+    await answer("!open");
+    await answer("!a");
+    await answer("!a");
+    expect(asked).toEqual(["!a t3", "!open t2", "!open t1", "!a t2", "!a t1"]);
+    await bf.whenIdle();
+    expect(active.at(-1)).toBeNull();
+  });
+
+  it("another room opened meanwhile takes over", async () => {
+    vi.useFakeTimers();
+    const { startPass, asked, answer } = holes({ "!first": 5, "!second": 1 });
+    const bf = createHistoryBackfill({ canRun: () => true, startPass });
+    bf.enqueue("!first", { front: true });
+    await vi.advanceTimersByTimeAsync(0);
+    bf.enqueue("!second", { front: true });
+    await vi.advanceTimersByTimeAsync(0);
+    await answer("!first");
+    expect(asked).toEqual(["!first t5", "!second t1"]);
+    await answer("!second");
+    expect(asked).toEqual(["!first t5", "!second t1", "!first t4"]);
+    bf.stop();
+  });
+
+  it("a failing pass of the opened room does not hold the others", async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { startPass, asked, answer } = holes({ "!a": 2 });
+    const bf = createHistoryBackfill({
+      canRun: () => true, maxAttempts: 1,
+      startPass: (id) => (id === "!open" ? Promise.reject(new Error("403")) : startPass(id)),
+    });
+    bf.enqueue("!a");
+    await vi.advanceTimersByTimeAsync(0);
+    bf.enqueue("!open", { front: true });
+    await vi.advanceTimersByTimeAsync(0);
+    await answer("!a");
+    expect(asked).toEqual(["!a t2", "!a t1"]);
+    warn.mockRestore();
+    bf.stop();
+  });
+});
+
 describe("createHistoryBackfill — giving up", () => {
   it("leaves a room alone after maxAttempts failed passes", async () => {
     vi.useFakeTimers();
