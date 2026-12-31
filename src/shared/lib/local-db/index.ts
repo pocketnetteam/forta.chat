@@ -345,6 +345,12 @@ export function isChatDbReady(): boolean {
   return currentKit !== null;
 }
 
+/** Address of the account whose DB is open now. It can differ from the signed-in
+ *  one for a moment while the account changes. */
+export function chatDbAccount(): string | null {
+  return currentKit && currentUserId;
+}
+
 /**
  * Destroy the local DB instance (on logout).
  * Closes the Dexie connection but does NOT delete data.

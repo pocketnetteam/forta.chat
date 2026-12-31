@@ -264,6 +264,8 @@ export class MessageRepository {
   /** Create a new message locally (pending sync).
    *  Atomically updates room preview so sidebar reflects the sent message instantly. */
   async createLocal(params: {
+    /** Only for a message that must not exist twice; the caller checks. */
+    clientId?: string;
     roomId: string;
     senderId: string;
     content: string;
@@ -278,7 +280,7 @@ export class MessageRepository {
     localBlobUrl?: string;
     uploadProgress?: number;
   }): Promise<LocalMessage> {
-    const clientId = crypto.randomUUID();
+    const clientId = params.clientId ?? crypto.randomUUID();
     const now = Date.now();
     const msgType = params.type ?? MessageType.text;
 
