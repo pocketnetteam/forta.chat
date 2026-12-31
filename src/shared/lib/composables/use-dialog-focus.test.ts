@@ -9,13 +9,13 @@ vi.mock("@/shared/lib/platform", () => platform);
 import { useDialogFocus } from "./use-dialog-focus";
 
 const Dialog = defineComponent({
-  props: { empty: Boolean },
-  setup() {
+  props: { empty: Boolean, show: { type: Boolean, default: true } },
+  setup(props) {
     const root = ref<HTMLElement>();
-    return { root, ...useDialogFocus(root) };
+    return { root, ...useDialogFocus(root, () => props.show) };
   },
   template: `
-    <div ref="root" tabindex="-1" @keydown="keepInside">
+    <div v-if="show" ref="root" tabindex="-1" @keydown="keepInside">
       <template v-if="!empty">
         <button id="first" /><button id="off" disabled /><a id="link" href="#" /><button id="last" /><button id="hidden" hidden />
       </template>
@@ -48,6 +48,19 @@ describe("useDialogFocus", () => {
     expect(document.activeElement).toBe(dialog.element);
     dialog.unmount();
     expect(document.activeElement!.id).toBe("before");
+  });
+
+  it("does the same for a dialog whose component stays", async () => {
+    focus("before");
+    const dialog = open({ show: false });
+    expect(document.activeElement!.id).toBe("before");
+    await dialog.setProps({ show: true });
+    expect(document.activeElement).toBe(dialog.element);
+    await dialog.setProps({ show: false });
+    expect(document.activeElement!.id).toBe("before");
+    focus("field");
+    dialog.unmount(); // it was closed before: the focus is somewhere else by now
+    expect(document.activeElement!.id).toBe("field");
   });
 
   it("keeps Tab inside, past what is hidden or disabled", () => {

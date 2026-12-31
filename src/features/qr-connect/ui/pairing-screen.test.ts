@@ -132,18 +132,21 @@ describe("the end", () => {
   it.each([
     ["expired", "pairing.failExpired"], ["late", "pairing.failLate"], ["refused", "pairing.failRefused"], ["used", "pairing.failUsed"],
     ["wrong", "pairing.failWrong"], ["other", "pairing.failOther"], ["left", "pairing.failLeft"], ["noAnswer", "pairing.failNoAnswer"],
-  ] as const)("explains %s, with the computer's own words as text, and asks for a new code", (failure, text) => {
+  ] as const)("explains %s, with the computer's own words as text, and asks for a new code", async (failure, text) => {
     const screen = open({ phase: "failed", failure, sentence: "<b>Too $& late</b>" });
     expect(screen.text()).toContain(text);
     expect(screen.get("blockquote").text()).toContain("<b>Too $& late</b>");
     expect(screen.text()).toContain("pairing.newCode");
     expect(button(screen, "pairing.tryAgain")).toBeUndefined();
     expect(spoken(screen)).toContain(text);
+    await button(screen, "pairing.scanNewCode")!.trigger("click");
+    expect(screen.emitted("scan")).toHaveLength(1);
   });
 
   it("tries the same code again when that can help", async () => {
     const screen = open({ phase: "failed", failure: "notSent", canRepeat: true });
     expect(screen.text()).not.toContain("pairing.newCode");
+    expect(button(screen, "pairing.scanNewCode")).toBeUndefined();
     await button(screen, "pairing.tryAgain")!.trigger("click");
     expect(repeat).toHaveBeenCalledTimes(1);
   });
@@ -152,6 +155,7 @@ describe("the end", () => {
     const screen = open({ phase: "failed", failure: "ownAccount" });
     expect(screen.text()).toContain("pairing.failOwnAccount");
     expect(screen.text()).not.toContain("pairing.newCode");
+    expect(button(screen, "pairing.scanNewCode")).toBeUndefined();
     expect(screen.find("blockquote").exists()).toBe(false);
   });
 });

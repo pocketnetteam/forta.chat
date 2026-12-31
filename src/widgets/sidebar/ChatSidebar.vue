@@ -6,6 +6,7 @@ import { useChannelStore } from "@/entities/channel";
 import { useAiChatStore } from "@/entities/ai-chat";
 import { useLocalAiStore } from "@/entities/local-ai";
 import { InviteModal } from "@/features/invite";
+import { QrCodeButton } from "@/features/qr-connect";
 import { useWalletStore } from "@/features/wallet";
 import { useChatStore, resolveCachedRoomsAddress } from "@/entities/chat";
 import { useAuthStore } from "@/entities/auth";
@@ -322,7 +323,7 @@ const isWalletLoading = computed(
           <div
             v-else
             key="header"
-            class="flex h-14 shrink-0 items-center gap-3 border-b border-neutral-grad-0 px-3"
+            class="flex h-14 shrink-0 items-center gap-1 border-b border-neutral-grad-0 px-3"
           >
             <ConnectionStatusHeader />
 
@@ -336,6 +337,8 @@ const isWalletLoading = computed(
               :has-error="walletStore.status === 'error'"
               @refresh="walletStore.refresh()"
             />
+
+            <QrCodeButton />
 
             <!-- New AI chat — contextual header button, only on the AI tab
                  (roadmap 4.3). Starts a chat immediately, no modal, like

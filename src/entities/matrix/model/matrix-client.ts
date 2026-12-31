@@ -1604,6 +1604,18 @@ export class MatrixClientService {
     }
   }
 
+  /** Take a user off the ignore list. Throws when the list is not there or the
+   *  server does not accept the new one. */
+  async unignoreMatrixUser(userId: string): Promise<void> {
+    if (!this.client) throw new Error("Client not initialized");
+    const client = this.client as unknown as {
+      getIgnoredUsers(): string[];
+      setIgnoredUsers(userIds: string[]): Promise<unknown>;
+    };
+    // Not getIgnoredMatrixUserIds: its empty list after a failure would unblock everybody.
+    await client.setIgnoredUsers(client.getIgnoredUsers().filter((id) => id !== userId));
+  }
+
   /** Convert address to Matrix user ID */
   matrixId(address: string, domain?: string): string {
     return `@${address}:${domain ?? MATRIX_SERVER}`;

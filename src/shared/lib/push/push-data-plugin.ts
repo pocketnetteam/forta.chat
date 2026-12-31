@@ -45,6 +45,8 @@ interface PushDataPlugin extends Plugin {
    *  system-owned (the channel is immutable), so this is the canonical place
    *  to manage notification sound. */
   openNotificationSettings(): Promise<void>;
+  /** Android: the system's page about this app, with its permissions. */
+  openAppSettings(): Promise<void>;
   /** O10: can the incoming-call screen still take over the display? Android 14+
    *  revokes USE_FULL_SCREEN_INTENT for sideloaded apps and the ringer degrades
    *  to a heads-up card; `manageable` says a system screen exists to grant it.

@@ -89,12 +89,13 @@ describe("classifyScan — everything else", () => {
     }
   });
 
-  it("shows no more than a few lines and no hidden characters", () => {
-    const scan = classifyScan(`abc\u202Egnp.exe\n\n${"y".repeat(3000)}`, ME);
-    expect(scan.kind).toBe("text");
-    const { text } = scan as { text: string };
-    expect(text.startsWith("abc gnp.exe yyy")).toBe(true);
-    expect(text).toHaveLength(500);
+  it("hides nothing of a text and keeps its lines", () => {
+    expect(classifyScan("abc\u202Egnp.exe\r\n\u200Bline 2\n", ME)).toEqual({ kind: "text", text: "abc gnp.exe\n line 2" });
+  });
+
+  it("shows a link as it will be opened, and offers none with hidden characters", () => {
+    expect(classifyScan("https://example.com/\u043Ea", ME)).toMatchObject({ url: "https://example.com/%D0%BEa" });
+    expect(kind("https://example.com/a\u202Eb")).toBe("text");
   });
 
   it("tells one code from another by a key without the pairing code", () => {

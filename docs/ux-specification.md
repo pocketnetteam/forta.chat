@@ -1395,13 +1395,34 @@ Private-key auth also supports QR handoff between one's own devices
   `private:<key>` as a QR with an explicit "never share this QR" warning and
   auto-hides/clears the canvas when the tab loses visibility or the key
   changes (`use-qr-visibility.ts`).
-- **Share profile QR (public)** — separately, `ShareProfileQrButton` on the
-  Profile page and in Profile Edit opens `ProfileQrModal` with a QR of the
-  public invite URL (no private key) plus copy-link.
 
 The login QR contains the account private key (full account access), so the UI
 warns against sending it in chats or saving screenshots; it is meant to be
 shown only to the user's own other device.
+
+### 12.5 QR Codes for People and Bastywin (shipped 2026-12)
+
+`src/features/qr-connect/`: full-screen on a phone, a card in the middle of a
+bigger window. The cross, Escape and Android Back close one screen.
+
+- **My QR code** — one tap from the headers of the chat list, the contacts and
+  the settings (`QrCodeButton`), and from the profile (`ShareProfileQrButton`).
+  Avatar, name, the code of the public invite link, the address; Share (a
+  picture of the code with the link in its caption), Copy link, Scan QR code.
+  The code is black on white in both themes.
+- **Scanner** — the camera in full view with a frame, Gallery, Light where the
+  phone has one, My QR code. Without a permission or a camera it says so in
+  plain words and still reads pictures. During a call it leaves the camera alone.
+- **Person** — what a scan, the phone's own camera or a tapped invite link
+  opens: avatar, name, address and one button, "Message". Nothing reaches the
+  other person before that tap; a chat that is there already opens by itself.
+  Not registered, deleted, blocked ("Unblock" instead) and offline are said on
+  the card.
+- **A code that is no contact** — one's own, a key or sign-in code (its content
+  is dropped and never shown), a damaged one, a website (the real host; opens
+  only on a tap), any other text. A link to a group asks before joining.
+- **Bastywin** — "Connect to Bastywin on this computer?" with both accounts,
+  then three steps and the answer of the computer.
 
 ---
 

@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMemoryHistory, createRouter } from "vue-router";
 
 const toast = vi.fn();
@@ -21,10 +21,15 @@ const open = async (path: string) => {
   return router.currentRoute.value.fullPath;
 };
 
+const onOpen = vi.fn();
+const listener = (event: Event) => onOpen((event as CustomEvent).detail);
+
 beforeEach(() => {
   localStorage.clear();
-  toast.mockClear();
+  vi.clearAllMocks();
+  window.addEventListener("forta:open-link", listener);
 });
+afterEach(() => { window.removeEventListener("forta:open-link", listener); });
 
 describe("/invite in a browser", () => {
   it("keeps the person for after the sign-in", async () => {
@@ -33,10 +38,16 @@ describe("/invite in a browser", () => {
     expect(toast).not.toHaveBeenCalled();
   });
 
+  it("tells an app that is running already, with nothing of the link but the address", async () => {
+    await open(`/invite?ref=${ADDRESS}&utm=x&evil=${encodeURIComponent("<script>")}`);
+    expect(onOpen).toHaveBeenCalledExactlyOnceWith(`https://forta.chat/invite?ref=${ADDRESS}`);
+  });
+
   it("drops what is no address", async () => {
     for (const ref of ["", "x", `${ADDRESS}<script>`, "../../evil", "P".repeat(41)]) await open(`/invite?ref=${encodeURIComponent(ref)}`);
     await open("/invite");
     expect({ ...localStorage }).toEqual({});
+    expect(onOpen).not.toHaveBeenCalled();
   });
 
   it.each([`bw=1&pair=${CODE}`, `bw=2&pair=${CODE}`, `pair=${CODE.slice(3)}`, "bw=1"])(
@@ -44,5 +55,6 @@ describe("/invite in a browser", () => {
       expect(await open(`/invite?ref=${ADDRESS}&${query}`)).toBe("/welcome");
       expect({ ...localStorage }).toEqual({});
       expect(toast).toHaveBeenCalledWith("pairing.scanInApp", "info", expect.any(Number));
+      expect(onOpen).not.toHaveBeenCalled();
     });
 });

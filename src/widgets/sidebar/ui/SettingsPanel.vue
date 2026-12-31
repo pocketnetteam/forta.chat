@@ -29,6 +29,7 @@ import {
 } from "@/features/bug-report";
 import { getLocalIssueCache } from "@/shared/lib/bug-report";
 import { BastyonInteropBanner } from "@/features/bastyon-interop";
+import { QrCodeButton } from "@/features/qr-connect";
 import { useSidebarTab } from "../model/use-sidebar-tab";
 
 // App updater Capacitor plugin (Android sideload only; absent on Play builds)
@@ -176,7 +177,8 @@ const handleLogout = () => {
     <div
       class="flex h-14 shrink-0 items-center border-b border-neutral-grad-0 px-4"
     >
-      <span class="text-base font-semibold text-text-color">{{ t("settings.title") }}</span>
+      <span class="flex-1 text-base font-semibold text-text-color">{{ t("settings.title") }}</span>
+      <QrCodeButton />
     </div>
 
     <!-- Scrollable content -->

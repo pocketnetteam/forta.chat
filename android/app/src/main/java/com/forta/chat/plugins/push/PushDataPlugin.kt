@@ -437,11 +437,7 @@ class PushDataPlugin : Plugin() {
                     }
                 )
             }
-            add(
-                Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                    data = android.net.Uri.fromParts("package", ctx.packageName, null)
-                }
-            )
+            add(appDetailsIntent())
         }
         for (intent in intents) {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -454,6 +450,22 @@ class PushDataPlugin : Plugin() {
             }
         }
         call.reject("No settings activity could be opened")
+    }
+
+    private fun appDetailsIntent() =
+        Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = android.net.Uri.fromParts("package", context.packageName, null)
+        }
+
+    /** The system's page about this app. A permission refused for good is granted only there. */
+    @PluginMethod
+    fun openAppSettings(call: PluginCall) {
+        try {
+            context.startActivity(appDetailsIntent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            call.resolve()
+        } catch (e: Exception) {
+            call.reject("No settings activity could be opened", e)
+        }
     }
 
     /**

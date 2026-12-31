@@ -7,6 +7,7 @@ import { PostCard } from "@/features/post-player";
 import { CollectionCard } from "@/features/collection-preview";
 import { ProfileLinkCard, RoomLinkCard, TransactionLinkCard } from "@/features/bastyon-link-preview";
 import { isBastyonBlockUrl } from "@/shared/lib/bastyon-link";
+import { openOwnLink } from "@/shared/lib/open-link-request";
 import { splitByQuery, type TextPart } from "@/shared/lib/utils/highlight";
 import type { LinkPreview } from "@/entities/chat";
 import { useChatStore } from "@/entities/chat";
@@ -60,6 +61,7 @@ function openExternalLink(href: string): void {
 async function handleLinkClick(event: MouseEvent, href: string): Promise<void> {
   event.preventDefault();
   event.stopPropagation();
+  if (openOwnLink(href)) return;
   if (!Capacitor.isNativePlatform()) {
     openExternalLink(href);
     return;

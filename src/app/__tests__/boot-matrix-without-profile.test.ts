@@ -32,9 +32,9 @@ describe("App boot — Matrix does not wait for the proxy when the profile is ca
     expect(decl).toContain("authStore.hasCachedOwnProfile()");
   });
 
-  it("still finishes the profile before referral / join links", () => {
+  it("still finishes the profile before join links", () => {
     const src = appSrc();
-    expect(src.indexOf("await profileLoad;\n  await processReferral();")).toBeGreaterThan(-1);
+    expect(src.indexOf("await profileLoad;\n  processJoinRoom();")).toBeGreaterThan(-1);
   });
 
   it("counts the profile as cached only with all encryption keys and the account id", () => {

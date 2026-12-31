@@ -30,7 +30,11 @@ export function useAccountLookup(address: string) {
   };
 
   void ask();
-  watch(isOnline, (online) => { if (online && !isSettled()) void ask(); });
+  watch(isOnline, (online) => {
+    if (!online || isSettled()) return;
+    state.value = "loading"; // what was said without a connection says nothing
+    void ask();
+  });
   onScopeDispose(() => {
     isDisposed = true;
     clearTimeout(timer);

@@ -5,8 +5,6 @@ import { useChatStore } from "@/entities/chat";
 
 // Run storage migration before any store initialization
 migrateAll();
-import { useUserStore } from "@/entities/user/model";
-import { useContacts } from "@/features/contacts";
 import { useToast } from "@/shared/lib/use-toast";
 import Toast from "@/shared/ui/toast/Toast.vue";
 import TitleBar from "@/widgets/title-bar/TitleBar.vue";
@@ -28,7 +26,7 @@ import RegistrationStepper from "@/features/auth/ui/RegistrationStepper.vue";
 import { AppDownloadBanner } from "@/features/app-download-banner";
 import { WebUpdateBanner } from "@/features/web-update-banner";
 import { ProxyLocalOfferDialog } from "@/features/settings";
-import { OPEN_LINK_EVENT, QrConnectHost, useQrConnectStore } from "@/features/qr-connect";
+import { QrConnectHost, useQrConnectStore } from "@/features/qr-connect";
 import {
   BugReportStatusSheet,
   useBugReportStatus,
@@ -47,6 +45,7 @@ import { useElectronUnreadBadge } from "@/shared/lib/composables/use-electron-un
 import { registerDeepLinkHandlers } from "@/app/providers/initializers/deep-link-handler";
 import { setNotificationClickHandler } from "@/shared/lib/notifications/web-notifier";
 import { JOIN_ROOM_REQUEST_EVENT } from "@/shared/lib/join-room-request";
+import { OPEN_LINK_EVENT } from "@/shared/lib/open-link-request";
 import { AppPages, AppRoutes, EAppProviders } from "./providers";
 
 const { t } = useI18n();
@@ -169,36 +168,6 @@ const cancelJoinRoom = () => {
   pendingJoinRoomId.value = null;
 };
 
-const processReferral = async () => {
-  if (!authStore.isAuthenticated || !authStore.matrixReady) return;
-
-  const ref = localStorage.getItem("bastyon-chat-referral");
-  if (!ref) return;
-
-  // Remove immediately to prevent duplicate processing
-  localStorage.removeItem("bastyon-chat-referral");
-
-  // Don't create chat with yourself
-  if (ref === authStore.address) return;
-
-  try {
-    // Eagerly load inviter's profile so name/avatar appear immediately in chat list
-    useUserStore().loadUserIfMissing(ref);
-
-    const { getOrCreateRoom } = useContacts();
-    const roomId = await getOrCreateRoom(ref);
-    if (roomId) {
-      router.push({ name: "ChatPage" });
-      showToast(t("invite.accepted"), "success");
-    } else {
-      showToast(t("invite.acceptFailed"), "error");
-    }
-  } catch (e) {
-    console.error("[App] referral processing error:", e);
-    showToast(t("invite.acceptFailed"), "error");
-  }
-};
-
 // Handle push notification tap → navigate to specific chat room
 // WEE-44 / forta-bugs#790: the tap target is unambiguously the chat itself,
 // not the room list. Two changes from the previous flow:
@@ -300,7 +269,6 @@ watch(
   () => authStore.matrixReady,
   (ready) => {
     if (ready) {
-      if (localStorage.getItem("bastyon-chat-referral")) processReferral();
       if (localStorage.getItem("bastyon-chat-join-room")) processJoinRoom();
       processPendingPushRoom();
       const pendingShare = consumeShareData();
@@ -414,16 +382,10 @@ onMounted(async () => {
   // Deep-link handlers: Capacitor's appUrlOpen / Electron deep-link:open are
   // already wired from main.ts. Now that the router is mounted, install the
   // actual invite/join callbacks — any URLs buffered during cold-start drain
-  // here. We funnel them through the same localStorage slots that route
-  // guards use, so the single processReferral/processJoinRoom pipeline
-  // handles both deep-link sources.
+  // here. The router's /invite and /join end in the same two pipelines:
+  // the QR screens, which wait for a sign-in themselves, and processJoinRoom.
   registerDeepLinkHandlers({
-    onInvite: ({ address }) => {
-      localStorage.setItem("bastyon-chat-referral", address);
-      if (authStore.isAuthenticated && authStore.matrixReady) {
-        processReferral();
-      }
-    },
+    onInvite: ({ address }) => qrConnect.openPerson(address),
     onJoin: ({ roomId }) => requestJoin(roomId),
     onPairing: (target) => qrConnect.openPairing(target),
     onMalformed: () => {
@@ -494,10 +456,9 @@ onMounted(async () => {
       .catch((e) => console.warn("[App] push settle for signed-out launch failed:", e));
   }
 
-  // Process referral / join links after Matrix is ready (and the profile, as before)
+  // Process join links after Matrix is ready (and the profile, as before)
   await profileLoad;
-  await processReferral();
-  await processJoinRoom();
+  processJoinRoom();
 });
 
 onUnmounted(() => {
@@ -561,7 +522,7 @@ onUnmounted(() => {
       @close="handleBugStatusSheetClose"
     />
     <ProxyLocalOfferDialog />
-    <QrConnectHost v-if="qrConnect.isPairingOpen" />
+    <QrConnectHost v-if="qrConnect.isOpen" />
   </div>
 </template>
 

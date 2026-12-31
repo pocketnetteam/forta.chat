@@ -11,7 +11,7 @@ import AccountLine from "./AccountLine.vue";
 import QrScreen from "./QrScreen.vue";
 
 const props = defineProps<{ session: PairingSession }>();
-const emit = defineEmits<{ back: []; openChat: [roomId: string] }>();
+const emit = defineEmits<{ back: []; scan: []; openChat: [roomId: string] }>();
 
 const { t } = useI18n();
 const auth = useAuthStore();
@@ -41,8 +41,8 @@ const FAILURES: Record<PairingFailure, TranslationKey> = {
   left: "pairing.failLeft",
   noAnswer: "pairing.failNoAnswer",
 };
-/** These say themselves what to do. */
-const NEEDS_NO_NEW_CODE: PairingFailure[] = ["ownAccount", "noChat", "notSent"];
+const needsNewCode = computed(() =>
+  !!view.value.failure && view.value.failure !== "ownAccount" && !view.value.canRepeat);
 
 /** Why the person cannot agree yet. */
 const obstacle = computed<TranslationKey | null>(() => {
@@ -86,7 +86,7 @@ const announcement = computed(() => {
 
     <div class="flex flex-col items-center gap-3 pb-5 pt-1 text-center">
       <div
-        class="flex h-16 w-16 items-center justify-center rounded-full text-white [@media(max-height:480px)]:hidden"
+        class="flex h-16 w-16 items-center justify-center rounded-full text-white low:hidden"
         :class="{
           'bg-color-good': view.phase === 'connected',
           'bg-color-bad': view.phase === 'failed',
@@ -148,7 +148,7 @@ const announcement = computed(() => {
         <p class="pb-1 text-xs text-text-on-main-bg-color">{{ t("pairing.computerSays") }}</p>
         <p dir="auto" class="break-words">{{ view.sentence }}</p>
       </blockquote>
-      <p v-if="view.failure && !NEEDS_NO_NEW_CODE.includes(view.failure)" class="text-sm text-text-on-main-bg-color">{{ t("pairing.newCode") }}</p>
+      <p v-if="needsNewCode" class="text-sm text-text-on-main-bg-color">{{ t("pairing.newCode") }}</p>
     </div>
 
     <!-- Bastywin's question on the computer shows the same: the person can compare. -->
@@ -161,9 +161,9 @@ const announcement = computed(() => {
     <template #footer>
       <template v-if="view.phase === 'confirm'">
         <p class="pb-1 text-center text-sm font-medium leading-relaxed text-text-color">{{ t("pairing.warning") }}</p>
-        <div class="grid grid-cols-2 gap-2">
-          <Button size="lg" variant="secondary" class="!px-2" @click="emit('back')">{{ t("common.cancel") }}</Button>
-          <Button size="lg" class="!px-2" :disabled="!!obstacle || account === 'loading'" @click="session.confirm()">{{ t("pairing.connect") }}</Button>
+        <div class="grid grid-cols-2 gap-2 low-wide:grid-cols-1">
+          <Button size="lg" variant="secondary" @click="emit('back')">{{ t("common.cancel") }}</Button>
+          <Button size="lg" :disabled="!!obstacle || account === 'loading'" @click="session.confirm()">{{ t("pairing.connect") }}</Button>
         </div>
       </template>
       <template v-else-if="view.phase === 'connected'">
@@ -172,6 +172,10 @@ const announcement = computed(() => {
       </template>
       <template v-else-if="view.canRepeat">
         <Button size="lg" @click="session.repeat()">{{ t("pairing.tryAgain") }}</Button>
+        <Button size="lg" variant="ghost" @click="emit('back')">{{ t("common.close") }}</Button>
+      </template>
+      <template v-else-if="needsNewCode">
+        <Button size="lg" @click="emit('scan')">{{ t("pairing.scanNewCode") }}</Button>
         <Button size="lg" variant="ghost" @click="emit('back')">{{ t("common.close") }}</Button>
       </template>
       <Button v-else size="lg" variant="secondary" @click="emit('back')">

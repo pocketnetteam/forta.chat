@@ -20,7 +20,6 @@ export type Scan =
 
 /** A QR code holds up to 4296 characters. More comes only from a crafted link. */
 const MAX_TEXT = 4296;
-const MAX_SHOWN = 500;
 
 const HEX_KEY_RE = /^(0x)?[0-9a-f]{64}([0-9a-f]{64})?$/i;
 const WIF_KEY_RE = /^[1-9A-HJ-NP-Za-km-z]{51,52}$/;
@@ -30,8 +29,9 @@ const WIF_INSIDE_RE = /(^|[^1-9A-HJ-NP-Za-km-z])[2569cKL][1-9A-HJ-NP-Za-km-z]{50
 const EXTENDED_KEY_RE = /[a-z]prv[1-9A-HJ-NP-Za-km-z]{60,}/;
 const PHRASE_LENGTHS = [12, 15, 18, 21, 24];
 const ADDRESS_RE = /^P[1-9A-HJ-NP-Za-km-z]{33}$/;
+/** Without them a code cannot reverse or hide a part of itself on the screen. */
 // eslint-disable-next-line no-control-regex
-const INVISIBLE_RE = /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF\uFFF9-\uFFFB]+/g;
+const INVISIBLE_RE = /[\u0000-\u0009\u000B-\u001F\u007F-\u009F\u00AD\u061C\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF\uFFF9-\uFFFB]+/g;
 
 /** The sign-in code (`private:<key>`, entities/auth/lib/login-qr) however it is
  *  written, and the bare keys and recovery phrases other apps put into codes. */
@@ -41,12 +41,6 @@ function isSecret(text: string): boolean {
   if (HEX_KEY_RE.test(compact) || WIF_KEY_RE.test(compact) || WIF_INSIDE_RE.test(text)) return true;
   const words = text.toLowerCase().split(/[\s,]+/);
   return PHRASE_LENGTHS.includes(words.length) && words.every((word) => /^[a-z]{3,8}$/.test(word));
-}
-
-/** Visible characters only — a code must not reverse or hide a part of itself. */
-function toShown(text: string): string {
-  const chars = Array.from(text.replace(/\s+/g, " ").trim());
-  return chars.length > MAX_SHOWN ? `${chars.slice(0, MAX_SHOWN - 1).join("")}…` : chars.join("");
 }
 
 function parseWebLink(text: string): URL | null {
@@ -73,7 +67,7 @@ function classifyTarget(target: DeepLinkTarget, ownAddress: string | null): Scan
 
 export function classifyScan(raw: string, ownAddress: string | null = null): Scan {
   if (typeof raw !== "string" || raw.length > MAX_TEXT) return { kind: "damaged" };
-  const text = raw.replace(INVISIBLE_RE, " ").trim();
+  const text = raw.replace(/\r\n?/g, "\n").replace(INVISIBLE_RE, " ").trim();
   if (!text) return { kind: "damaged" };
   // First of all: nothing below may ever see a key.
   if (isSecret(text)) return { kind: "secret" };
@@ -89,8 +83,8 @@ export function classifyScan(raw: string, ownAddress: string | null = null): Sca
 
   // The parsed form: a look-alike host shows as xn--…, "forta.chat@evil.com" as evil.com.
   const link = parseWebLink(text);
-  if (link) return { kind: "link", url: toShown(link.href), host: link.hostname };
-  return { kind: "text", text: toShown(text) };
+  if (link) return { kind: "link", url: link.href, host: link.hostname };
+  return { kind: "text", text };
 }
 
 /** The same code still in front of the camera? Holds nothing secret. */

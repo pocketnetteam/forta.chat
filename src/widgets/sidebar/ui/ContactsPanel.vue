@@ -6,6 +6,7 @@ import Avatar from "@/shared/ui/avatar/Avatar.vue";
 import { useResolvedRoomName } from "@/entities/chat/lib/use-resolved-room-name";
 import { isUnresolvedName } from "@/entities/chat/lib/chat-helpers";
 import { ContactSearch } from "@/features/contacts";
+import { QrCodeButton } from "@/features/qr-connect";
 import { useMobile } from "@/shared/lib/composables/use-media-query";
 import { requestFocusNextTick } from "@/shared/lib/keyboard";
 import { RecycleScroller } from "vue-virtual-scroller";
@@ -196,6 +197,7 @@ const toggleSearch = () => {
       class="flex h-14 shrink-0 items-center gap-1 border-b border-neutral-grad-0 px-4"
     >
       <span class="flex-1 text-base font-semibold text-text-color">{{ t("nav.contacts") }}</span>
+      <QrCodeButton />
       <button
         class="btn-press flex h-11 w-11 items-center justify-center rounded-full text-text-on-main-bg-color transition-colors hover:bg-neutral-grad-0"
         :title="t('contacts.addContact')"
