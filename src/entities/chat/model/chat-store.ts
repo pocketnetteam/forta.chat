@@ -3556,6 +3556,8 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     if (!matrixService.isReady() || !kit) {
       return;
     }
+    // A list built now would lack chats; the refresh of "PREPARED" is next.
+    if (matrixService.hasAllRooms?.() === false) return;
 
     refreshIgnoredMatrixUserCache();
 
