@@ -6982,10 +6982,11 @@ export const useChatStore = defineStore(NAMESPACE, () => {
    * One page of older history for scroll-up, from the token stored in Dexie:
    * the SDK's in-memory timeline no longer grows with pagination, and after a
    * restart the page continues where the last one ended. The first token comes
-   * from `/context` of the oldest stored message (or the live timeline when
-   * nothing is stored). Resolves true while more history exists, false at
-   * the start of the room; undefined when no token can be found (caller
-   * falls back to SDK scrollback). Throws on network errors.
+   * from the live timeline when that begins with the oldest stored message (or
+   * nothing is stored), else from `/context` of that message. Resolves true
+   * while more history exists, false at the start of the room; undefined when
+   * no token can be found (caller falls back to SDK scrollback). Throws on
+   * network errors.
    */
   const pageOlderFromServer = async (roomId: string): Promise<boolean | undefined> => {
     const dbKit = chatDbKitRef.value;
@@ -6998,13 +6999,17 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     let token = room.paginationToken;
     if (!token) {
       const oldest = await dbKit.messages.getOldestServerMessage(roomId, dbKit.eventWriter.getClearedAtTs(roomId));
-      if (oldest?.eventId) {
-        token = (await openSpan(roomId, "token", matrixService.fetchTokenBefore(roomId, oldest.eventId))) ?? undefined;
-      } else {
+      // The live timeline leads to what precedes it: no request when it begins
+      // with our oldest message — every chat first opened after a sync.
+      const [firstLiveRowId] = describeTimeline(liveTimelineRaws(roomId)).rowEventIds;
+      if (!oldest?.eventId || oldest.eventId === firstLiveRowId) {
         const matrixRoom = matrixService.getRoom(roomId) as
           | { getLiveTimeline?: () => { getPaginationToken?: (dir: string) => string | null } }
           | null;
         token = matrixRoom?.getLiveTimeline?.()?.getPaginationToken?.("b") ?? undefined;
+      }
+      if (!token && oldest?.eventId) {
+        token = (await openSpan(roomId, "token", matrixService.fetchTokenBefore(roomId, oldest.eventId))) ?? undefined;
       }
     }
     if (!token) return undefined;
@@ -7348,16 +7353,35 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     }
   };
 
+  /** Running prefetches. Per room: with one flag for all, a chat opened while
+   *  the previous one was still loading got no page at all and stayed at the
+   *  few messages of the first sync — too short to scroll for more. */
+  const prefetchRuns = new Map<string, { visit: number; done: Promise<boolean> }>();
+
   /** Prefetch one batch of older messages into Dexie (background, no UI).
-   *  Calls Matrix scrollback once (25 messages), writes to IndexedDB only.
    *  Does NOT touch any reactive UI state — data sits silently in Dexie
    *  until expandMessageWindow() reads it on scroll-up.
    *  Returns true if there are more messages to fetch. */
-  let prefetchInFlight = false;
-  const PREFETCH_LOOKAHEAD_ROWS = 50;
   const prefetchNextBatch = async (roomId: string): Promise<boolean> => {
-    if (prefetchInFlight) return true;
-    prefetchInFlight = true;
+    const visit = roomVisitGeneration;
+    const running = prefetchRuns.get(roomId);
+    if (running?.visit === visit) return running.done;
+    const run = {
+      visit,
+      // Opened again while the last visit's page is still on its way: use that
+      // one instead of asking for it twice.
+      done: (running?.done ?? Promise.resolve(true)).then(() => prefetchOlderHistory(roomId)),
+    };
+    prefetchRuns.set(roomId, run);
+    try {
+      return await run.done;
+    } finally {
+      if (prefetchRuns.get(roomId) === run) prefetchRuns.delete(roomId);
+    }
+  };
+
+  const PREFETCH_LOOKAHEAD_ROWS = 50;
+  const prefetchOlderHistory = async (roomId: string): Promise<boolean> => {
     try {
       const matrixService = getMatrixClientService();
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -7418,8 +7442,6 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     } catch (e) {
       console.warn("[chat-store] prefetchNextBatch error:", e);
       return false;
-    } finally {
-      prefetchInFlight = false;
     }
   };
 

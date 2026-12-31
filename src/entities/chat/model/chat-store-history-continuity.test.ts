@@ -34,10 +34,11 @@ const reaction = (id: string, target: string, ts: number): Raw => ({
 
 let liveEvents: Raw[] = [];
 let liveBackToken: string | null = null;
-let pages: Record<string, { chunk: Raw[]; end: string | null }> = {};
+let pages: Record<string, { chunk: Raw[]; end: string | null; after?: Promise<void> }> = {};
 const fetchMessagesPage = vi.fn(async (_room: string, from: string, _limit: number) => {
   const page = pages[from];
   if (!page) throw new Error(`no page ${from}`);
+  await page.after;
   return { chunk: page.chunk.map((e) => ({ ...e })), end: page.end };
 });
 const fetchTokenBefore = vi.fn(async (_room: string, _eventId: string): Promise<string | null> => "ctx0");
@@ -239,6 +240,64 @@ describe("scroll-up from the stored token", () => {
     await db.rooms.update(ROOM, { hasMoreHistory: false, paginationToken: undefined });
     await expect(store.loadMoreMessages(ROOM)).resolves.toBe(false);
     expect(fetchMessagesPage).not.toHaveBeenCalled();
+  });
+});
+
+describe("older history of the chat being opened", () => {
+  const OTHER = "!b:s";
+
+  it("starts from the SDK's token when its timeline begins with the oldest stored message", async () => {
+    await db.messages.bulkAdd([storedRow("$n1", 1_000), storedRow("$n2", 1_100)]);
+    liveEvents = [reaction("$r", "$h1", 900), text("$n1", 1_000), text("$n2", 1_100)];
+    liveBackToken = "b0";
+    pages = { b0: { chunk: [text("$h1", 500)], end: "b1" } };
+    store.activeRoomId = ROOM;
+
+    await expect(store.prefetchNextBatch(ROOM)).resolves.toBe(true);
+
+    expect(fetchTokenBefore).not.toHaveBeenCalled(); // one round trip less
+    expect(await storedIds()).toContain("$h1");
+    expect((await room())?.paginationToken).toBe("b1");
+  });
+
+  it("asks the server where to start when Dexie reaches further back than the SDK", async () => {
+    await db.messages.bulkAdd([storedRow("$old", 100), storedRow("$n1", 1_000)]);
+    liveEvents = [text("$n1", 1_000)];
+    liveBackToken = "b0";
+    pages = { ctx0: { chunk: [text("$h1", 50)], end: null } };
+    store.activeRoomId = ROOM;
+
+    await store.prefetchNextBatch(ROOM);
+
+    expect(fetchTokenBefore).toHaveBeenCalledWith(ROOM, "$old");
+    expect(fetchMessagesPage).toHaveBeenCalledWith(ROOM, "ctx0", 50);
+  });
+
+  it("loads while the previous chat is still loading, and asks for a page only once", async () => {
+    await db.rooms.bulkPut([roomRow({ paginationToken: "pa" }), roomRow({ id: OTHER, paginationToken: "pb" })]);
+    let release = () => {};
+    pages = {
+      pa: { chunk: [text("$a1", 500)], end: "pa2", after: new Promise((resolve) => { release = resolve; }) },
+      pa2: { chunk: [], end: null },
+      pb: { chunk: [{ ...text("$b1", 500), room_id: OTHER }], end: null },
+    };
+    const asked = (token: string) => fetchMessagesPage.mock.calls.filter(([, from]) => from === token).length;
+
+    store.setActiveRoom(ROOM);
+    const first = store.prefetchNextBatch(ROOM);
+    await vi.waitFor(() => expect(asked("pa")).toBe(1));
+
+    // It used to answer "a prefetch is running" and stay at the messages of the first sync.
+    store.setActiveRoom(OTHER);
+    await store.prefetchNextBatch(OTHER);
+    expect(await messages.getByEventId("$b1")).toBeTruthy();
+
+    store.setActiveRoom(ROOM); // back again while its page is still on the way
+    const again = store.prefetchNextBatch(ROOM);
+    release();
+    await Promise.all([first, again]);
+    expect(await messages.getByEventId("$a1")).toBeTruthy();
+    expect(asked("pa")).toBe(1);
   });
 });
 
