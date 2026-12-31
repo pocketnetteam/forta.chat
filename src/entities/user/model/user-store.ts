@@ -61,21 +61,42 @@ function getAppInit() {
  */
 const profilePool = new PromisePool<void>();
 
-/** Debounced persistence to localStorage */
+/** How long profile changes are collected before they are stored. The record is
+ *  written as a whole (over a megabyte for a thousand people), and profiles
+ *  load in batches of 30: storing after each one held the main thread about
+ *  once a second for as long as the names of a big account came in. Nothing is
+ *  lost with a write that never happens: the SDK's own store has the profiles. */
+const CACHE_WRITE_DELAY_MS = 10_000;
+
 let _cacheTimer: ReturnType<typeof setTimeout> | null = null;
-function debouncedCacheUsers(usersRecord: Record<string, User>) {
+let _usersToCache: Record<string, User> | null = null;
+
+function writeUsersCache(): void {
   if (_cacheTimer) clearTimeout(_cacheTimer);
-  _cacheTimer = setTimeout(() => {
-    _cacheTimer = null;
-    try {
-      // Never persist empty-name rows — they poison registration / peer lookups.
-      const toStore: Record<string, User> = {};
-      for (const [addr, user] of Object.entries(usersRecord)) {
-        if (!isEmptyUserProfile(user)) toStore[addr] = user;
-      }
-      localStorage.setItem(LS_KEY, JSON.stringify(toStore));
-    } catch { /* quota exceeded — ignore */ }
-  }, 500);
+  _cacheTimer = null;
+  const usersRecord = _usersToCache;
+  _usersToCache = null;
+  if (!usersRecord) return;
+  try {
+    // Never persist empty-name rows — they poison registration / peer lookups.
+    const toStore: Record<string, User> = {};
+    for (const [addr, user] of Object.entries(usersRecord)) {
+      if (!isEmptyUserProfile(user)) toStore[addr] = user;
+    }
+    localStorage.setItem(LS_KEY, JSON.stringify(toStore));
+  } catch { /* quota exceeded — ignore */ }
+}
+
+/** Store the profiles soon, or as soon as the app is out of sight. */
+function scheduleUsersCache(usersRecord: Record<string, User>): void {
+  _usersToCache = usersRecord;
+  _cacheTimer ??= setTimeout(writeUsersCache, CACHE_WRITE_DELAY_MS);
+}
+
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") writeUsersCache();
+  });
 }
 
 /** Restore users from localStorage (synchronous). Empty-name rows are dropped. */
@@ -243,7 +264,7 @@ export const useUserStore = defineStore(NAMESPACE, () => {
       language: prev?.language,
     });
     debouncedTrigger();
-    debouncedCacheUsers(users.value);
+    scheduleUsersCache(users.value);
   };
 
   const setUser = (address: string, user: User) => {
@@ -252,13 +273,13 @@ export const useUserStore = defineStore(NAMESPACE, () => {
       if (users.value[address]) {
         delete users.value[address];
         triggerRef(users);
-        debouncedCacheUsers(users.value);
+        scheduleUsersCache(users.value);
       }
       return;
     }
     users.value[address] = user;
     triggerRef(users); // immediate — single user updates are rare and should be instant
-    debouncedCacheUsers(users.value);
+    scheduleUsersCache(users.value);
   };
 
   const setUsers = (userList: User[]) => {
@@ -276,7 +297,7 @@ export const useUserStore = defineStore(NAMESPACE, () => {
     }
     if (!changed) return;
     debouncedTrigger();
-    debouncedCacheUsers(users.value);
+    scheduleUsersCache(users.value);
   };
 
   /** Load a single user profile. Deduplicated via PromisePool — 140 concurrent
@@ -313,7 +334,7 @@ export const useUserStore = defineStore(NAMESPACE, () => {
         noteLoadResult(address, userData);
         if (userData && applyFetchedProfile(address, users.value, userData)) {
           debouncedTrigger();
-          debouncedCacheUsers(users.value);
+          scheduleUsersCache(users.value);
         }
       } catch {
         // Silently fail — user will see address as fallback
@@ -369,7 +390,7 @@ export const useUserStore = defineStore(NAMESPACE, () => {
         }
         if (updated) {
           debouncedTrigger();
-          debouncedCacheUsers(users.value);
+          scheduleUsersCache(users.value);
         }
       } catch (e) {
         console.warn("[UserStore] loadUsersBatch failed:", e);
@@ -422,7 +443,7 @@ export const useUserStore = defineStore(NAMESPACE, () => {
           }
           if (updated) {
             debouncedTrigger();
-            debouncedCacheUsers(users.value);
+            scheduleUsersCache(users.value);
           }
         } catch (e) {
           console.warn("[UserStore] background profile revalidation failed:", e);
@@ -447,7 +468,7 @@ export const useUserStore = defineStore(NAMESPACE, () => {
       // Single triggerRef after all batches instead of N intermediate ones
       if (_triggerTimer) { clearTimeout(_triggerTimer); _triggerTimer = null; }
       triggerRef(users);
-      debouncedCacheUsers(users.value);
+      scheduleUsersCache(users.value);
     },
   );
   const enqueueProfiles = (addresses: string[]) => profileLoader.load(addresses);
@@ -478,7 +499,7 @@ export const useUserStore = defineStore(NAMESPACE, () => {
         }
         if (updated) {
           debouncedTrigger();
-          debouncedCacheUsers(users.value);
+          scheduleUsersCache(users.value);
         }
       } catch (e) {
         console.warn("[UserStore] refreshStaleUsers failed:", e);
@@ -510,6 +531,7 @@ export const useUserStore = defineStore(NAMESPACE, () => {
     if (_triggerTimer) { clearTimeout(_triggerTimer); _triggerTimer = null; }
     _flushDirty = false;
     if (_cacheTimer) { clearTimeout(_cacheTimer); _cacheTimer = null; }
+    _usersToCache = null;
     if (_refreshTimer) { clearInterval(_refreshTimer); _refreshTimer = null; }
     if (_revalidateTimer) { clearTimeout(_revalidateTimer); _revalidateTimer = null; }
     _revalidateQueue = new Set();
