@@ -4,7 +4,7 @@ import { MessageType, useChatStore } from "@/entities/chat";
 import { getMatrixClientService } from "@/entities/matrix";
 import { createDirectRoom, putOnList, waitForDirectRooms } from "@/features/contacts/model/direct-room";
 import {
-  buildPairingRequest, forgetPairingRequest, isPairingTemplate, PAIRING_LINE_CONTENT, PAIRING_REQUEST_TEMPLATE,
+  buildPairingRequest, forgetPairingRequest, hasAskedForPairing, isPairingTemplate, PAIRING_LINE_CONTENT, PAIRING_REQUEST_TEMPLATE,
   pairingRequestRooms, rememberPairingRequest, type PairingAnswer,
 } from "@/shared/lib/bastywin-pair";
 import { getChatDb } from "@/shared/lib/local-db";
@@ -13,8 +13,9 @@ import { hexEncode } from "@/shared/lib/matrix/functions";
 
 /** The private chat in which a computer is asked for a connection. */
 
-/** Answers after which the computer leaves a chat it entered only for this. */
-const FINAL_ANSWERS = ["expired", "used", "wrong"];
+/** After a refusal the computer leaves a chat it entered only for this, at once. */
+const LEAVES_WITHIN_MS = 3_000;
+const LOOK_AGAIN_MS = 250;
 const NEWEST_ROWS = 50;
 const HISTORY_PAGE = 50;
 
@@ -69,19 +70,28 @@ export function whereIsComputer(roomId: string, computer: string): PairingProgre
   return member ? placeOf(member.membership) : null;
 }
 
-/** The computer refused for good and is about to leave a chat made only for this. */
-async function isSpent(roomId: string): Promise<boolean> {
+/** Whether the computer is about to leave after a refusal. When it stays, the chat
+ *  is one it uses. */
+async function isLeaving(roomId: string, computer: string): Promise<boolean> {
   const rows = await rowsOf(roomId).reverse().limit(NEWEST_ROWS).toArray();
-  const last = rows.map(answerOf).find(Boolean);
-  return !!last && FINAL_ANSWERS.includes(last) && rows.every(isNothing);
+  if (!rows.some(answerOf) || !rows.every(isNothing)) return false;
+  for (let waited = 0; waited < LEAVES_WITHIN_MS; waited += LOOK_AGAIN_MS) {
+    if (whereIsComputer(roomId, computer) !== "here") return true;
+    await new Promise((resolve) => { setTimeout(resolve, LOOK_AGAIN_MS); });
+  }
+  return false;
 }
 
-/** The chat to ask in: one the computer is in, else a new one with an invitation. */
+/** The chat to ask in: one the computer is in, or will enter as soon as it shows a
+ *  code because an invitation waits there; else a new one. */
 export async function openPairingChat(computer: string): Promise<string> {
   for (const { roomId, mine, theirs } of await waitForDirectRooms(computer)) {
-    if (theirs !== "join") continue; // it enters only on a fresh invitation
+    // In the chat of an earlier attempt it would read the old code first, and refuse
+    // that. Such an invitation is withdrawn instead, see removeUnusedPairingChats.
+    const isWaiting = theirs === "invite" && !hasAskedForPairing(roomId);
+    if (theirs !== "join" && !isWaiting) continue;
     if (mine === "invite") await useChatStore().acceptInvite(roomId);
-    else if (await isSpent(roomId)) continue;
+    else if (theirs === "join" && await isLeaving(roomId, computer)) continue;
     return roomId;
   }
   const roomId = await createDirectRoom(computer, { canRejoin: false });

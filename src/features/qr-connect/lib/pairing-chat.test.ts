@@ -165,20 +165,42 @@ describe("the chat to ask in", () => {
     expect(chatStore.acceptInvite).toHaveBeenCalledWith(roomId);
   });
 
-  it.each(["leave", "invite"])("is a new one if the computer is not in the old one (%s), which stays", async (theirs) => {
-    const old = await existingChat(theirs);
+  it("is a new one if the computer has left the old one, which stays", async () => {
+    const old = await existingChat("leave");
     const roomId = await openPairingChat(COMPUTER);
     expect(roomId).not.toBe(old);
     expect(rooms.get(roomId)!.name).toBe("#" + tetatetid(hex(ME), hex(COMPUTER), 2));
     expect(rooms.get(old)!.members.get(id(ME))).toBe("join");
   });
 
-  it("is a new one after a refusal in a chat made only for this", async () => {
+  it("is the one where an invitation waits: the computer enters it once it shows a code", async () => {
+    const waiting = await existingChat("invite");
+    expect(await openPairingChat(COMPUTER)).toBe(waiting);
+    expect(matrix.createRoom).not.toHaveBeenCalled();
+  });
+
+  it("is a new one if the invitation is from an earlier attempt: the old code waits there too", async () => {
+    const first = await openPairingChat(COMPUTER);
+    await ask(first);
+    expect(await openPairingChat(COMPUTER)).not.toBe(first);
+  });
+
+  it.each(["expired", "refused", "used", "wrong", "later-version"])(
+    "is a new one when the computer leaves after its refusal (%s)", async (reason) => {
+      const first = await openPairingChat(COMPUTER);
+      moves(first, COMPUTER, "join");
+      await ask(first);
+      await arrives(first, COMPUTER, `bastywin-pair-no:v1:${reason}\nNo.`);
+      setTimeout(() => moves(first, COMPUTER, "leave"), 400);
+      expect(await openPairingChat(COMPUTER)).not.toBe(first);
+    });
+
+  it("is the same one when the computer stays after its refusal", async () => {
     const first = await openPairingChat(COMPUTER);
     moves(first, COMPUTER, "join");
     await ask(first);
-    await arrives(first, COMPUTER, "bastywin-pair-no:v1:expired\nToo old.");
-    expect(await openPairingChat(COMPUTER)).not.toBe(first); // the computer is about to leave it
+    await arrives(first, COMPUTER, "bastywin-pair-no:v1:used\nNo.");
+    expect(await openPairingChat(COMPUTER)).toBe(first);
   });
 
   it("is the same one while the computer has not answered", async () => {
