@@ -109,6 +109,40 @@ describe("crypto.worker key cache", () => {
   });
 });
 
+describe("crypto.worker AES-SIV", () => {
+  it("stays readable for miscreant's own SIV in both directions, for any text length", async () => {
+    // The main-thread fallback and every other client use the library as it is.
+    const { SharedKeys } = await import("./shared-keys");
+    const miscreant = await import("miscreant");
+    const alice = makeUser("aaaa77", 1);
+    const bob = makeUser("bbbb88", 2);
+    const users = [pub(alice), pub(bob)];
+    const block = 781;
+    const key = (await new SharedKeys(users, bob.id, hex(bob), block).keyFor(alice.id))!;
+    const request = { users, block, time: 0 } as const;
+    for (const length of [0, 1, 15, 16, 17, 31, 32, 33, 500]) {
+      const text = "я1".repeat(length).slice(0, length);
+      const sent = (await call({
+        ...request, type: "encrypt", myId: alice.id, privateKeys: hex(alice), targetUserId: bob.id, text,
+      })).result as { encrypted: string; nonce: string };
+      const siv = await miscreant.SIV.importKey(key, "AES-SIV");
+      const opened = await siv.open(
+        Uint8Array.from(Buffer.from(sent.encrypted, "base64")),
+        Uint8Array.from(Buffer.from(sent.nonce, "base64")) as unknown as Uint8Array[]);
+      expect(new TextDecoder().decode(opened)).toBe(text);
+
+      const nonce = crypto.getRandomValues(new Uint8Array(32));
+      const sealed = await siv.seal(new TextEncoder().encode(text), nonce as unknown as Uint8Array[]);
+      const received = await call({
+        ...request, type: "decrypt", myId: alice.id, privateKeys: hex(alice), targetUserId: bob.id,
+        encData: { encrypted: Buffer.from(sealed).toString("base64"), nonce: Buffer.from(nonce).toString("base64") },
+      });
+      expect(received.error).toBeUndefined();
+      expect(received.result).toBe(text);
+    }
+  });
+});
+
 describe("crypto.worker eviction wiring", () => {
   it("evicts with the same (users, myId, block) key it caches under", async () => {
     const { readFileSync } = await import("fs");
