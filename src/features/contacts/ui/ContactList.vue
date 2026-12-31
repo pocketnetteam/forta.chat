@@ -793,6 +793,7 @@ const onRoomContextMenu = (e: MouseEvent, room: ChatRoom) => {
       :first-load="true"
       :slow="chatStore.isRoomListLoadingSlow"
       :progress="chatStore.firstSyncProgress"
+      @retry="chatStore.retryFirstSync()"
     />
     <div
       v-else-if="filteredRooms.length === 0 && (chatStore.sortedRooms.length > 0 || chatStore.isRoomListAuthoritativeEmpty)"
@@ -815,6 +816,17 @@ const onRoomContextMenu = (e: MouseEvent, room: ChatRoom) => {
       :rows="0"
       :progress="chatStore.firstSyncProgress"
       class="shrink-0"
+      @retry="chatStore.retryFirstSync()"
+    />
+    <!-- The chats of an earlier start are shown, but nothing new arrives until
+         the user lets the first sync try again. -->
+    <RoomListSkeleton
+      v-else-if="filteredRooms.length > 0 && chatStore.firstSyncProgress?.phase === 'failed'"
+      :first-load="true"
+      :rows="0"
+      :progress="chatStore.firstSyncProgress"
+      class="shrink-0"
+      @retry="chatStore.retryFirstSync()"
     />
     <RecycleScroller
       v-if="filteredRooms.length > 0"

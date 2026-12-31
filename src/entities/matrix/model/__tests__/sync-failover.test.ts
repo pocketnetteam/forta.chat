@@ -266,6 +266,35 @@ describe("SyncWatchdog — STOPPED нейтрален + failover-cap (review M1/
     expect(onFailover).toHaveBeenCalledTimes(2);
   });
 
+  it("причину failover и исчерпание бюджета сообщает для лога, второе — один раз за эпизод", () => {
+    const onGiveUp = vi.fn();
+    const { wd, onFailover, advance } = makeWatchdog(
+      { onGiveUp },
+      { maxConsecutiveErrors: 2, maxConsecutiveFailovers: 2, staleTimeoutMs: 30_000 },
+    );
+    wd.notifySync("ERROR"); wd.notifySync("ERROR"); wd.reset();
+    wd.notifySync("RECONNECTING"); advance(30_000); wd.reset();
+    expect(onFailover.mock.calls).toEqual([["2 errors in a row"], ["no sync for 30 s"]]);
+    expect(onGiveUp).not.toHaveBeenCalled();
+    for (let i = 0; i < 5; i++) wd.notifySync("ERROR");
+    expect(onGiveUp).toHaveBeenCalledTimes(1);
+  });
+
+  it("сон приложения — не зависший sync: после пробуждения отсчёт начинается заново", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const { wd, onFailover, advance } = makeWatchdog({}, { staleTimeoutMs: 30_000 });
+      const pass = (ms: number) => { vi.setSystemTime(Date.now() + ms); advance(30_000); };
+      wd.notifySync("RECONNECTING");
+      pass(5_647_000); // таймер на 30 с сработал через 94 минуты
+      expect(onFailover).not.toHaveBeenCalled();
+      pass(30_000);
+      expect(onFailover).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("здоровый sync восстанавливает failover-бюджет", () => {
     const { wd, onFailover } = makeWatchdog({}, { maxConsecutiveErrors: 1, maxConsecutiveFailovers: 1 });
     wd.notifySync("ERROR"); wd.reset(); // failover 1 (budget spent)

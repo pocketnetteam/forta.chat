@@ -93,6 +93,10 @@ export class MatrixClientService {
   error: string | false = false;
   private credentials: MatrixCredentials | null = null;
   private chatsReady = false;
+  private destroyed = false;
+  /** Clients inside startClient(): the SDK forgets a stop it gets there, the
+   *  client syncs on and no later stop reaches it. */
+  private readonly starting = new Set<MatrixClient>();
   private db: ChatStorageInstance | null = null;
   private sdk = sdk;
   store: Record<string, unknown> | null = null;
@@ -374,7 +378,9 @@ export class MatrixClientService {
         if (useSyncStoreWorker) trackSyncStoreWorker(store);
         return store;
       },
-      start: (store) => withTimeout(store.startup(), 10_000, "Matrix IndexedDB startup"),
+      // A store given up here is an account loaded from zero, minutes on a big
+      // one: wait as long as the 45 s of one connect attempt allow.
+      start: (store) => withTimeout(store.startup(), 35_000, "Matrix IndexedDB startup"),
       release: releaseSyncStoreWorker,
       deleteDb: (name) => withTimeout(deleteIndexedDb(window.indexedDB, name), 10_000, "Matrix IndexedDB delete"),
     });
@@ -393,6 +399,8 @@ export class MatrixClientService {
 
   /** Main login/register + start client flow */
   async getClient(): Promise<MatrixClient | null> {
+    // A server change that was still looking for a live host at sign-out.
+    if (this.destroyed) return null;
     if (!this.credentials) throw new Error("No credentials set");
     const build = ++this.clientBuildGeneration;
     const credentials = this.credentials;
@@ -431,6 +439,13 @@ export class MatrixClientService {
     }
 
     const indexedDBStore = await storePromise;
+    // The SDK drops its database when it fails (full disk, damaged): the raw
+    // first answer is then the only copy, and spares the next start the wait.
+    let accountOnDisk = true;
+    indexedDBStore.on?.("degraded", (e) => {
+      if (accountOnDisk) console.warn("[sync] the SDK keeps the account in memory only:", e);
+      accountOnDisk = false;
+    });
 
     const userClientData: Record<string, unknown> = {
       baseUrl: this.baseUrl,
@@ -568,6 +583,14 @@ export class MatrixClientService {
       console.warn("Failed to create sync filter, falling back to unfiltered sync:", e);
     }
 
+    // Signed out, switched account or replaced while the filter was uploaded:
+    // starting now would leave a client syncing that nothing can stop.
+    if (build !== this.clientBuildGeneration) {
+      console.warn("[matrix] client no longer wanted before its first sync, dropping it");
+      this.dropClient(userClient);
+      return null;
+    }
+
     // Sync config.
     // initialSyncLimit applies ONLY to the very first /sync (no saved token) —
     // the SDK clones the filter inline with this timeline limit, while all
@@ -588,23 +611,25 @@ export class MatrixClientService {
     // invite on every sync cycle, see git history) — re-enabled deliberately;
     // that per-invite cost is accepted as the tradeoff here.
     this.syncTransport.useFirstSyncStore(
-      createFirstSyncStore(`${userData.user_id}|${syncFilter?.filterId ?? "none"}`));
+      createFirstSyncStore(`${userData.user_id}|${syncFilter?.filterId ?? "none"}`), () => !accountOnDisk);
     if (userClient.http) attachSyncTransport(userClient.http, () => syncFilter?.filterId);
-    await userClient.startClient({
-      pollTimeout: 60000,
-      resolveInvitesToProfiles: true,
-      initialSyncLimit: 4,
-      disablePresence: true,
-      lazyLoadMembers: false,
-      ...(syncFilter ? { filter: syncFilter } : {}),
-    });
+    this.starting.add(userClient);
+    try {
+      await userClient.startClient({
+        pollTimeout: 60000,
+        resolveInvitesToProfiles: true,
+        initialSyncLimit: 4,
+        disablePresence: true,
+        lazyLoadMembers: false,
+        ...(syncFilter ? { filter: syncFilter } : {}),
+      });
+    } finally {
+      this.starting.delete(userClient);
+    }
 
     if (build !== this.clientBuildGeneration) {
       console.warn("[matrix] a newer client build started while this client was starting, stopping it");
-      try { userClient.removeAllListeners(); } catch { /* ignore */ }
-      try { userClient.stopClient(); } catch { /* ignore */ }
-      releaseSyncStoreWorker(userClient.store);
-      if (this.client === userClient) this.client = null;
+      this.dropClient(userClient);
       return null;
     }
 
@@ -762,6 +787,9 @@ export class MatrixClientService {
 
     // SDK emits "Call.incoming" when it receives m.call.invite (room or to-device)
     this.client.on("Call.incoming" as string, (call: unknown) => {
+      // A saved first answer still says "a few seconds old" about its invites;
+      // a call that is really ringing comes with the /sync after it.
+      if (this.syncTransport.replaying) return;
       this.onIncomingCall?.(call);
     });
 
@@ -820,7 +848,9 @@ export class MatrixClientService {
       // Feed every state to the watchdog so it can fail over to a mirror when
       // the sync is wedged while online (WEE-105 H3).
       this.watchdog?.notifySync(state);
-      this.onSync?.(state as "PREPARED" | "SYNCING" | "ERROR" | "STOPPED" | "RECONNECTING", { fromCache: data?.fromCache === true });
+      this.onSync?.(state as "PREPARED" | "SYNCING" | "ERROR" | "STOPPED" | "RECONNECTING", {
+        fromCache: data?.fromCache === true || this.syncTransport.replaying,
+      });
     });
   }
 
@@ -891,9 +921,18 @@ export class MatrixClientService {
     return host;
   }
 
-  /** Stop the current SDK client without tearing down handlers/credentials/
-   *  watchdog — used by the mirror failover recreate so the rebuilt client
-   *  keeps the same callbacks and the watchdog keeps monitoring. */
+  /** The server of the next client. */
+  private useHost(host: string, why: string): void {
+    const before = hostFromBaseUrl(this.baseUrl);
+    this.baseUrl = `https://${host}`;
+    console.info(`[sync] server ${before === host ? host : `${before} → ${host}`}: ${why}`);
+  }
+
+  /** The user wants another try at a first sync the device did not get through. */
+  retryFirstSync(): void {
+    this.syncTransport.retryFirstSync();
+  }
+
   /** The network changed (WiFi ↔ cellular, or back online): /sync moves to the
    *  new connection now instead of waiting for the dead one to time out. */
   networkSwitched(): void {
@@ -906,13 +945,21 @@ export class MatrixClientService {
     }
   }
 
+  private dropClient(client: MatrixClient): void {
+    if (this.client === client) this.client = null;
+    try { client.removeAllListeners(); } catch { /* ignore */ }
+    // getClient() drops it again as soon as it has started.
+    if (this.starting.has(client)) return;
+    try { client.stopClient(); } catch { /* ignore */ }
+    releaseSyncStoreWorker(client.store);
+  }
+
+  /** Stop the current SDK client without tearing down handlers/credentials/
+   *  watchdog — used by the mirror failover recreate so the rebuilt client
+   *  keeps the same callbacks and the watchdog keeps monitoring. */
   private stopClientOnly(): void {
     this.clearErrorRetry();
-    if (this.client) {
-      try { this.client.removeAllListeners(); } catch { /* ignore */ }
-      try { this.client.stopClient(); } catch { /* ignore */ }
-      releaseSyncStoreWorker(this.client.store);
-    }
+    if (this.client) this.dropClient(this.client);
     this.client = null;
     this.chatsReady = false;
   }
@@ -920,7 +967,7 @@ export class MatrixClientService {
   /** Destroy current client (if any) and rebuild against `host`. Throws on failure. */
   private async swapClientToHost(host: string): Promise<void> {
     this.stopClientOnly();
-    this.baseUrl = `https://${host}`;
+    this.useHost(host, "the sync was stuck");
     const nextClient = await this.getClient();
     if (!nextClient) {
       throw new Error(`[matrix] failover to ${host} returned no client`);
@@ -938,11 +985,12 @@ export class MatrixClientService {
   private async tryRebuildOnAnyLiveHost(preferHost: string): Promise<boolean> {
     const order = failoverProbeOrder(preferHost, MATRIX_SYNC_HOSTS);
     for (const host of order) {
+      if (this.destroyed) return false;
       const live = await this.probeHost(host);
       if (!live) continue;
       writeCachedMatrixHost(host);
       try {
-        this.baseUrl = `https://${host}`;
+        this.useHost(host, "the last change failed");
         const rebuilt = await this.getClient();
         if (rebuilt) {
           this.client = rebuilt;
@@ -975,6 +1023,8 @@ export class MatrixClientService {
     const current = hostFromBaseUrl(this.baseUrl);
     const next = nextMatrixHost(current);
     console.warn(`[matrix] sync stuck — failing over ${current} → ${next}`);
+    // Another server starts the first sync from zero.
+    const keepCurrent = this.syncTransport.worthKeepingServer;
     let deferred = false;
     try {
       const liveHost = await this.findLiveHost(failoverProbeOrder(next, MATRIX_SYNC_HOSTS));
@@ -983,6 +1033,14 @@ export class MatrixClientService {
         deferred = true;
         return;
       }
+      // The phone's network works, so now it shows whether this server is gone.
+      if (keepCurrent && (liveHost === current || await this.probeHost(current))) {
+        console.info(`[sync] ${current} still answers and was working on the first answer, staying`);
+        writeCachedMatrixHost(current);
+        deferred = true;
+        return;
+      }
+      if (this.destroyed) return;
 
       try {
         await this.swapClientToHost(liveHost);
@@ -1019,7 +1077,7 @@ export class MatrixClientService {
   /** Schedule a rebuild when `client === null` after a failed destructive failover.
    *  Single-flight exponential backoff; also woken by `online` / visibility. */
   private scheduleClientRecovery(): void {
-    if (this.client || this.clientRecoveryTimer !== null) return;
+    if (this.destroyed || this.client || this.clientRecoveryTimer !== null) return;
     this.attachClientRecoveryListeners();
     const delay = Math.min(
       CLIENT_RECOVERY_BASE_MS * 2 ** this.clientRecoveryAttempt,
@@ -1095,7 +1153,7 @@ export class MatrixClientService {
         this.scheduleClientRecovery();
         return;
       }
-      this.baseUrl = `https://${liveHost}`;
+      this.useHost(liveHost, "answers again");
       const rebuilt = await this.getClient();
       if (rebuilt) {
         this.client = rebuilt;
@@ -1122,7 +1180,19 @@ export class MatrixClientService {
   private ensureWatchdog(): void {
     if (this.watchdog) return;
     this.watchdog = new SyncWatchdog({
-      onFailover: () => { void this.recreateOnNextMirror(); },
+      onFailover: (why) => {
+        const stuck = `[sync] watchdog: ${why} on ${hostFromBaseUrl(this.baseUrl)}`;
+        // A rebuild on another server starts the first sync from zero.
+        const reasonToWait = this.syncTransport.reasonToWait();
+        if (reasonToWait) {
+          console.info(`${stuck}, staying: ${reasonToWait}`);
+          this.watchdog?.deferFailover();
+          return;
+        }
+        console.info(`${stuck}, looking for another server`);
+        void this.recreateOnNextMirror();
+      },
+      onGiveUp: () => console.info("[sync] watchdog: no server worked, staying on the last one"),
       isOnline: () => (typeof navigator === "undefined" ? true : navigator.onLine),
       setTimer: (cb, ms) => setTimeout(cb, ms),
       clearTimer: (h) => clearTimeout(h),
@@ -1153,11 +1223,11 @@ export class MatrixClientService {
           : readCachedMatrixHost(MATRIX_SYNC_HOSTS);
         this.hostCacheTried = true;
         if (cachedHost) {
-          this.baseUrl = `https://${cachedHost}`;
+          this.useHost(cachedHost, "worked last time");
           usedCachedHost = true;
         } else {
           try {
-            this.baseUrl = `https://${await this.pingServers()}`;
+            this.useHost(await this.pingServers(), "checked");
           } catch (e) {
             console.warn("[matrix] pingServers failed, using current baseUrl:", e);
           }
@@ -1817,6 +1887,11 @@ export class MatrixClientService {
 
   /** Destroy the client */
   destroy() {
+    // A login, store start or filter upload still in flight must not end in a
+    // running client.
+    this.destroyed = true;
+    this.clientBuildGeneration++;
+    this.initGeneration++;
     stopFirstSyncKeepAlive();
     this.syncTransport.useFirstSyncStore(null);
     this.watchdog?.stop();
@@ -1825,11 +1900,7 @@ export class MatrixClientService {
     this.building = false;
     this.clearErrorRetry();
     this.clearClientRecovery();
-    if (this.client) {
-      this.client.removeAllListeners();
-      this.client.stopClient();
-      releaseSyncStoreWorker(this.client.store);
-    }
+    if (this.client) this.dropClient(this.client);
     this.chatsReady = false;
     this.ready = false;
     this.error = false;

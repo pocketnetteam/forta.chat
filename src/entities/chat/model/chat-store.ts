@@ -648,8 +648,12 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   /** How far the first /sync of this login is; null once the list is built. */
   const firstSyncProgress = ref<FirstSyncProgress | null>(null);
   const setFirstSyncProgress = (progress: FirstSyncProgress) => {
-    if (initialSyncStatus.value !== "ready") firstSyncProgress.value = progress;
+    // A later one (another server, nothing stored) runs behind a list that is
+    // already there: it only shows when it needs the user.
+    firstSyncProgress.value = initialSyncStatus.value !== "ready" || progress.phase === "failed" ? progress : null;
   };
+  /** The user's answer to the phase "failed". */
+  const retryFirstSync = () => getMatrixClientService().retryFirstSync();
   let initialSyncTimer: ReturnType<typeof setTimeout> | null = null;
   let preparedEmptyTimer: ReturnType<typeof setTimeout> | null = null;
   /** True once the PREPARED empty-list grace timer has fired. */
@@ -8949,6 +8953,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     initialSyncStatus,
     firstSyncProgress,
     setFirstSyncProgress,
+    retryFirstSync,
     isRoomListAuthoritativeEmpty,
     isRoomListLoading,
     isRoomListLoadingSlow,

@@ -123,6 +123,8 @@ export function handleSdkSync(sdkState: string, info?: { fromCache?: boolean }):
       clearStaleTimer();
       break;
     case "SYNCING":
+      // Right after PREPARED for a saved first answer, before the catch-up.
+      if (info?.fromCache && !liveSyncSeen) break;
       // The SDK emits SYNCING after every completed /sync, including routine
       // long-poll returns every ~30s and the first sync after a reconnect.
       // Either way the data is already in, so it is a healthy state. Measuring

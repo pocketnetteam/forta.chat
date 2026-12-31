@@ -35,6 +35,19 @@ describe("ContactList first-load skeleton", () => {
     expect(template).toMatch(/key-field="_key"\s+class="min-h-0 flex-1"/);
   });
 
+  it("asks above the chats of an earlier start when the first sync needs the user", () => {
+    expect(template).toMatch(
+      /<RoomListSkeleton\s+v-else-if="filteredRooms\.length > 0 && chatStore\.firstSyncProgress\?\.phase === 'failed'"/,
+    );
+  });
+
+  it("every skeleton passes \"Try again\" on", () => {
+    const sidebar = readFileSync(resolve(__dirname, "../../../widgets/sidebar/ChatSidebar.vue"), "utf-8");
+    for (const skeleton of [...template.split("<RoomListSkeleton").slice(1), sidebar.split("<RoomListSkeleton")[1]]) {
+      expect(skeleton.slice(0, skeleton.indexOf("/>"))).toContain('@retry="chatStore.retryFirstSync()"');
+    }
+  });
+
   it("the sidebar skeleton still yields to cached channels (so the list must cover room tabs)", () => {
     const sidebar = readFileSync(resolve(__dirname, "../../../widgets/sidebar/ChatSidebar.vue"), "utf-8");
     expect(sidebar).toContain("chatStore.isRoomListLoading && channelStore.channels.length === 0");

@@ -11,6 +11,7 @@
  * tested in isolation. `matrix-client.ts` wires it to axios/SDK/timers.
  */
 import { MATRIX_SERVER, MATRIX_MIRRORS } from "@/shared/config/constants";
+import { overslept } from "./overslept";
 
 /** Short per-host probe budget for the boot ping-and-pick (A1/A5). */
 export const PING_TIMEOUT_MS = 4_000;
@@ -106,7 +107,9 @@ export function failoverProbeOrder(
 
 export interface SyncWatchdogDeps {
   /** Invoked once when the watchdog decides the sync is stuck. */
-  onFailover: () => void;
+  onFailover: (why: string) => void;
+  /** Invoked once when the failover budget is spent. */
+  onGiveUp?: () => void;
   /** Network reachability gate — never fail over while genuinely offline. */
   isOnline: () => boolean;
   setTimer: (cb: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -146,6 +149,7 @@ export class SyncWatchdog {
   private staleTimer: ReturnType<typeof setTimeout> | null = null;
   private firing = false;
   private stopped = false;
+  private gaveUp = false;
 
   constructor(
     private readonly deps: SyncWatchdogDeps,
@@ -160,6 +164,7 @@ export class SyncWatchdog {
       // both the error and the failover budgets here.
       this.consecutiveErrors = 0;
       this.consecutiveFailovers = 0;
+      this.gaveUp = false;
       this.clearStaleTimer();
       return;
     }
@@ -170,9 +175,13 @@ export class SyncWatchdog {
     if (state === "ERROR" || state === "RECONNECTING") {
       if (state === "ERROR") this.consecutiveErrors += 1;
       // Stop rotating once the failover budget is spent — let the banner show.
-      if (this.consecutiveFailovers >= this.config.maxConsecutiveFailovers) return;
+      if (this.consecutiveFailovers >= this.config.maxConsecutiveFailovers) {
+        if (!this.gaveUp) this.deps.onGiveUp?.();
+        this.gaveUp = true;
+        return;
+      }
       if (this.deps.isOnline() && this.consecutiveErrors >= this.config.maxConsecutiveErrors) {
-        this.trigger();
+        this.trigger(`${this.consecutiveErrors} errors in a row`);
         return;
       }
       this.armStaleTimer();
@@ -186,10 +195,13 @@ export class SyncWatchdog {
     }
     // Anchor to the first unhealthy state: do not re-arm while already running.
     if (this.staleTimer !== null) return;
+    const dueAt = Date.now() + this.config.staleTimeoutMs;
     this.staleTimer = this.deps.setTimer(() => {
       this.staleTimer = null;
       if (this.stopped || this.firing) return;
-      if (this.deps.isOnline()) this.trigger();
+      // Nobody could sync in that time. Now the SDK gets its chance to reconnect.
+      if (overslept(dueAt)) this.armStaleTimer();
+      else if (this.deps.isOnline()) this.trigger(`no sync for ${this.config.staleTimeoutMs / 1000} s`);
     }, this.config.staleTimeoutMs);
   }
 
@@ -200,13 +212,13 @@ export class SyncWatchdog {
     }
   }
 
-  private trigger(): void {
+  private trigger(why: string): void {
     if (this.firing || this.stopped) return;
     this.firing = true;
     this.consecutiveFailovers += 1;
     this.clearStaleTimer();
     this.consecutiveErrors = 0;
-    this.deps.onFailover();
+    this.deps.onFailover(why);
   }
 
   /** Re-arm after a failover recreate completes so the next mirror is watched
@@ -219,10 +231,11 @@ export class SyncWatchdog {
   }
 
   /**
-   * Call when `onFailover` probed hosts and found none live — we kept the
-   * existing client. Undo the budget increment from {@link trigger} so a
-   * total DNS outage does not burn `maxConsecutiveFailovers`, then re-arm
-   * the stale timer so we probe again after `staleTimeoutMs`.
+   * Call when `onFailover` kept the existing client: no host answered, or the
+   * first sync is still making progress. Undo the budget increment from
+   * {@link trigger} so a total DNS outage does not burn
+   * `maxConsecutiveFailovers`, then re-arm the stale timer so we look again
+   * after `staleTimeoutMs`.
    */
   deferFailover(): void {
     if (this.consecutiveFailovers > 0) this.consecutiveFailovers -= 1;

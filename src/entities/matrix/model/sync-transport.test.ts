@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as sdk from "matrix-js-sdk-bastyon/lib/browser-index.js";
 import { isNetworkSwitch, type ConnectivityChange } from "@/shared/lib/connectivity";
 import {
-  attachSyncTransport, BODY_STALL_AFTER_SWITCH_MS, BODY_STALL_MS, FIRST_SYNC_HEADERS_MS, LONG_POLL_GRACE_MS,
-  SWITCH_RETRY_DELAYS_MS, SyncTransport, type FirstSyncProgress,
+  attachSyncTransport, BIG_BODY_STALL_AFTER_SWITCH_MS, BIG_BODY_STALL_MS, BODY_STALL_AFTER_SWITCH_MS, BODY_STALL_MS,
+  FIRST_SYNC_HEADERS_MS, LONG_POLL_GRACE_MS, SWITCH_RETRY_DELAYS_MS, SyncTransport, type FirstSyncProgress,
 } from "./sync-transport";
 
 const HS = "https://hs.test";
@@ -21,7 +21,12 @@ const hang = (init?: RequestInit, deaf = false) => new Promise<Response>((_, rej
 function openBody() {
   let ctrl!: ReadableStreamDefaultController<Uint8Array>;
   const response = new Response(new ReadableStream<Uint8Array>({ start: (c) => { ctrl = c; } }), { status: 200 });
-  return { response, push: (text: string) => ctrl.enqueue(new TextEncoder().encode(text)), close: () => ctrl.close() };
+  return {
+    response,
+    push: (text: string) => ctrl.enqueue(new TextEncoder().encode(text)),
+    fail: (error: Error) => ctrl.error(error),
+    close: () => ctrl.close(),
+  };
 }
 
 describe("SyncTransport", () => {
@@ -44,7 +49,8 @@ describe("SyncTransport", () => {
     await vi.advanceTimersByTimeAsync(5_000);
     transport.networkSwitched();
     expect(await (await result).json()).toEqual({ next_batch: "s2" });
-    expect(base.mock.calls.map(([url]) => url)).toEqual([POLL, POLL]);
+    // The repeat asks for what is there now, so "Connecting…" does not stay until the next message.
+    expect(base.mock.calls.map(([url]) => url)).toEqual([POLL, POLL.replace("timeout=60000", "timeout=0")]);
   });
 
   it("tries again when the new network is not ready at once, then gives the error to the SDK", async () => {
@@ -100,6 +106,40 @@ describe("SyncTransport", () => {
     expect(base).toHaveBeenCalledTimes(1);
   });
 
+  it("gives a first answer that is well under way more time, also after a switch", async () => {
+    const body = openBody();
+    const base = vi.fn<typeof fetch>().mockResolvedValueOnce(body.response).mockResolvedValueOnce(json({}));
+    const transport = new SyncTransport(undefined, base);
+    void transport.fetch(FIRST, {});
+    for (const pause of [BIG_BODY_STALL_MS, BIG_BODY_STALL_AFTER_SWITCH_MS]) {
+      body.push(" ".repeat(300_000));
+      await vi.advanceTimersByTimeAsync(pause - 1);
+      body.push(" ");
+      await vi.advanceTimersByTimeAsync(1);
+      transport.networkSwitched();
+    }
+    expect(base).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(BIG_BODY_STALL_AFTER_SWITCH_MS);
+    expect(base).toHaveBeenCalledTimes(2);
+  });
+
+  it("an answer that comes after its request was given up changes nothing", async () => {
+    const seen: FirstSyncProgress[] = [];
+    let late!: (response: Response) => void;
+    const base = vi.fn<typeof fetch>()
+      .mockImplementationOnce(() => new Promise((r) => { late = r; })) // a WebView that ignores the abort
+      .mockImplementation(async () => { throw new TypeError("Failed to fetch"); });
+    const transport = new SyncTransport((p) => seen.push(p), base);
+    const result = transport.fetch(FIRST, {}).catch((e: Error) => e);
+    transport.networkSwitched();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await result).toBeInstanceOf(TypeError);
+    late(openBody().response);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(seen.map((p) => p.phase)).not.toContain("downloading");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("repeats a download the switch killed", async () => {
     const dead = openBody();
     const base = vi.fn<typeof fetch>()
@@ -111,6 +151,25 @@ describe("SyncTransport", () => {
     transport.networkSwitched();
     await vi.advanceTimersByTimeAsync(BODY_STALL_AFTER_SWITCH_MS);
     expect(await (await result).json()).toEqual({ next_batch: "s1" });
+  });
+
+  it("repeats it as well when the old connection ends with an error, or delivers a last piece first", async () => {
+    for (const last of ["error", "piece"]) {
+      const dead = openBody();
+      const base = vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(dead.response)
+        .mockResolvedValueOnce(json({ next_batch: "s1" }));
+      const transport = new SyncTransport(undefined, base);
+      const result = transport.fetch(FIRST, {});
+      dead.push('{"next_');
+      await vi.advanceTimersByTimeAsync(1);
+      transport.networkSwitched();
+      if (last === "error") dead.fail(new TypeError("network error")); // ERR_NETWORK_CHANGED
+      else dead.push("batch");
+      await vi.advanceTimersByTimeAsync(BODY_STALL_AFTER_SWITCH_MS + 1);
+      expect(base).toHaveBeenCalledTimes(2);
+      expect(await (await result).json()).toEqual({ next_batch: "s1" });
+    }
   });
 
   it("stops when the SDK stops, also between two tries", async () => {
@@ -136,6 +195,7 @@ describe("SyncTransport", () => {
     await transport.fetch(FIRST, {});
     expect(seen.map((p) => p.phase)).toEqual(["waiting", "downloading", "preparing"]);
     expect(seen[2].bytes).toBe(JSON.stringify({ next_batch: "s1" }).length);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

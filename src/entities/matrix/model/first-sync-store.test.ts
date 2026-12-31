@@ -1,80 +1,99 @@
-import "fake-indexeddb/auto";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createFirstSyncStore, deleteFirstSyncAnswers, FIRST_SYNC_MAX_USES, FIRST_SYNC_TTL_MS } from "./first-sync-store";
-import { FORGET_FIRST_SYNC_AFTER_MS, SyncTransport } from "./sync-transport";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { hexEncode } from "@/shared/lib/matrix/functions";
+import { freshPhone, muteConsole, savedAnswerKeys, settle, textOf, toChunks } from "./__tests__/first-sync-harness";
+import { createFirstSyncStore, deleteFirstSyncAnswers, FIRST_SYNC_TTL_MS } from "./first-sync-store";
 
-const FIRST = "https://hs.test/_matrix/client/v3/sync?filter=1&timeout=0";
-const NEXT = `${FIRST}&since=s1`;
-const answer = () => new Response(JSON.stringify({ next_batch: "s1" }), { status: 200 });
-const text = async (blob: Blob | null) => blob && new TextDecoder().decode(await blob.arrayBuffer());
+const keyOf = (address: string, filter = "f1") => `@${hexEncode(address).toLowerCase()}:hs|${filter}`;
+const KEY = keyOf("PMe");
+const saved = async (key = KEY) => textOf((await createFirstSyncStore(key).load()).chunks);
 
-let n = 0;
-let key = "";
-beforeEach(() => { key = `user${n++}|1`; });
+beforeEach(() => {
+  freshPhone();
+  muteConsole();
+});
+afterEach(() => { vi.restoreAllMocks(); });
 
 describe("createFirstSyncStore", () => {
-  it("returns the answer after a restart, for the same account and filter only", async () => {
-    await createFirstSyncStore(key).save(new Blob(["body"]));
-    expect(await text(await createFirstSyncStore(key).load())).toBe("body");
-    expect(await createFirstSyncStore("other|1").load()).toBeNull();
+  it("returns the answer and the attempts after a restart, for the same account and filter only", async () => {
+    const before = createFirstSyncStore(KEY);
+    await before.save(toChunks("bo", "dy"));
+    await before.setAttempts(2);
+    const after = await createFirstSyncStore(KEY).load();
+    expect(await textOf(after.chunks)).toBe("body");
+    expect(after.attempts).toBe(2);
+    expect(await saved(keyOf("POther"))).toBeNull();
+    expect(await saved()).toBe("body");
   });
 
-  it("drops an answer that is too old", async () => {
+  it("drops what is too old", async () => {
     let now = 1_000;
-    const store = createFirstSyncStore(key, () => now);
-    await store.save(new Blob(["body"]));
+    const store = createFirstSyncStore(KEY, () => now);
+    await store.save(toChunks("body"));
+    await store.setAttempts(2);
     now += FIRST_SYNC_TTL_MS + 1;
-    expect(await store.load()).toBeNull();
+    expect(await store.load()).toMatchObject({ chunks: null, attempts: 0 });
   });
 
-  it("gives up on an answer the app never gets through", async () => {
-    const store = createFirstSyncStore(key);
-    await store.save(new Blob(["body"]));
-    for (let i = 0; i < FIRST_SYNC_MAX_USES; i++) expect(await store.load()).not.toBeNull();
-    expect(await store.load()).toBeNull();
+  it("an update that changes the filter does not leave the old copy behind", async () => {
+    await createFirstSyncStore(keyOf("PMe", "old")).save(toChunks("old"));
+    await createFirstSyncStore(keyOf("PMe", "new")).load();
+    expect(await savedAnswerKeys()).toEqual([]);
+    await createFirstSyncStore(keyOf("PMe", "old")).save(toChunks("old"));
+    await createFirstSyncStore(keyOf("PMe", "new")).save(toChunks("new"));
+    expect(await savedAnswerKeys()).toEqual([keyOf("PMe", "new")]);
   });
 
-  it("leaves nothing after logout", async () => {
-    await createFirstSyncStore(key).save(new Blob(["body"]));
-    deleteFirstSyncAnswers();
-    expect(await createFirstSyncStore(key).load()).toBeNull();
+  it("a full disk: what is there stays readable", async () => {
+    const store = createFirstSyncStore(KEY);
+    await store.save(toChunks("body"));
+    vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(() => { throw new DOMException("full", "QuotaExceededError"); });
+    await store.setAttempts(1);
+    expect(await saved()).toBe("body");
+  });
+
+  it("keeps what it was given, also when the caller drops it before the database is open", async () => {
+    const chunks = toChunks("body");
+    const writing = createFirstSyncStore(KEY).save(chunks);
+    chunks.length = 0;
+    await writing;
+    expect(await saved()).toBe("body");
+  });
+
+  it("stores a piece without the rest of the buffer it is a part of", async () => {
+    const [big] = toChunks("x".repeat(10_000));
+    await createFirstSyncStore(KEY).save([big.subarray(0, 4)]);
+    const [piece] = (await createFirstSyncStore(KEY).load()).chunks!;
+    expect(piece.buffer.byteLength).toBe(4);
   });
 });
 
-describe("SyncTransport with a first sync store", () => {
-  const start = (base: typeof fetch) => {
-    const transport = new SyncTransport(undefined, base);
-    transport.useFirstSyncStore(createFirstSyncStore(key));
-    return transport;
-  };
-
-  it("does not ask the server again when the app was closed while processing", async () => {
-    const base = vi.fn<typeof fetch>(async () => answer());
-    expect(await (await start(base).fetch(FIRST, {})).json()).toEqual({ next_batch: "s1" });
-    expect(await (await start(base).fetch(FIRST, {})).json()).toEqual({ next_batch: "s1" });
-    expect(base).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps the answer until the SDK has surely saved it, then forgets it", async () => {
-    const clock = vi.spyOn(Date, "now");
-    try {
-      let now = 1_000_000;
-      clock.mockImplementation(() => now);
-      const transport = start(vi.fn<typeof fetch>(async () => answer()));
-      await transport.fetch(FIRST, {});
-      await transport.fetch(NEXT, {});
-      expect(await createFirstSyncStore(key).load()).not.toBeNull();
-      now += FORGET_FIRST_SYNC_AFTER_MS;
-      await transport.fetch(NEXT, {});
-      await vi.waitFor(async () => expect(await createFirstSyncStore(key).load()).toBeNull());
-    } finally {
-      clock.mockRestore();
+describe("sign-out", () => {
+  it("deletes the answer of that account only", async () => {
+    for (const address of ["PBig", "PSmall"]) {
+      const store = createFirstSyncStore(keyOf(address));
+      await store.save(toChunks(address));
+      await store.setAttempts(1);
     }
+    deleteFirstSyncAnswers("PSmall");
+    await settle();
+    expect(await savedAnswerKeys()).toEqual([keyOf("PBig"), `attempts:${keyOf("PBig")}`]);
   });
 
-  it("does not keep an error answer", async () => {
-    const transport = start(vi.fn<typeof fetch>(async () => new Response("{}", { status: 504 })));
-    expect((await transport.fetch(FIRST, {})).status).toBe(504);
-    expect(await createFirstSyncStore(key).load()).toBeNull();
+  it("deletes everything when the address is not known", async () => {
+    await createFirstSyncStore(KEY).save(toChunks("body"));
+    deleteFirstSyncAnswers();
+    await settle();
+    expect(await savedAnswerKeys()).toEqual([]);
+  });
+
+  it("nothing is written afterwards, also by a write that was already on its way", async () => {
+    const store = createFirstSyncStore(KEY);
+    const writing = store.save(toChunks("body"));
+    store.close();
+    deleteFirstSyncAnswers("PMe");
+    await writing;
+    await store.setAttempts(1);
+    await settle();
+    expect(await savedAnswerKeys()).toEqual([]);
   });
 });
