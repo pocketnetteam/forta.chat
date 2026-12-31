@@ -104,6 +104,8 @@ export function roomSyncChanges(prev: LocalRoom, update: RoomSyncUpdate): string
   return changes;
 }
 
+const ROOMS_PER_READ = 500;
+
 /** A change of one row, made from the row as it is then. Nothing = no change. */
 type RoomPatch = (room: LocalRoom) => Partial<LocalRoom> | undefined;
 interface PatchBatch {
@@ -207,13 +209,21 @@ export class RoomRepository {
   }
 
   /** Get all active rooms (joined + invited, non-tombstoned). Returns UNSORTED.
-   *  Caller (chat-store) is responsible for sorting. */
+   *  Caller (chat-store) is responsible for sorting.
+   *
+   *  Whole pages, sorted out here: a query with several values or a filter gets
+   *  its rows one by one, each as a task of its own. Thousands of them ran beside
+   *  the start of a large account for seconds, and until the last one no other
+   *  transaction got its turn — no stored message could be read. */
   async getAllRooms(): Promise<LocalRoom[]> {
-    const rooms = await this.db.rooms
-      .where("membership")
-      .anyOf(["join", "invite"])
-      .and(r => !r.isDeleted)
-      .toArray();
+    const rooms = await this.db.transaction("r", this.db.rooms, async () => {
+      const all: LocalRoom[] = [];
+      for (let page: LocalRoom[], last = ""; ; last = page[page.length - 1].id) {
+        page = await this.db.rooms.where("id").above(last).limit(ROOMS_PER_READ).toArray();
+        all.push(...page.filter((r) => (r.membership === "join" || r.membership === "invite") && !r.isDeleted));
+        if (page.length < ROOMS_PER_READ) return all;
+      }
+    });
     return this.healUpdatedAt(rooms);
   }
 

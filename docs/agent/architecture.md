@@ -66,6 +66,7 @@ Detail reference for [AGENTS.md](../../AGENTS.md). See also [local-first-archite
 ### Repositories
 - Encapsulate Dexie table access with domain-aware queries: `MessageRepository.createLocal()`, `RoomRepository.upsertRoom()`, `UserRepository.upsertUser()`
 - IndexedDB runs the write transactions of a table one after another. Small changes of a chat row (unread count, read marks, history hole) go through `RoomRepository`, where they share the transaction that still waits for its turn (`patchRoom()`); a method that writes the same fields another way calls `closeBatch()` first, so the order of the calls stays
+- Dexie reads row by row, one main-thread task per row, as soon as a query has `.filter()`, `.and()`, several `anyOf()` values or `.reverse()`. Many rows are read as plain ranges in pages and filtered in JavaScript (`RoomRepository.getAllRooms()`): with thousands of chats the other way kept every other read waiting for seconds at each start
 - Reactive reads through `useLiveQuery()`
 
 ### EventWriter

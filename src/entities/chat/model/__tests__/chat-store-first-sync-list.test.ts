@@ -151,6 +151,24 @@ describe("the chat list after the first sync of a big account", () => {
     expect(written.map((r) => [r.id, r.lastMessageTimestamp])).toEqual([["!again:s", 3_000], ["!new:s", 2_000]]);
   });
 
+  it("keeps the stored unread counts until the SDK has the whole account", async () => {
+    const setUnreadCount = vi.fn(async () => {});
+    sdkRooms = [{ ...makeRooms(1)[0], roomId: "!own:s", getUnreadNotificationCount: () => 2 }] as never;
+    allRooms = false;
+    signIn();
+    store.setChatDbKit({
+      rooms: {
+        getAllRooms: async () => [{ id: "!own:s", name: "Room", membership: "join", members: [], unreadCount: 0, updatedAt: 1, lastMessageTimestamp: 1 }],
+        observeRoomChanges: () => () => {}, bulkSyncRooms: vi.fn(async () => {}), setUnreadCount,
+      },
+      eventWriter: { enableBatching: vi.fn(), getClearedAtTs: () => undefined },
+      messages: {},
+    } as never);
+    await pass(1_000);
+    expect(store.dexieRoomMap.get("!own:s")?.unreadCount).toBe(0);
+    expect(setUnreadCount).not.toHaveBeenCalled();
+  });
+
   it("is rebuilt once when the app is back after hours: with the connection, not before it", async () => {
     signIn();
     await firstSyncLands();

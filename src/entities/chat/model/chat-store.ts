@@ -71,7 +71,7 @@ import { parseCallLinkBody, callLinkPreview } from "@/shared/lib/call-link";
 
 import type { ChatDbKit, ParsedMessage, LocalMessage, LocalRoom } from "@/shared/lib/local-db";
 import type { RoomChange, RoomSyncUpdate } from "@/shared/lib/local-db";
-import { ChatDatabase, useLiveQuery, localToMessage, localToMessages, deriveOutboundStatus, readUserAliases, roomSyncChanges } from "@/shared/lib/local-db";
+import { ChatDatabase, RoomRepository, useLiveQuery, localToMessage, localToMessages, deriveOutboundStatus, readUserAliases, roomSyncChanges } from "@/shared/lib/local-db";
 import { logCatch } from "@/shared/lib/log-catch";
 import type { ChatRoom, FileInfo, LinkPreview, Message, PeerKeysStatus, PollInfo, ReplyTo, TransferInfo } from "./types";
 import { MessageStatus, MessageType } from "./types";
@@ -3865,7 +3865,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     const dbKit = chatDbKitRef.value;
     if (!dbKit) return;
     const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) return;
+    // The SDK corrects its counts at the end of a large answer: chats whose last
+    // message is one's own read as unread until then.
+    if (!matrixService.isReady() || matrixService.hasAllRooms?.() === false) return;
 
     try {
       const matrixRooms = matrixService.getRooms() as any[];
@@ -8582,11 +8584,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       // Open Dexie DB directly — ChatDatabase constructor is synchronous,
       // actual DB open happens on first query (fast for local IndexedDB).
       const db = new ChatDatabase(address);
-      const localRooms = await db.rooms
-        .where("membership")
-        .anyOf(["join", "invite"])
-        .and((r: LocalRoom) => !r.isDeleted)
-        .toArray();
+      const localRooms = await new RoomRepository(db).getAllRooms();
       db.close();
 
       if (localRooms.length === 0 || rooms.value.length > 0) return;

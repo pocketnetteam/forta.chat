@@ -404,6 +404,20 @@ describe("RoomRepository", () => {
       expect(rooms.map((r) => r.id).sort()).toEqual(["!invite:s", "!joined:s"]);
     });
 
+    it("of a large account come in pages, not one by one", async () => {
+      const rooms = Array.from({ length: 1_203 }, (_, i) => makeLocalRoom({
+        id: `!r${i}:s`, membership: (["join", "invite", "join", "leave"] as const)[i % 4], isDeleted: i % 10 === 0,
+      }));
+      await db.rooms.bulkPut(rooms);
+      const pages = vi.spyOn(IDBObjectStore.prototype, "getAll");
+      const steps = [vi.spyOn(IDBObjectStore.prototype, "openCursor"), vi.spyOn(IDBIndex.prototype, "openCursor")];
+      const expected = rooms.filter((r) => r.membership !== "leave" && !r.isDeleted).map((r) => r.id).sort();
+      expect((await repo.getAllRooms()).map((r) => r.id).sort()).toEqual(expected);
+      expect(pages).toHaveBeenCalledTimes(3);
+      for (const step of steps) expect(step).not.toHaveBeenCalled();
+      vi.restoreAllMocks();
+    });
+
     it("excludes tombstoned rooms", async () => {
       await db.rooms.bulkPut([
         makeLocalRoom({ id: "!alive:s", membership: "join" }),
