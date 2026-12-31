@@ -1324,11 +1324,14 @@ export class SyncEngine {
       url = await runWithDeadline(
         (signal, progress) =>
           uploadWithRetry(
-            () => matrixService.uploadContent(fileToUpload, (event) => {
-              if (signal.aborted) return;
-              progress(event.loaded);
-              onProgress(event);
-            }, signal),
+            () => {
+              progress(0, true);
+              return matrixService.uploadContent(fileToUpload, (event) => {
+                if (signal.aborted) return;
+                progress(event.loaded);
+                onProgress(event);
+              }, signal);
+            },
             signal,
           ),
         controller.signal,

@@ -97,6 +97,59 @@ describe("runWithDeadline", () => {
     expect(seen.signal?.aborted).toBe(true);
   });
 
+  it("starts the idle clock again for a repeated POST, which counts from zero", async () => {
+    vi.useFakeTimers();
+    let progress!: (bytes: number, isNewAttempt?: boolean) => void;
+    const settled = vi.fn();
+    const result = runWithDeadline((_signal, report) => {
+      progress = report;
+      return new Promise<never>(() => {});
+    }, new AbortController().signal, 600_000, "Media upload", 60_000);
+    result.catch(settled);
+
+    progress(900); // the first POST got this far, then the socket dropped
+    await vi.advanceTimersByTimeAsync(50_000);
+    progress(0, true);
+    for (let sent = 100; sent <= 800; sent += 100) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      progress(sent);
+    }
+    expect(settled).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(settled).toHaveBeenCalledWith(expect.objectContaining({ message: "Media upload stalled for 60000ms" }));
+  });
+
+  it("does not count the time the app was frozen in the background", async () => {
+    vi.useFakeTimers();
+    const settled = vi.fn();
+    const result = runWithDeadline(() => new Promise<never>(() => {}),
+      new AbortController().signal, 240_000, "Media upload", 60_000);
+    result.catch(settled);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    vi.setSystemTime(Date.now() + 20 * 60_000); // frozen; every overdue timer fires on return
+    await vi.advanceTimersByTimeAsync(50_000);
+    expect(settled).not.toHaveBeenCalled();
+
+    // Back in the foreground the transfer still has to move.
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(settled).toHaveBeenCalledWith(expect.objectContaining({ message: "Media upload stalled for 60000ms" }));
+  });
+
+  it("still finds a stall when every timer is late, as in a hidden browser tab", async () => {
+    vi.useFakeTimers();
+    const settled = vi.fn();
+    const result = runWithDeadline(() => new Promise<never>(() => {}),
+      new AbortController().signal, 240_000, "Media upload", 40_000);
+    result.catch(settled);
+    for (let i = 0; i < 2; i++) {
+      vi.setSystemTime(Date.now() + 20_000);
+      await vi.advanceTimersByTimeAsync(40_000);
+    }
+    expect(settled).toHaveBeenCalledTimes(1);
+  });
+
   it("resolves with the work's result and leaves no timer behind", async () => {
     vi.useFakeTimers();
     const result = await runWithDeadline(
@@ -106,6 +159,15 @@ describe("runWithDeadline", () => {
       "Media upload",
     );
     expect(result).toBe("mxc://server/ok");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("ignores a progress event that arrives after the result", async () => {
+    vi.useFakeTimers();
+    let progress!: (bytes: number) => void;
+    await runWithDeadline(async (_signal, report) => { progress = report; }, new AbortController().signal,
+      1_000, "Media upload", 1_000);
+    progress(5);
     expect(vi.getTimerCount()).toBe(0);
   });
 });
@@ -118,5 +180,17 @@ describe("uploadIdleMs", () => {
   it("allows for transports that are silent before the first and after the last byte", () => {
     expect(uploadIdleMs(25 * MB, 0)).toBe(voiceUploadIdleMs(25 * MB));
     expect(uploadIdleMs(25 * MB, 25 * MB)).toBe(voiceUploadIdleMs(25 * MB));
+  });
+
+  it("waits out a small file on a slow link that reports nothing at all", () => {
+    // 1 MB at 15 KB/s through the service worker and Tor: 69 s without an event.
+    expect(uploadIdleMs(1 * MB, 0)).toBeGreaterThan(69_000);
+    expect(uploadIdleMs(1 * MB, 0)).toBeLessThanOrEqual(MEDIA_UPLOAD_TIMEOUT_MIN_MS);
+  });
+
+  it("does not take the end of the Tor estimate for a frozen transfer", () => {
+    const size = 10 * MB + 13;
+    const estimateCeiling = Math.round((size * 95) / 100);
+    expect(uploadIdleMs(size, estimateCeiling)).toBe(voiceUploadIdleMs(size));
   });
 });
