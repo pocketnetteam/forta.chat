@@ -418,7 +418,7 @@ describe("older history of the chat being opened", () => {
   });
 
   it("loads while the previous chat is still loading, and asks for a page only once", async () => {
-    await db.rooms.bulkPut([roomRow({ paginationToken: "pa" }), roomRow({ id: OTHER, paginationToken: "pb" })]);
+    await reloadRooms(roomRow({ paginationToken: "pa" }), roomRow({ id: OTHER, paginationToken: "pb" }));
     let release = () => {};
     pages = {
       pa: { chunk: [text("$a1", 500)], end: "pa2", after: new Promise((resolve) => { release = resolve; }) },

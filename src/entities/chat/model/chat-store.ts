@@ -6976,7 +6976,10 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     const room = dexieRoomMap.get(roomId);
     if (room?.membership !== "join") return;
     const gap = room.gapToken ?? undefined;
-    const isMissingOnScreen = gap ? isHoleOnScreen(rows, room.gapBeforeTs) : rows.length < FIRST_PAGE_SIZE;
+    // A chat opened again: its last visit, or its restored rows, may have asked.
+    const isMissingOnScreen = gap
+      ? isHoleOnScreen(rows, room.gapBeforeTs)
+      : rows.length < FIRST_PAGE_SIZE && !prefetchRuns.has(roomId);
     if (!isMissingOnScreen) return;
     const ask = async () => {
       if (!(await waitForSdkRoom(roomId)) || !firstPage.page) return undefined;
