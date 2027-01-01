@@ -379,6 +379,20 @@ describe("a message to a group, in the chat and in the chat list", () => {
     expectShown("hello (sent)");
   });
 
+  it("an entry that an older build left with a clock gets its check mark after the next start", async () => {
+    await open();
+    await send("hello");
+    await refresh();
+    await kit.rooms.updateRoom(ROOM, {
+      lastMessageLocalStatus: "pending", lastMessageEventId: "$2", lastMessageClientId: undefined, lastMessageRowTs: undefined,
+    });
+    await advance(1000, 100);
+    expect(shown()).toEqual({ chat: ["hello (sent)"], list: "hello (sending)", top: "Group" });
+    store.setChatDbKit({ ...kit });
+    await advance(1000, 100);
+    expectShown("hello (sent)");
+  });
+
   it("a message the server refuses is marked as failed in both places", async () => {
     await open();
     const answer = Promise.withResolvers<void>();

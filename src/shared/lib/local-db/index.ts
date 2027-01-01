@@ -70,7 +70,7 @@ export type { BufferedWrite, WriteBufferOptions } from "./write-buffer";
 // ---------------------------------------------------------------------------
 
 import { logCatch } from "@/shared/lib/log-catch";
-import { ChatDatabase } from "./schema";
+import { ChatDatabase, type LocalRoom } from "./schema";
 import { MessageRepository } from "./message-repository";
 import { RoomRepository } from "./room-repository";
 import { ChannelRepository } from "./channel-repository";
@@ -83,6 +83,7 @@ import { EventWriter } from "./event-writer";
 import { DecryptionWorker } from "./decryption-worker";
 import { ListenedRepository } from "./listened-repository";
 import { SearchCacheRepository } from "./search-cache-repository";
+import { repairChatList } from "./repair-chat-list";
 import { whenChatsInteractive } from "@/shared/lib/boot-signals";
 import type { PcryptoRoomInstance } from "@/entities/matrix/model/matrix-crypto";
 
@@ -105,6 +106,9 @@ export interface ChatDbKit {
   searchCache: SearchCacheRepository;
   /** Debounced retry for a room — wire to key-arrival callbacks */
   retryRoomDecryption?: (roomId: string) => void;
+  /** Entries of the chat list that an older build, or a kill, left behind the
+   *  state of their messages. Takes the rooms the list has just read. */
+  repairChatList?: (rooms: LocalRoom[]) => Promise<void>;
   /**
    * Run the deferred recovery table scans (stranded ops, stuck media,
    * stuck encrypted messages, cross-device heal, GC). Idempotent — fires
@@ -302,7 +306,7 @@ export function initChatDb(
     setTimeout(runDeferredRecovery, DEFERRED_RECOVERY_SETTLE_MS);
   });
 
-  currentKit = { db, messages, rooms, channels, users, callProviders, aiChats, aiMessages, syncEngine, eventWriter, decryptionWorker, listened, searchCache, retryRoomDecryption: retryRoomDebounced, runDeferredRecovery, dispose: disposeRetryTriggers };
+  currentKit = { db, messages, rooms, channels, users, callProviders, aiChats, aiMessages, syncEngine, eventWriter, decryptionWorker, listened, searchCache, retryRoomDecryption: retryRoomDebounced, repairChatList: (stored) => repairChatList(db, stored, userId), runDeferredRecovery, dispose: disposeRetryTriggers };
   currentUserId = userId;
 
   return currentKit;

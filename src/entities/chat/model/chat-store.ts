@@ -2018,6 +2018,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     dexieChangesUnsub = dbKit.rooms.observeRoomChanges((changes) => {
       applyDexieDeltas(changes);
     });
+    dbKit.repairChatList?.(allRooms).catch(logCatch("[chat-store] Chat list repair"));
   };
 
   /** Returns true when the delta would change something visible in the
