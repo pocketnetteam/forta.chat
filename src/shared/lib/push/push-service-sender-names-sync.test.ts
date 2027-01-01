@@ -73,6 +73,19 @@ describe('PushService.syncSenderNamesToNative', () => {
     warn.mockRestore();
   });
 
+  // A hidden chat: native was told to forget its name, and has to hear it again when the chat is back.
+  it('sends a name again that had gone in between', async () => {
+    const service = await freshService();
+    let names: Record<string, string> = { '@a:s': 'Alice', '@b:s': 'Bob' };
+    service.setAllSenderNamesGetter(async () => names);
+    await service.syncSenderNamesToNative();
+    names = { '@a:s': 'Alice' };
+    await service.syncSenderNamesToNative();
+    names = { '@a:s': 'Alice', '@b:s': 'Bob' };
+    await service.syncSenderNamesToNative();
+    expect(sent()).toEqual([{ '@a:s': 'Alice', '@b:s': 'Bob' }, { '@b:s': 'Bob' }]);
+  });
+
   it('does nothing while nobody can name the senders', async () => {
     const service = await freshService();
     await service.syncSenderNamesToNative();

@@ -83,6 +83,35 @@ describe('call-service: an incoming invite', () => {
     });
   });
 
+  it('neither rings nor rejects in a chat that must not be mentioned under this PIN', async () => {
+    const { bindHiddenChats } = await import('@/shared/lib/hidden-chats');
+    const { seedAccounts, seedUnderSeparatePin } = await import('@/test-utils/locked-app');
+    const { useCallService } = await import('./call-service');
+    mockCallStore.hasLiveCall = false;
+    const invite = (roomId: string) => ({
+      callId: `call-${roomId}`,
+      roomId,
+      type: 'voice',
+      on: vi.fn(),
+      off: vi.fn(),
+      reject: vi.fn(),
+      getOpponentMember: vi.fn(() => ({ userId: '@peer:matrix.org' })),
+    });
+    await seedUnderSeparatePin(['!absent:matrix.org']);
+    try {
+      for (const [roomId, rings] of [['!absent:matrix.org', 0], ['!room:matrix.org', 1]] as const) {
+        mockSetMatrixCall.mockClear();
+        const call = invite(roomId);
+        await useCallService().handleIncomingCall(call as never);
+        expect([roomId, mockSetMatrixCall.mock.calls.length]).toEqual([roomId, rings]);
+        expect(call.reject).not.toHaveBeenCalled();
+      }
+    } finally {
+      bindHiddenChats(null);
+      seedAccounts();
+    }
+  });
+
   describe('incoming-call dedup window (#644)', () => {
     function incoming(callId: string) {
       return {

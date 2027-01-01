@@ -12,6 +12,7 @@ import {
   type MediaCacheRoomUsage,
 } from "@/shared/lib/media-cache";
 import { useChatStore } from "@/entities/chat";
+import { isOutOfSight } from "@/shared/lib/hidden-chats";
 import type { MediaCacheIndexEntry } from "@/shared/lib/local-db";
 import ChatStorageDetail from "./ChatStorageDetail.vue";
 import StoragePreview from "./StoragePreview.vue";
@@ -60,11 +61,14 @@ const refreshAll = async () => {
   if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
   try {
     const snap = await cache.snapshot();
+    // Thumbnails and file names would tell about hidden chats. What they take up
+    // is left out of the sums as well; "clear all" deletes it with the rest.
+    const inSight = <T extends { roomId: string }>(entries: T[]): T[] => entries.filter((e) => !isOutOfSight(e.roomId));
     breakdown.value = snap.breakdown;
-    roomUsage.value = snap.byRoom;
-    mediaEntries.value = snap.byCategory.media;
-    fileEntries.value = snap.byCategory.file;
-    voiceEntries.value = snap.byCategory.voice;
+    roomUsage.value = inSight(snap.byRoom);
+    mediaEntries.value = inSight(snap.byCategory.media);
+    fileEntries.value = inSight(snap.byCategory.file);
+    voiceEntries.value = inSight(snap.byCategory.voice);
     if (selectedRoom.value) {
       const fresh = snap.byRoom.find((r) => r.roomId === selectedRoom.value!.roomId);
       selectedRoom.value = fresh ?? null;

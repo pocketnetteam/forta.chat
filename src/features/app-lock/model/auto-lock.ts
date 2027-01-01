@@ -19,6 +19,8 @@ const COVERED_CLASS = "app-covered";
 export interface AutoLockHost {
   lock(): void;
   isLocked(): boolean;
+  /** Nobody was there for this long, which is not long enough to lock. */
+  onAbsence(ms: number): void;
   /** A call or a video is going on in front of somebody who touches nothing. */
   isBusy(): boolean;
 }
@@ -40,9 +42,12 @@ export function startAutoLock(host: AutoLockHost): () => void {
   let focused: Element | null = null;
   const limit = (): number => readLockSettings().autoLockMinutes * MINUTE;
 
-  /** 0 is no absence: the screen of a call, or the camera that the app has opened. */
-  const lockIfAwayFor = (ms: number): void => {
-    if (!stopped && !host.isLocked() && ms > 0 && ms >= limit()) host.lock();
+  /** 0 is no absence: the screen of a call, or the camera that the app has opened.
+   *  Android names the longest one since the last unlock, `thisTime` the present one. */
+  const lockIfAwayFor = (ms: number, thisTime = ms): void => {
+    if (stopped || host.isLocked() || ms <= 0) return;
+    if (ms >= limit()) host.lock();
+    else host.onAbsence(Math.min(ms, thisTime));
   };
 
   /** Android has a clock that nobody can set and that goes on while the page is frozen. */
@@ -72,7 +77,7 @@ export function startAutoLock(host: AutoLockHost): () => void {
     if (!leaving) return;
     const ms = await awayFor(leaving);
     if (stopped || left !== leaving) return;
-    lockIfAwayFor(ms);
+    lockIfAwayFor(ms, since(leaving));
     if (!host.isLocked()) timer = setTimeout(() => void checkWhileAway(), Math.max(MIN_RECHECK_MS, limit() - ms));
   };
 
@@ -89,7 +94,7 @@ export function startAutoLock(host: AutoLockHost): () => void {
     left = null;
     touched = moment();
     // On Android also if the page has not heard that it was left.
-    if (gone || isAndroid) lockIfAwayFor(await awayFor(gone ?? touched));
+    if (gone || isAndroid) lockIfAwayFor(await awayFor(gone ?? touched), gone ? since(gone) : 0);
     if (!left) uncover(); // not gone again meanwhile
   };
 

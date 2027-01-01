@@ -16,11 +16,11 @@ import { isNative, isWeb } from "@/shared/lib/platform";
 import { useToast } from "@/shared/lib/use-toast";
 import { currentVault, isVaultOn, vaultRevision } from "@/shared/lib/vault";
 import { isCryptoAvailable } from "@/shared/lib/vault/crypto";
+import { RadioList } from "@/shared/ui/radio-list";
 import { SettingsSection } from "@/shared/ui/settings-section";
 import { lockNow, tellPlatform } from "../model/app-lock";
 import type { PinTask } from "../model/use-pin-task";
 import PinDialog from "./PinDialog.vue";
-import RadioList from "./RadioList.vue";
 
 const { t } = useI18n();
 const { toast } = useToast();
@@ -171,6 +171,9 @@ function onDone(): void {
         <p v-else class="text-sm text-text-on-main-bg-color">{{ t("pin.accountNeedsTwo") }}</p>
       </SettingsSection>
     </template>
+
+    <!-- What else belongs on this page, whether or not there is a PIN. -->
+    <slot />
 
     <SettingsSection :title="t('pin.protects')">
       <ul class="space-y-2 text-sm leading-relaxed text-text-on-main-bg-color">

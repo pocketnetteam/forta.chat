@@ -1,4 +1,5 @@
 import { reactive } from "vue";
+import { hiddenListsOf } from "@/shared/lib/hidden-chats";
 
 export interface DemoteOptions {
   address: string;
@@ -136,7 +137,9 @@ export class BackgroundSyncManager {
         let total = 0;
         const joinedRooms = data?.rooms?.join;
         if (joinedRooms && typeof joinedRooms === "object") {
-          for (const roomData of Object.values(joinedRooms)) {
+          const { hidden } = hiddenListsOf(poller.address);
+          for (const [roomId, roomData] of Object.entries(joinedRooms)) {
+            if (hidden.has(roomId)) continue;
             const count = (roomData as any)?.unread_notifications
               ?.notification_count;
             if (typeof count === "number") total += count;

@@ -1,4 +1,5 @@
 import { registerPlugin } from "@capacitor/core";
+import type { HiddenNotifications } from "@/shared/lib/hidden-chats";
 import type { LockedNotifications } from "./lock-settings";
 
 /** What native needs to know to keep quiet and to cover the screen. What is left
@@ -15,15 +16,16 @@ export interface NativeLockState {
   color?: string;
 }
 
-/** The chats of one account. What is left out stays as it was. */
+/** The chats of one account. */
 export interface NativeRooms {
   account: string;
+  /** With a PIN, for the account on the screen. Left out, it stays as it was. */
   all?: string[];
-  hidden?: string[];
+  hidden: string[];
   /** Hidden under the main PIN: under the separate one they do not exist. */
-  absent?: string[];
+  absent: string[];
   /** What notifications of hidden chats say. */
-  hiddenNotifications?: LockedNotifications;
+  hiddenNotifications: HiddenNotifications;
 }
 
 /** Android only: android/.../plugins/applock/AppLockPlugin.kt */

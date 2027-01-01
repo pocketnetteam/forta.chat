@@ -5,6 +5,7 @@ import { useAuthStore } from "@/entities/auth";
 import { useCallStore } from "@/entities/call";
 import { useThemeStore } from "@/entities/theme";
 import { isAppLocked } from "@/shared/lib/app-lock";
+import { closeHiddenFolderAfter } from "@/shared/lib/hidden-chats";
 import { currentVault, touchVault } from "@/shared/lib/vault";
 import { VAULT_DATA_PREFIX, VAULT_KEY } from "@/shared/lib/vault/vault-keys";
 import { LOCK_SIGNAL_KEY, isOwnAccountThere, lockNow, setRunning, tellPlatform } from "./app-lock";
@@ -39,7 +40,7 @@ async function onStorage(event: StorageEvent): Promise<void> {
     if (!isOwnAccountThere()) return location.reload();
     useAuthStore().syncSessionsFromStorage();
   }
-  touchVault();
+  touchVault(); // the hidden chats are among what is stored there
 }
 
 export function startLockWatch(): () => void {
@@ -48,6 +49,7 @@ export function startLockWatch(): () => void {
   const stopAutoLock = startAutoLock({
     lock: lockNow,
     isLocked: isAppLocked,
+    onAbsence: closeHiddenFolderAfter,
     isBusy: () => useCallStore().hasLiveCall || isMediaPlaying(),
   });
   // The native cover has the colour of the page.

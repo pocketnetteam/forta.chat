@@ -46,7 +46,9 @@ import RoomLinkCard from "../RoomLinkCard.vue";
 import TransactionLinkCard from "../TransactionLinkCard.vue";
 import { clearProfileAddressCache } from "../../model/resolve-profile-address";
 import { clearTransactionLoaderCache } from "../../model/use-transaction-loader";
+import { bindHiddenChats, hideChats, setHiddenFolderOpen } from "@/shared/lib/hidden-chats";
 import { JOIN_ROOM_REQUEST_EVENT } from "@/shared/lib/join-room-request";
+import { ANNA, seedAccounts, seedUnderSeparatePin } from "@/test-utils/locked-app";
 
 function user(partial: Partial<UserData>): UserData {
   return {
@@ -134,6 +136,25 @@ describe("RoomLinkCard", () => {
     expect(w.text()).toContain("My group");
     expect(w.text()).toContain("roomLink.members");
     expect(w.find("button").text()).toBe("roomLink.open");
+  });
+
+  it("shows a hidden chat like an unknown one, unless the hidden chats are open", async () => {
+    chatState.rooms = [{ id: ROOM, name: "My group", members: ["a", "b"] }];
+    seedAccounts();
+    bindHiddenChats(ANNA.address);
+    hideChats([ROOM]);
+    const w = mount(RoomLinkCard, { props: { roomId: ROOM, isOwn: false } });
+    expect([w.text().includes("My group"), w.find("button").text()]).toEqual([false, "joinRoom.join"]);
+    setHiddenFolderOpen(true);
+    await flushPromises();
+    expect(w.text()).toContain("My group");
+
+    await seedUnderSeparatePin([ROOM]); // does not exist there, open folder or not
+    await flushPromises();
+    expect(w.text()).not.toContain("My group");
+    setHiddenFolderOpen(false);
+    bindHiddenChats(null);
+    seedAccounts();
   });
 });
 

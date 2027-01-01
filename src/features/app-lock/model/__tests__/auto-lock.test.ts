@@ -27,6 +27,7 @@ const MINUTE = 60_000;
 let locked: boolean;
 let busy: boolean;
 let locks: number;
+let absences: number[];
 let stop: () => void;
 
 const setHidden = async (hidden: boolean): Promise<void> => {
@@ -36,7 +37,12 @@ const setHidden = async (hidden: boolean): Promise<void> => {
 };
 const isCovered = (): boolean => document.documentElement.classList.contains("app-covered");
 const begin = (): void => {
-  stop = startAutoLock({ lock: () => { locked = true; locks++; }, isLocked: () => locked, isBusy: () => busy });
+  stop = startAutoLock({
+    lock: () => { locked = true; locks++; },
+    isLocked: () => locked,
+    onAbsence: (ms) => { absences.push(ms); },
+    isBusy: () => busy,
+  });
 };
 
 beforeEach(() => {
@@ -44,7 +50,7 @@ beforeEach(() => {
   vi.stubGlobal("requestAnimationFrame", (draw: () => void) => setTimeout(draw, 16));
   Object.assign(h, { minutes: 1, away: null, uncovered: 0, isNative: false, isAndroid: false });
   Object.defineProperty(document, "hidden", { value: false, configurable: true });
-  [locked, busy, locks] = [false, false, 0];
+  [locked, busy, locks, absences] = [false, false, 0, []];
 });
 afterEach(() => {
   stop();
@@ -82,6 +88,34 @@ describe("locking after leaving the app", () => {
     expect(locked).toBe(false);
     await setHidden(true);
     expect(locked).toBe(true);
+  });
+
+  it("says how long nobody was there when that is not enough to lock", async () => {
+    h.minutes = 60;
+    begin();
+    await setHidden(true);
+    await vi.advanceTimersByTimeAsync(3 * MINUTE);
+    absences = [];
+    await setHidden(false);
+    expect([locked, absences]).toEqual([false, [3 * MINUTE]]);
+  });
+
+  it("means the present absence by that, where Android names the longest since the last unlock", async () => {
+    Object.assign(h, { minutes: 60, isNative: true, isAndroid: true, away: 0 });
+    begin();
+    h.away = 3 * MINUTE;
+    await setHidden(true);
+    await vi.advanceTimersByTimeAsync(5_000);
+    absences = [];
+    await setHidden(false);
+    expect(absences).toEqual([5_000]);
+    // Its own camera: no absence, however long the page was out of sight.
+    h.away = 0;
+    absences = [];
+    await setHidden(true);
+    await vi.advanceTimersByTimeAsync(2 * MINUTE);
+    await setHidden(false);
+    expect(absences).toEqual([]);
   });
 
   it("goes by the clock of the phone, not by the one that can be set", async () => {

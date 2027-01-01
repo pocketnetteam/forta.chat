@@ -7,6 +7,7 @@ import {
   buildPairingRequest, forgetPairingRequest, hasAskedForPairing, isPairingTemplate, PAIRING_LINE_CONTENT, PAIRING_REQUEST_TEMPLATE,
   pairingRequestRooms, rememberPairingRequest, type PairingAnswer,
 } from "@/shared/lib/bastywin-pair";
+import { isAbsentChat } from "@/shared/lib/hidden-chats";
 import { getChatDb } from "@/shared/lib/local-db";
 import type { LocalMessage } from "@/shared/lib/local-db/schema";
 import { hexEncode } from "@/shared/lib/matrix/functions";
@@ -86,6 +87,7 @@ async function isLeaving(roomId: string, computer: string): Promise<boolean> {
  *  code because an invitation waits there; else a new one. */
 export async function openPairingChat(computer: string): Promise<string> {
   for (const { roomId, mine, theirs } of await waitForDirectRooms(computer)) {
+    if (isAbsentChat(roomId)) continue; // "Open chat" would lead nowhere, and tell about it
     // In the chat of an earlier attempt it would read the old code first, and refuse
     // that. Such an invitation is withdrawn instead, see removeUnusedPairingChats.
     const isWaiting = theirs === "invite" && !hasAskedForPairing(roomId);

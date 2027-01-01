@@ -8,6 +8,7 @@ import { hexDecode } from "@/shared/lib/matrix/functions";
 import { isChatDbReady, getChatDb, type CachedSearchUser } from "@/shared/lib/local-db";
 import type { TranslationKey } from "@/shared/lib/i18n";
 import { BASTYON_ADDRESS_RE } from "@/shared/lib/parse-invite-url";
+import { isAbsentChat, isLikeCode } from "@/shared/lib/hidden-chats";
 import { createDirectRoom, inviteAgain, putOnList, waitForDirectRooms } from "./direct-room";
 
 import type { User } from "@/entities/user";
@@ -95,7 +96,8 @@ export function useContacts() {
   });
 
   const searchUsers = async (query: string) => {
-    const trimmed = query.trim();
+    // The secret code of the hidden chats, or a try at it, goes to no server and into no cache.
+    const trimmed = isLikeCode(query) ? "" : query.trim();
     const mySeq = ++searchSeq;
     /** Only the latest call is allowed to mutate shared refs. */
     const isLatest = () => mySeq === searchSeq;
@@ -104,6 +106,7 @@ export function useContacts() {
       if (!isLatest()) return;
       searchResults.value = [];
       searchError.value = null;
+      isSearching.value = false; // the call this one replaces does not say so any more
       return;
     }
 
@@ -238,7 +241,10 @@ export function useContacts() {
   const getOrCreateRoom = async (targetAddress: string): Promise<string | null> => {
     isCreatingRoom.value = true;
     try {
-      const [existing] = await waitForDirectRooms(targetAddress);
+      const rooms = await waitForDirectRooms(targetAddress);
+      const existing = rooms.find(({ roomId }) => !isAbsentChat(roomId));
+      // As if it could not be opened: under this PIN nothing may tell that the chat exists.
+      if (!existing && rooms.length > 0) return null;
       if (existing?.mine === "invite") await chatStore.acceptInvite(existing.roomId);
       // They left it: what is written there reaches them only if they are invited again.
       if (existing?.theirs === "leave") void inviteAgain(existing.roomId, targetAddress);

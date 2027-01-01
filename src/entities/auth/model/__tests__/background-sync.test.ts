@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { BackgroundSyncManager } from "../background-sync";
 import type { DemoteOptions } from "../background-sync";
@@ -82,6 +83,16 @@ describe("BackgroundSyncManager", () => {
     await vi.advanceTimersByTimeAsync(30_000);
 
     expect(mgr.getUnreadCount("addr1")).toBe(8);
+  });
+
+  it("hidden chats of an account in the background do not count, those of others do", async () => {
+    localStorage.setItem("forta-chat:hidden-chats:addr1", JSON.stringify({ v: 1, main: { chats: ["!room1:hs"] } }));
+    globalThis.fetch = mockFetchOk(makeSyncResponse({ "!room1:hs": 5, "!room2:hs": 3 }));
+    mgr.demote(OPTS);
+    mgr.demote({ ...OPTS, address: "addr2" });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect([mgr.getUnreadCount("addr1"), mgr.getUnreadCount("addr2")]).toEqual([3, 8]);
+    localStorage.clear();
   });
 
   it("promote removes poller and stops fetching", async () => {

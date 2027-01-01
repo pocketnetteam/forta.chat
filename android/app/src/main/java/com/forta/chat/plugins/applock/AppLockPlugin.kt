@@ -137,14 +137,19 @@ class AppLockPlugin : Plugin() {
     @PluginMethod
     fun setRooms(call: PluginCall) {
         val account = call.getString("account") ?: return call.reject("account is required")
-        val hidden = call.strings("hidden")
-        val absent = call.strings("absent")
+        val hidden = call.strings("hidden").orEmpty()
+        val absent = call.strings("absent").orEmpty()
         LockState.change(context) { book ->
-            book.withRooms(account, call.strings("all"), hidden, absent).copy(
-                hiddenChats = call.getString("hiddenNotifications")?.let(Show::of) ?: book.hiddenChats,
-            )
+            book.withRooms(account) { old ->
+                LockBook.Rooms(
+                    all = call.strings("all") ?: old.all,
+                    hidden = hidden,
+                    absent = absent,
+                    fromHidden = Show.of(call.getString("hiddenNotifications")),
+                )
+            }
         }
-        PushNames.forget(context, hidden.orEmpty() + absent.orEmpty())
+        PushNames.forget(context, hidden + absent)
         call.resolve()
     }
 

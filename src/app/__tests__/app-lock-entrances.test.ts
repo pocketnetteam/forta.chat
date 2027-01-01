@@ -40,7 +40,7 @@ describe("ways into a chat past the screen", () => {
 
   it("keep what came while the app was locked", () => {
     expect(bodyOf("processPushOpenRoom")).toMatch(
-      /if \(!canOpenChats\(\)\) \{[^}]*localStorage\.setItem\("bastyon-chat-push-room", roomId\);\s*return;/,
+      /if \(!canOpenChats\(\)\) \{[^}]*localStorage\.setItem\("bastyon-chat-push-room", roomId\);\s*pushRoomTappedAt = tappedAt;\s*return;/,
     );
     expect(bodyOf("processExternalShare")).toMatch(/if \(!canOpenChats\(\)\) \{\s*saveShareData\(shareData\);\s*return;/);
     // The room of a tapped notification is removed only when it is opened.
@@ -52,8 +52,24 @@ describe("ways into a chat past the screen", () => {
     const body = bodyOf("processPushOpenRoom");
     expect(body).toMatch(
       // What the phone has stored counts too: while the first sync runs, `rooms` has only the newest chats.
-      /currentVault\(\)\?\.scope === "account"\s*&& !\[\.\.\.chatStore\.sortedRooms, \.\.\.chatStore\.rooms\]\.some\(\(r\) => r\.id === roomId\);\s*if \(isElsewhere\) return;\s*chatStore\.setActiveRoom\(roomId\);/,
+      /currentVault\(\)\?\.scope === "account"\s*&& !\[\.\.\.lists\.sortedRooms, \.\.\.chatStore\.rooms\]\.some\(\(r\) => r\.id === roomId\);\s*if \(isElsewhere\) return;/,
     );
+    expect(body.indexOf("if (isElsewhere) return;")).toBeLessThan(body.indexOf("else openChat();"));
+  });
+
+  it("lead to a hidden chat through the PIN, one entry for the lock and the chat", () => {
+    const body = bodyOf("processPushOpenRoom");
+    expect(body).toContain("if (isHiddenChat(roomId)) void openHiddenFolder(openChat, { since: tappedAt });");
+    // Only a PIN entered after the tap counts: now, or before the page had started.
+    expect(script).toContain("const processPushOpenRoom = (roomId: string, tappedAt = performance.now()) => {");
+    expect(bodyOf("processPendingPushRoom")).toContain("processPushOpenRoom(roomId, pushRoomTappedAt);");
+    expect(script).toContain("processPushOpenRoom(roomId, performance.now() - (e.detail.isFromStart ? START_MS : 0));");
+  });
+
+  it("open a stored chat without waiting for the server, a hidden one too", () => {
+    const body = bodyOf("processPushOpenRoom");
+    expect(body).toContain("get sortedRooms() { return [...chatStore.sortedRooms, ...chatStore.hiddenRooms]; },");
+    expect(body).toContain("openWhenListed(lists, roomId, navigateToChat);");
   });
 
   it("make the QR screens wait, which take codes and links to people", () => {

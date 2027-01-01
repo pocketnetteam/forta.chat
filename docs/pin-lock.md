@@ -1,4 +1,4 @@
-# PIN lock: how it works and what it protects
+# PIN lock and hidden chats: how they work and what they protect
 
 ## The vault
 
@@ -85,7 +85,7 @@ plain copies are on the disk for certain.
 
 What a kill, a full disk or a power cut can still do, right after the app has said "done":
 
-- PIN set or changed, account added or signed out: nothing, the next start finds it done. Only the lock
+- PIN set or changed, account added or signed out, chat hidden: nothing, the next start finds it done. Only the lock
   screen may come once more after the last account has signed out, with nothing behind it.
 - PIN turned off: in the apps nothing. In a browser the next start can still show the lock screen for up to a minute
   ("Enter your PIN once more"). The main PIN opens, and turning it off is finished then.
@@ -171,6 +171,11 @@ else follows from it (switcher, settings, drafts, storage page, payments, pusher
 - "My QR code", the scanner and the card of a person work for this account only. The code of a hidden account opens the
   card of a stranger, like any other.
 
+### Asked for once more
+
+`confirmPin()` (`shared/lib/app-lock/pin-prompt.ts`) asks in the middle of the open app before hidden chats, the private
+key and the QR code for signing in are shown. Without a PIN it lets everybody through.
+
 ### Android
 
 `android/.../plugins/applock/`. What the page cannot have:
@@ -186,6 +191,32 @@ else follows from it (switcher, settings, drafts, storage page, payments, pusher
 
 Backups are off for everybody (`allowBackup="false"`, `data_extraction_rules.xml`): before, a phone backup held the private
 keys in plain text, and a vault without its Keystore key could not be opened on another phone anyway.
+
+## Hidden chats
+
+`src/shared/lib/hidden-chats/` keeps the list, `src/features/hidden-chats/` is what one does with it. "Hide chat" is in the
+selection bar (long press, several at once), the menu of a chat in the list and the one of its info panel.
+
+- **Whose list.** Per account and on this device only, in `secretStorage`: with a PIN in the vault. A list in the account
+  data of Matrix would reach the other devices, and tell the server which chats are hidden. So there they stay in the list,
+  and here they come back after signing out and in. The app says so.
+- **Out of sight.** `sortedRooms` and `totalUnread` of the chat store come without them, and so does everything that lists,
+  searches, counts, suggests, forwards or shares. `rooms` has all chats: whatever shows one of them asks `isOutOfSight()`.
+  A new message leaves the chat hidden. The first load brings hidden chats like all others, and they are sorted out at the
+  same place. While they are the only ones in a tab, it says that chats are loading, not that there are none.
+- **Opening.** Only while `hiddenFolderOpen`, and that takes the PIN. `setActiveRoom()` asks `mayOpenChat()`, so a
+  notification, a link, a call or the card of a person leads to the same question, which does not say why it comes. The
+  card of a person does not ask by itself, it waits for "Message". The folder closes with the lock, with an ordinary chat or
+  another account on the screen, and after a minute away (five without a PIN).
+- **The way in.** The row "Hidden chats" appears when the list is pulled down at its top (`use-row-reveal.ts`, the mouse
+  wheel does the same). With a secret code there is no row: the code is typed into the search, starts with `*` and goes to no
+  server. Whoever forgets it uses Settings → PIN lock, where the button is there with and without hidden chats.
+- **Notifications** say "New message" without name and text, or nothing, locked or not. Calls ring as "Forta Chat", and the
+  name is there only while the folder is open.
+- **Under the separate PIN** there is a list of its own. What the main PIN has hidden in this account does not exist there
+  (`isAbsentChat()`): no row, no notification, no word. What is hidden there, the main PIN finds among its hidden chats.
+- **Without a PIN** a hidden chat is what other apps call archived: out of the way, open to everybody who holds the device.
+  Forta says so before the first one is hidden and in the folder. A second list named "Archive" would add only confusion.
 
 ## What is not encrypted
 
@@ -204,9 +235,10 @@ databases of hundreds of megabytes. The keys for it exist, and speed is not the 
 | Who | Can | Cannot |
 |---|---|---|
 | Finds or steals the phone, Forta locked | See that messages come (unless notifications are off), answer a call while Forta runs, try PINs: ten in the first hour, then one an hour | Read chats, names or keys, get around the lock with links, sharing, notifications, Back, a reload or a second tab |
-| Has the unlocked phone and Forta open in the hand | Everything the open accounts can. Take a picture of the screen | See, change or remove the PIN without entering it |
-| Knows only the PIN of the single account | Use that account | See the others or an entry about them inside Forta. Somebody who looks for it can still find traces outside: storage size in the system settings, their address on another device |
-| Has a copy of the storage (backup of a rooted phone, forensic tool) | Read messages, contacts and media (see above), and see how many accounts there have been. Read the keys themselves in a copy made before the PIN was set or before the start after that, and in a browser for long after | Open the keys: on Android the part from the Keystore is missing. From a computer or browser copy a 6-digit PIN can be tried out in about a minute on one graphics card, one with 10 letters and digits practically not |
+| Has the unlocked phone and Forta open in the hand | Everything the open accounts can. Take a picture of the screen. Learn that there are hidden chats, unless a secret code is set, and that the chat with somebody is one of them: "Message" asks for the PIN only there | Open hidden chats, see the private key, change or remove the PIN without entering it |
+| Knows only the PIN of the single account | Use that account | See the others or an entry about them inside Forta, nor the chats the main PIN has hidden in this one. Somebody who looks for it can still find traces: storage size in the system settings, their address on another device, a chat that "could not be opened" with somebody whose chat is hidden |
+| Has a copy of the storage (backup of a rooted phone, forensic tool) | Read messages, contacts and media (see above), those of hidden chats too, and see how many accounts there have been. Read the keys themselves in a copy made before the PIN was set or before the start after that, and in a browser for long after | Open the keys, or see which chats are hidden: on Android the part from the Keystore is missing. From a computer or browser copy a 6-digit PIN can be tried out in about a minute on one graphics card, one with 10 letters and digits practically not |
+| Has such a copy, the PIN of the single account and, for Android, the phone itself | Also open the record of that account, and read there which chats (room IDs) the main PIN has hidden in it | Open the keys of the other accounts |
 | Runs code as Forta or as root on that very phone | Read everything while it is open. Try all 6-digit PINs with the phone's Keystore: about three days. Open an old copy of the vault with the PIN it had then | |
 
 Not covered: malware on an unlocked device, somebody who watches the PIN being typed, a hacked server, iOS notifications

@@ -7,11 +7,13 @@
 import { useCallStore } from "@/entities/call";
 import { useAuthStore } from "@/entities/auth";
 import { appLocked } from "@/shared/lib/app-lock";
+import { pinPrompt } from "@/shared/lib/app-lock/pin-prompt";
 import { useAndroidBackHandler } from "@/shared/lib/composables/use-android-back-handler";
 import { useToast } from "@/shared/lib/use-toast";
 import { currentVault } from "@/shared/lib/vault";
 import { startLockWatch } from "../model/lock-watch";
 import LockScreen from "./LockScreen.vue";
+import PinConfirm from "./PinConfirm.vue";
 
 const { t } = useI18n();
 const callStore = useCallStore();
@@ -20,7 +22,13 @@ const { toast } = useToast();
 
 let stopWatch: (() => void) | undefined;
 onMounted(() => { stopWatch = startLockWatch(); });
-onBeforeUnmount(() => stopWatch?.());
+/** The lock screen has a number pad of its own, and whoever unlocks starts afresh. */
+const cancelPrompt = (): void => pinPrompt.value?.answer(false);
+watch(appLocked, (locked) => { if (locked) cancelPrompt(); }, { flush: "sync" });
+onBeforeUnmount(() => {
+  stopWatch?.();
+  cancelPrompt();
+});
 
 const vault = currentVault();
 if (vault) vault.onSaveFailed = () => toast(t("pin.saveFailed"), "error", 6000);
@@ -43,6 +51,7 @@ watch(() => authStore.sessions.length, async (count) => {
 </script>
 
 <template>
+  <PinConfirm v-if="pinPrompt" :prompt="pinPrompt" />
   <Teleport to="body">
     <div v-if="appLocked" data-lock-layer class="fixed inset-0 z-[45] flex flex-col">
       <LockScreen class="min-h-0 flex-1">

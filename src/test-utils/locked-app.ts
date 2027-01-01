@@ -1,9 +1,10 @@
-/** A browser page with two accounts and a PIN, for the tests of the lock. */
+/** A browser page with two accounts and a PIN, for the tests of the lock and of hidden chats. */
 import { vi } from "vitest";
 import { setAppLocked } from "@/shared/lib/app-lock";
 import { parseAttempts, type AttemptState } from "@/shared/lib/app-lock/attempts";
 import type { NativeLockState } from "@/shared/lib/app-lock/lock-plugin";
 import type { LockPlatform } from "@/shared/lib/app-lock/lock-platform";
+import { bindHiddenChats, hideChats } from "@/shared/lib/hidden-chats";
 import {
   MAIN_PIN,
   SEPARATE_PIN,
@@ -109,6 +110,15 @@ export async function opened(pin: string): Promise<Vault> {
   const vault = new Vault(vaultDisk, () => noDeviceKey);
   await vault.unlock(pin);
   return vault;
+}
+
+/** The second account under its own PIN; the main one has hidden these of its chats. */
+export async function seedUnderSeparatePin(absentChats: string[]): Promise<void> {
+  await seedWithPin({ separate: true });
+  bindHiddenChats(WORK.address);
+  hideChats(absentChats);
+  await reopenWith(SEPARATE_PIN);
+  bindHiddenChats(WORK.address); // an auth store of the test may have followed the vault to nobody
 }
 
 export const isHidden = (): boolean => document.documentElement.classList.contains("app-locked");

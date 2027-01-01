@@ -19,6 +19,7 @@ const waitForDirectRooms = vi.fn<(address: string) => Promise<DirectRoom[]>>();
 vi.mock("@/features/contacts/model/direct-room", () => ({ waitForDirectRooms }));
 const isOnline = ref(true);
 vi.mock("@/shared/lib/connectivity", () => ({ useConnectivity: () => ({ isOnline }) }));
+vi.mock("@/shared/lib/hidden-chats", () => ({ isOutOfSight: (roomId: string) => roomId === "!hidden:test" }));
 
 const { usePersonChat } = await import("./use-person-chat");
 
@@ -85,6 +86,7 @@ describe("a chat that is there already", () => {
     ["they invited me: joining would tell them", { roomId: "!old:test", mine: "invite", theirs: "join" }, true],
     ["they left it: it takes a new invitation", { roomId: "!old:test", mine: "join", theirs: "leave" }, true],
     ["it is not on the list, for example deleted here", { roomId: "!old:test", mine: "join", theirs: "join" }, false],
+    ["it is hidden: the card would tell about it", { roomId: "!hidden:test", mine: "join", theirs: "join" }, true],
   ])("waits for the tap when %s", async (_why, room, isListed) => {
     if (isListed) chatStore.rooms = [{ id: room.roomId }];
     waitForDirectRooms.mockResolvedValue([room]);
@@ -96,7 +98,7 @@ describe("a chat that is there already", () => {
     card.ask();
     await settle();
     expect(getOrCreateRoom).toHaveBeenCalledExactlyOnceWith(ANNA);
-    expect(onOpen).toHaveBeenCalledExactlyOnceWith("!old:test");
+    expect(onOpen).toHaveBeenCalledExactlyOnceWith(room.roomId);
   });
 
   it("does not open over a screen that was closed meanwhile", async () => {

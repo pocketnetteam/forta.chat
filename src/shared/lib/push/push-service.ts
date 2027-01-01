@@ -299,6 +299,8 @@ class PushService {
    * Hand native the entries it does not have yet. A start syncs these maps up
    * to three times within seconds (Matrix client ready, chats loaded, FCM
    * token); with thousands of chats each full copy is close to a megabyte.
+   * An entry that is gone, as with a hidden chat, is sent anew when it is back:
+   * native has been told to forget it.
    */
   private async sendNews<T>(
     known: Record<string, T>,
@@ -306,6 +308,7 @@ class PushService {
     send: (news: Record<string, T>) => Promise<void>,
   ): Promise<void> {
     const news: Record<string, T> = {};
+    for (const key of [...sent.keys()]) if (!(key in known)) sent.delete(key);
     for (const key of Object.keys(known)) {
       if (sent.get(key) !== known[key]) news[key] = known[key];
     }
@@ -984,7 +987,7 @@ class PushService {
       if (pending.roomId) {
         console.log('[PushService] Found pending push intent from cold start:', pending.roomId);
         window.dispatchEvent(new CustomEvent('push:openRoom', {
-          detail: { roomId: pending.roomId, eventId: pending.eventId },
+          detail: { roomId: pending.roomId, eventId: pending.eventId, isFromStart: true },
         }));
       }
     } catch (e) {

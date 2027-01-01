@@ -1,5 +1,6 @@
 <script setup lang="ts">
-/** Stays as long as `show` is set: useToast() hides it after the time asked for. */
+/** Stays as long as `show` is set: useToast() hides it after the time asked for.
+ *  `w-max`: without it a box that starts in the middle is half a screen wide at most. */
 interface Props {
   message: string;
   type?: "info" | "success" | "error";
@@ -23,7 +24,7 @@ const typeClasses = computed(() => ({
         role="status"
         aria-live="polite"
         :class="typeClasses"
-        class="fixed left-1/2 z-50 -translate-x-1/2 rounded-lg px-4 py-2 text-sm shadow-lg"
+        class="fixed left-1/2 z-50 w-max max-w-[calc(100vw-2rem)] -translate-x-1/2 rounded-lg px-4 py-2 text-center text-sm shadow-lg sm:max-w-md"
         style="bottom: calc(1.5rem + var(--safe-area-inset-bottom, 0px))"
       >
         {{ props.message }}

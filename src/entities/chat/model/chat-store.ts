@@ -68,6 +68,7 @@ import { createPatchScheduler } from "@/shared/lib/patch-scheduler";
 import { createBurstCoalescer } from "@/shared/lib/burst-coalescer";
 import { isNative } from "@/shared/lib/platform";
 import { isAppLocked } from "@/shared/lib/app-lock";
+import { isOutOfSight, mayOpenChat, onlyHiddenChats, withoutHiddenChats } from "@/shared/lib/hidden-chats";
 import { chatPrivacy } from "@/shared/lib/notifications/chat-privacy";
 import { notifyNewMessage } from "@/shared/lib/notifications/web-notifier";
 import { buildMessageNotificationContent } from "@/shared/lib/notifications/message-notification-content";
@@ -2176,7 +2177,8 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     { immediate: true },
   );
 
-  const sortedRooms = computed(() => _sortedRoomsRef.value);
+  const sortedRooms = computed(() => withoutHiddenChats(_sortedRoomsRef.value));
+  const hiddenRooms = computed(() => onlyHiddenChats(_sortedRoomsRef.value));
 
   // ── Room-list first-load states ──────────────────────────────────────────
   // Split the single roomsInitialized flag into three UI states so the 8s
@@ -2187,8 +2189,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   // PREPARED). PREPARED_EMPTY_GRACE_MS accepts empty for brand-new accounts
   // when SYNCING never arrives. Before the first sync lands there is no
   // escape: an empty cache keeps the (slow) skeleton, never a false "no chats".
+  // Hidden chats count here: a list whose chats are all hidden has been loaded.
   const isRoomListAuthoritativeEmpty = computed(() =>
-    sortedRooms.value.length === 0
+    _sortedRoomsRef.value.length === 0
     && !roomListBuilding.value
     && (
       (initialSyncStatus.value === "ready" && syncState.value === "SYNCING")
@@ -2197,7 +2200,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   );
   // Still loading the first room snapshot → show skeleton.
   const isRoomListLoading = computed(() =>
-    sortedRooms.value.length === 0 && !isRoomListAuthoritativeEmpty.value,
+    _sortedRoomsRef.value.length === 0 && !isRoomListAuthoritativeEmpty.value,
   );
   // Loading is taking longer than usual (watchdog degraded, cache still empty)
   // → show the same skeleton with a "taking longer" placeholder text.
@@ -2209,9 +2212,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   // after PREPARED before an empty list is accepted (post-registration
   // skeleton when SYNCING never arrives).
   watch(
-    [() => sortedRooms.value.length, initialSyncStatus, syncState, roomListEmptyAccepted],
+    [() => _sortedRoomsRef.value.length, initialSyncStatus, syncState, roomListEmptyAccepted],
     () => {
-      if (sortedRooms.value.length > 0) {
+      if (_sortedRoomsRef.value.length > 0) {
         clearEmptyEscapeTimers();
         roomListEmptyAccepted.value = false;
         return;
@@ -2230,7 +2233,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
           preparedEmptyTimer = setTimeout(() => {
             preparedEmptyTimer = null;
             if (
-              sortedRooms.value.length === 0
+              _sortedRoomsRef.value.length === 0
               && initialSyncStatus.value === "ready"
               && syncState.value === "PREPARED"
             ) {
@@ -2253,7 +2256,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       void dexieRooms.value; // register reactive dependency
       let sum = 0;
       for (const r of dexieRoomMap.values()) {
-        if (isStreamHistoryVisibility(r.historyVisibility ?? null)) continue;
+        if (isOutOfSight(r.id) || isStreamHistoryVisibility(r.historyVisibility ?? null)) continue;
         if (!r.isGroup && myHex) {
           const others = r.members.filter(m => m !== myHex);
           if (others.length === 1 && ms.isReady() && ignoredMatrixUserIdSet.value.has(ms.matrixId(others[0]))) {
@@ -2264,7 +2267,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       }
       return sum;
     }
-    return rooms.value.reduce((sum, r) => {
+    return withoutHiddenChats(rooms.value).reduce((sum, r) => {
       const lr = dexieRoomMap.get(r.id);
       if (lr && (isStreamHistoryVisibility(lr.historyVisibility ?? null) || shouldExcludeLocalRoomFromSidebar(lr))) {
         return sum;
@@ -4358,6 +4361,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   };
 
   const setActiveRoom = (roomId: string | null) => {
+    if (roomId && !mayOpenChat(roomId, () => setActiveRoom(roomId))) return;
     perfMark("setActiveRoom-start");
     const previousRoomId = activeRoomId.value;
     // Exit multi-select when leaving the room — selection is bound to the
@@ -9221,6 +9225,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     setRoomPublic,
     setRoomTopic,
     setTypingUsers,
+    hiddenRooms,
     sortedRooms,
     unbanMember,
     toggleMuteRoom,

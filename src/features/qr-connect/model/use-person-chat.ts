@@ -6,6 +6,7 @@ import type { UserLookup } from "@/entities/user";
 import { useContacts } from "@/features/contacts";
 import { waitForDirectRooms } from "@/features/contacts/model/direct-room";
 import { useConnectivity } from "@/shared/lib/connectivity";
+import { isOutOfSight } from "@/shared/lib/hidden-chats";
 import { hexEncode } from "@/shared/lib/matrix/functions";
 
 /**
@@ -40,8 +41,9 @@ export function usePersonChat(
     state.isBlocked = matrix.isMatrixUserIgnored(theirId);
     if (state.isBlocked) return;
     const rooms = await waitForDirectRooms(address);
+    // Not a hidden one: a card that asks for the PIN by itself tells about it.
     const room = rooms.find(({ roomId, mine, theirs }) => mine === "join" && theirs !== "leave"
-      && chatStore.rooms.some(({ id }) => id === roomId));
+      && !isOutOfSight(roomId) && chatStore.rooms.some(({ id }) => id === roomId));
     if (room && !isClosed) onOpen(room.roomId);
   };
   watch(() => auth.matrixReady, (ready) => {

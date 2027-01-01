@@ -29,6 +29,7 @@ import { clearAllDrafts } from "@/shared/lib/drafts";
 import { clearQueue } from "@/shared/lib/offline-queue";
 import { deleteLegacyCache } from "@/shared/lib/cache/chat-cache";
 import { clearAccountLocalStorage } from "@/shared/lib/clear-account-storage";
+import { bindHiddenChats, withoutHiddenChats } from "@/shared/lib/hidden-chats";
 import { isNative } from "@/shared/lib/platform";
 import { interopLog } from "@/shared/lib/interop";
 import { isNetworkSwitch, onConnectivityChange, useConnectivity } from "@/shared/lib/connectivity";
@@ -239,6 +240,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
     const s = activeAddress.value ? sessionManager.getSession(activeAddress.value) : null;
     return s?.address ?? null;
   });
+  watch(address, bindHiddenChats, { immediate: true, flush: "sync" });
   /** Null also while the app is locked with a PIN. */
   const privateKey = computed(() => {
     void vaultRevision.value;
@@ -1131,7 +1133,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
 
             pushService.setAllRoomNamesGetter(() => {
               const map: Record<string, string> = {};
-              for (const room of chatStore.rooms) {
+              for (const room of withoutHiddenChats(chatStore.rooms)) {
                 // An unresolved 1:1 name (#hash, the peer's address) would become
                 // the notification title; skip it so native keeps its last good one.
                 const peerAddr = room.avatar?.startsWith("__pocketnet__:")
@@ -1145,7 +1147,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
 
             pushService.setAllGroupRoomsGetter(() => {
               const map: Record<string, boolean> = {};
-              for (const room of chatStore.rooms) {
+              for (const room of withoutHiddenChats(chatStore.rooms)) {
                 map[room.id] = room.isGroup;
               }
               return map;

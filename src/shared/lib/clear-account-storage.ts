@@ -26,5 +26,6 @@ export function clearAccountLocalStorage(address?: string): void {
     localStorage.removeItem(`chat_pinned_rooms:${address}`);
     localStorage.removeItem(`chat_muted_rooms:${address}`);
     localStorage.removeItem(`dsname_${address}`);
+    localStorage.removeItem(`forta-chat:hidden-chats:${address}`);
   }
 }

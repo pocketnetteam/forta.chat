@@ -1,9 +1,11 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { setActivePinia } from "pinia";
 import { createTestingPinia } from "@pinia/testing";
 import { useChatStore } from "@/entities/chat";
+import { bindHiddenChats } from "@/shared/lib/hidden-chats";
 import { hexEncode, tetatetid } from "@/shared/lib/matrix/functions";
+import { seedAccounts, seedUnderSeparatePin } from "@/test-utils/locked-app";
 
 // Mock auth store
 vi.mock("@/entities/auth", () => ({
@@ -157,6 +159,38 @@ describe("useContacts", () => {
       mockGetRooms.mockReturnValue([sdkRoom("!left:matrix.pocketnet.app", "leave")]);
       expect(await contacts.getOrCreateRoom(TARGET_ADDR)).toBe("!left:matrix.pocketnet.app");
       expect(mockInvite).toHaveBeenCalledWith("!left:matrix.pocketnet.app", `@${TARGET_HEX}:matrix.pocketnet.app`);
+    });
+  });
+
+  // ─── hidden chats ───────────────────────────────────────────
+
+  describe("hidden chats", () => {
+    afterEach(() => {
+      bindHiddenChats(null);
+      seedAccounts();
+    });
+
+    it("says nothing about a chat that must not be mentioned under this PIN, and makes no second one", async () => {
+      await seedUnderSeparatePin(["!existing:matrix.pocketnet.app"]);
+      mockGetRooms.mockReturnValue([sdkRoom("!existing:matrix.pocketnet.app", "join")]);
+      expect(await contacts.getOrCreateRoom(TARGET_ADDR)).toBeNull();
+      expect(mockCreateRoom).not.toHaveBeenCalled();
+      expect(chatStore.activeRoomId).toBeNull();
+    });
+
+    it("sends no letter of a secret code anywhere, and stops the search that ran before it", async () => {
+      let answer: (users: never[]) => void = () => undefined;
+      mockRpcSearchUsers.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+      const running = contacts.searchUsers("anna");
+      await vi.waitFor(() => expect(mockRpcSearchUsers).toHaveBeenCalledOnce());
+      vi.clearAllMocks();
+      for (const text of ["*", "*g", " *green7"]) await contacts.searchUsers(text);
+      expect([contacts.isSearching.value, contacts.searchResults.value]).toEqual([false, []]);
+      answer([]);
+      await running;
+      for (const asked of [mockRpcSearchUsers, mockSearchUserDirectory, mockCacheGet, mockCachePut]) {
+        expect(JSON.stringify(asked.mock.calls)).not.toContain("*");
+      }
     });
   });
 

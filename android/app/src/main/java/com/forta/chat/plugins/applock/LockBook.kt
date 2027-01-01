@@ -7,8 +7,6 @@ package com.forta.chat.plugins.applock
 data class LockBook(
     val autoLockMs: Long = 60_000,
     val whileLocked: Show = Show.NEUTRAL,
-    /** For chats the user has hidden, locked or not. */
-    val hiddenChats: Show = Show.NEUTRAL,
     /** The accounts that exist under the PIN entered last; null: all of them. */
     val accounts: Set<String>? = null,
     val rooms: Map<String, Rooms> = emptyMap(),
@@ -18,6 +16,8 @@ data class LockBook(
         val hidden: Set<String> = emptySet(),
         /** Hidden under the main PIN: under the separate one they do not exist. */
         val absent: Set<String> = emptySet(),
+        /** For the hidden ones, locked or not. */
+        val fromHidden: Show = Show.NEUTRAL,
     )
 
     private val open: Collection<Rooms>
@@ -35,12 +35,10 @@ data class LockBook(
 
     fun isHidden(room: String): Boolean = open.any { room in it.hidden }
 
-    fun messageFrom(room: String, isLocked: Boolean): Show = when {
-        !exists(room) -> Show.NOTHING
-        else -> maxOf(
-            if (isLocked) whileLocked else Show.FULL,
-            if (isHidden(room)) hiddenChats else Show.FULL,
-        )
+    fun messageFrom(room: String, isLocked: Boolean): Show {
+        if (!exists(room)) return Show.NOTHING
+        val fromHidden = open.filter { room in it.hidden }.map { it.fromHidden }
+        return (fromHidden + if (isLocked) whileLocked else Show.FULL).max()
     }
 
     /** A call rings also where a message would not be shown: it can be answered with the app locked. */
@@ -50,10 +48,10 @@ data class LockBook(
         else -> Show.NEUTRAL
     }
 
-    /** What is left out (null) stays as it is. */
-    fun withRooms(account: String, all: Set<String>?, hidden: Set<String>?, absent: Set<String>?): LockBook {
-        val old = rooms[account] ?: Rooms()
-        return copy(rooms = rooms + (account to Rooms(all ?: old.all, hidden ?: old.hidden, absent ?: old.absent)))
+    /** Whoever uses neither a PIN nor hidden chats leaves no entry. */
+    fun withRooms(account: String, change: (Rooms) -> Rooms): LockBook {
+        val new = change(rooms[account] ?: Rooms())
+        return copy(rooms = if (new == Rooms()) rooms - account else rooms + (account to new))
     }
 
     /** One entry a line: a word that says what it is, then its values. */
@@ -62,7 +60,6 @@ data class LockBook(
             appendLine((listOf(name) + values.filter(::isPlain)).joinToString(" "))
         line("autoLock", listOf(autoLockMs.toString()))
         line("whileLocked", listOf(whileLocked.key))
-        line("hiddenChats", listOf(hiddenChats.key))
         accounts?.let { line("only", it) }
         for ((account, chats) in rooms) {
             if (!isPlain(account)) continue
@@ -70,6 +67,7 @@ data class LockBook(
             line("all", chats.all)
             line("hidden", chats.hidden)
             line("absent", chats.absent)
+            line("fromHidden", listOf(chats.fromHidden.key))
         }
     }
 
@@ -83,18 +81,17 @@ data class LockBook(
                 val words = line.split(' ').filter { it.isNotEmpty() }
                 val values = words.drop(1)
                 fun set(change: (Rooms) -> Rooms) {
-                    val name = account ?: return
-                    book = book.copy(rooms = book.rooms + (name to change(book.rooms[name] ?: Rooms())))
+                    book = book.withRooms(account ?: return, change)
                 }
                 when (words.firstOrNull()) {
                     "autoLock" -> values.firstOrNull()?.toLongOrNull()?.let { book = book.copy(autoLockMs = it) }
                     "whileLocked" -> book = book.copy(whileLocked = Show.of(values.firstOrNull()))
-                    "hiddenChats" -> book = book.copy(hiddenChats = Show.of(values.firstOrNull()))
                     "only" -> book = book.copy(accounts = values.toSet())
                     "account" -> { account = values.firstOrNull(); set { it } }
                     "all" -> set { it.copy(all = values.toSet()) }
                     "hidden" -> set { it.copy(hidden = values.toSet()) }
                     "absent" -> set { it.copy(absent = values.toSet()) }
+                    "fromHidden" -> set { it.copy(fromHidden = Show.of(values.firstOrNull())) }
                 }
             }
             return book

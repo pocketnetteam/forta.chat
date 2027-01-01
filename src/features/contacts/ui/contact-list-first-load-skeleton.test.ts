@@ -16,13 +16,13 @@ const template = source.slice(source.indexOf("<template>"));
 describe("ContactList first-load skeleton", () => {
   it("shows the first-load skeleton while the room list is loading and the tab is empty", () => {
     expect(template).toMatch(
-      /<RoomListSkeleton\s+v-if="filteredRooms\.length === 0 && chatStore\.isRoomListLoading"\s+:first-load="true"\s+:slow="chatStore\.isRoomListLoadingSlow"/,
+      /<RoomListSkeleton\s+v-if="filteredRooms\.length === 0 && \(chatStore\.isRoomListLoading \|\| chatStore\.firstSyncProgress\)"\s+:first-load="true"\s+:slow="chatStore\.isRoomListLoadingSlow"/,
     );
   });
 
   it("the empty-state hint is the else branch of the skeleton", () => {
     const skeletonIdx = template.indexOf("<RoomListSkeleton");
-    const hintIdx = template.indexOf('v-else-if="filteredRooms.length === 0 && (chatStore.sortedRooms.length > 0 || chatStore.isRoomListAuthoritativeEmpty)"');
+    const hintIdx = template.indexOf('v-else-if="filteredRooms.length === 0"');
     expect(skeletonIdx).toBeGreaterThan(-1);
     expect(hintIdx).toBeGreaterThan(skeletonIdx);
   });

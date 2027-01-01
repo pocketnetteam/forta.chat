@@ -17,6 +17,7 @@ import { useCallStore } from "@/entities/call";
 import { PinAttempts } from "@/shared/lib/app-lock/attempts";
 import { lockPlatform } from "@/shared/lib/app-lock/lock-platform";
 import type { NativeLockState } from "@/shared/lib/app-lock/lock-plugin";
+import { notePinEntry } from "@/shared/lib/app-lock/pin-prompt";
 import { readLockSettings } from "@/shared/lib/app-lock/lock-settings";
 import { isAppLocked, setAppLocked } from "@/shared/lib/app-lock";
 import { closeNotifications } from "@/shared/lib/notifications/web-notifier";
@@ -97,6 +98,7 @@ export async function enterPin(pin: string): Promise<PinResult> {
   await attempt.passed();
   if (!result.ok) return { kind: "broken", reason: result.reason as Exclude<VaultFailure, "wrong-pin"> };
   if (result.ticket) return openOthers(vault, result.ticket);
+  notePinEntry();
   if (isRunning) {
     if (!isOwnAccountThere()) return startAgain();
     useAuthStore().resumeAfterUnlock();
@@ -139,6 +141,7 @@ async function takeHandover(vault: Vault): Promise<boolean> {
     if (!raw) return false;
     const { ticket, share } = JSON.parse(raw) as Handover;
     if (!(await vault.adopt(ticket)).ok) return false;
+    notePinEntry();
     if (share) vault.set(null, SHARE_ENTRY, share);
     return true;
   } catch {

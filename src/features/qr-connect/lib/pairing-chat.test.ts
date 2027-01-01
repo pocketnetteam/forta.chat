@@ -9,7 +9,9 @@ import { EventWriter } from "@/shared/lib/local-db/event-writer";
 import { UserRepository } from "@/shared/lib/local-db/user-repository";
 import { MessageType } from "@/entities/chat/model/types";
 import { hasAskedForPairing, PAIRING_LINE_CONTENT, pairingRequestRooms, pairingSystemMeta, rememberPairingRequest } from "@/shared/lib/bastywin-pair";
+import { bindHiddenChats } from "@/shared/lib/hidden-chats";
 import { hexEncode, tetatetid } from "@/shared/lib/matrix/functions";
+import { seedAccounts, seedUnderSeparatePin } from "@/test-utils/locked-app";
 
 const ME = "PMyAddress123456789012345678901234";
 const COMPUTER = "PComputer1234567890123456789012345";
@@ -158,6 +160,15 @@ describe("the chat to ask in", () => {
     expect(await openPairingChat(COMPUTER)).toBe(roomId);
     expect(matrix.createRoom).not.toHaveBeenCalled();
     expect(matrix.kick).not.toHaveBeenCalled();
+  });
+
+  it("is a new one if this PIN must not tell of the old one", async () => {
+    const absent = await existingChat();
+    await seedUnderSeparatePin([absent]);
+    const roomId = await openPairingChat(COMPUTER);
+    seedAccounts();
+    bindHiddenChats(null);
+    expect(roomId).not.toBe(absent);
   });
 
   it("is the one the computer invited this account to", async () => {

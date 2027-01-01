@@ -41,9 +41,11 @@ import {
   useKeyboardInsets,
 } from "@/shared/lib/keyboard";
 import { useResumeRedirect } from "@/shared/lib/composables/use-resume-redirect";
+import { openHiddenFolder, watchHiddenFolder } from "@/features/hidden-chats";
 import { useUnreadDocumentTitle } from "@/shared/lib/composables/use-unread-document-title";
 import { useElectronUnreadBadge } from "@/shared/lib/composables/use-electron-unread-badge";
 import { appLocked } from "@/shared/lib/app-lock";
+import { isHiddenChat } from "@/shared/lib/hidden-chats";
 import { currentVault, isVaultOn, vaultRevision } from "@/shared/lib/vault";
 import { watchNativeChatRules } from "@/app/model/native-chat-rules";
 import { registerDeepLinkHandlers } from "@/app/providers/initializers/deep-link-handler";
@@ -128,6 +130,7 @@ const AppLockLayer = defineAsyncComponent(async () => (await import("@/features/
 const canOpenChats = () => authStore.isAuthenticated && authStore.matrixReady && !appLocked.value;
 
 if (isAndroid) watchNativeChatRules();
+watchHiddenFolder();
 
 // Pending roomId consumed from deep-link storage — the preview modal driver.
 const pendingJoinRoomId = ref<string | null>(null);
@@ -197,10 +200,14 @@ const cancelJoinRoom = () => {
 //   2. router.replace (not push) when the current route is the chat list
 //      so the device "Back" button doesn't strand the user on the list
 //      they never asked to see.
-const processPushOpenRoom = (roomId: string) => {
+/** When the waiting room was asked for: a PIN entered since then opens a hidden chat as well. */
+let pushRoomTappedAt = Number.NEGATIVE_INFINITY;
+
+const processPushOpenRoom = (roomId: string, tappedAt = performance.now()) => {
   if (!canOpenChats()) {
     // Defer until Matrix is ready and the app is unlocked
     localStorage.setItem("bastyon-chat-push-room", roomId);
+    pushRoomTappedAt = tappedAt;
     return;
   }
   // Kick Matrix sync immediately — WebView may have been suspended in background
@@ -208,11 +215,7 @@ const processPushOpenRoom = (roomId: string) => {
     getMatrixClientService().client?.retryImmediately();
   }).catch(() => {});
 
-  const navigateToChat = () => {
-    // Tapped while locked, then opened with the PIN of a single account: not a word about the others.
-    const isElsewhere = currentVault()?.scope === "account"
-      && ![...chatStore.sortedRooms, ...chatStore.rooms].some((r) => r.id === roomId);
-    if (isElsewhere) return;
+  const openChat = () => {
     chatStore.setActiveRoom(roomId);
     const target = { name: "ChatPage" } as const;
     // Use replace only when we're already on ChatPage — that just swaps the
@@ -227,15 +230,28 @@ const processPushOpenRoom = (roomId: string) => {
       router.push(target);
     }
   };
+  const navigateToChat = () => {
+    // Tapped while locked, then opened with the PIN of a single account: not a word about the others.
+    const isElsewhere = currentVault()?.scope === "account"
+      && ![...lists.sortedRooms, ...chatStore.rooms].some((r) => r.id === roomId);
+    if (isElsewhere) return;
+    if (isHiddenChat(roomId)) void openHiddenFolder(openChat, { since: tappedAt });
+    else openChat();
+  };
 
-  openWhenListed(chatStore, roomId, navigateToChat);
+  // A hidden chat is in a list of its own, and need not wait longer than others for its question.
+  const lists = {
+    get roomsInitialized() { return chatStore.roomsInitialized; },
+    get sortedRooms() { return [...chatStore.sortedRooms, ...chatStore.hiddenRooms]; },
+  };
+  openWhenListed(lists, roomId, navigateToChat);
 };
 
 const processPendingPushRoom = () => {
   const roomId = localStorage.getItem("bastyon-chat-push-room");
   if (!roomId || !canOpenChats()) return;
   localStorage.removeItem("bastyon-chat-push-room");
-  processPushOpenRoom(roomId);
+  processPushOpenRoom(roomId, pushRoomTappedAt);
 };
 
 const processExternalShare = (data?: ExternalShareData) => {
@@ -267,9 +283,11 @@ const processExternalShare = (data?: ExternalShareData) => {
 };
 
 if (isNative) {
+  // A tap that has started the app came before the PIN, which was asked for first.
+  const START_MS = 60_000;
   window.addEventListener('push:openRoom', ((e: CustomEvent) => {
     const roomId = e.detail?.roomId;
-    if (roomId) processPushOpenRoom(roomId);
+    if (roomId) processPushOpenRoom(roomId, performance.now() - (e.detail.isFromStart ? START_MS : 0));
   }) as EventListener);
 }
 
