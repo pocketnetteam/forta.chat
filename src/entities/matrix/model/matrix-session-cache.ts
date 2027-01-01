@@ -12,8 +12,10 @@
  * definition and dropped when the code changes it. A stale token is recovered:
  * the client re-logs in on 401 M_UNKNOWN_TOKEN (see matrix-client.ts).
  *
- * Key format mirrors device-id-storage.ts: `<prefix>:<address>`.
+ * Key format mirrors device-id-storage.ts: `<prefix>:<address>`. The session is
+ * a secret and goes through secretStorage: into the vault once a PIN is set.
  */
+import { secretStorage } from "@/shared/lib/vault";
 
 export const MATRIX_BOOT_CACHE_TTL_MS = 3 * 24 * 60 * 60 * 1000;
 
@@ -28,9 +30,13 @@ export interface CachedMatrixSession {
   obtainedAt: number;
 }
 
+type KeyValue = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+const storageFor = (key: string): KeyValue => (key.startsWith(`${SESSION_PREFIX}:`) ? secretStorage : localStorage);
+
 function readJson(key: string): Record<string, unknown> | null {
   try {
-    const raw = localStorage.getItem(key);
+    const raw = storageFor(key).getItem(key);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as unknown;
     return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
@@ -41,7 +47,7 @@ function readJson(key: string): Record<string, unknown> | null {
 
 function writeJson(key: string, value: unknown): void {
   try {
-    localStorage.setItem(key, JSON.stringify(value));
+    storageFor(key).setItem(key, JSON.stringify(value));
   } catch {
     /* storage full or blocked — the cache is an optimization only */
   }
@@ -49,7 +55,7 @@ function writeJson(key: string, value: unknown): void {
 
 function remove(key: string): void {
   try {
-    localStorage.removeItem(key);
+    storageFor(key).removeItem(key);
   } catch {
     /* ignore */
   }

@@ -32,7 +32,7 @@ import { clearAccountLocalStorage } from "@/shared/lib/clear-account-storage";
 import { isNative } from "@/shared/lib/platform";
 import { interopLog } from "@/shared/lib/interop";
 import { isNetworkSwitch, onConnectivityChange, useConnectivity } from "@/shared/lib/connectivity";
-import { useLocalStorage } from "@/shared/lib/browser";
+import { useSecretStorage } from "@/shared/lib/browser";
 import { convertToHexString } from "@/shared/lib/convert-to-hex-string";
 import { mergeObjects } from "@/shared/lib/merge-objects";
 
@@ -259,7 +259,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
 
   // Post-registration: account pending blockchain confirmation (persisted in LS)
   const { setLSValue: setLSRegPending, value: LSRegPending } =
-    useLocalStorage<boolean>("registration_pending", false);
+    useSecretStorage<boolean>("registration_pending", false);
   const registrationPending = ref(LSRegPending);
 
   // WEE-35: set when login finds an EXISTING on-chain account that lacks
@@ -299,7 +299,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
   // Pending registration profile: stored until PKOIN arrives and UserInfo is broadcast
   type PendingRegProfile = { name: string; language: string; about: string; image?: string; encPublicKeys: string[] };
   const { setLSValue: setLSRegProfile, value: LSRegProfile } =
-    useLocalStorage<PendingRegProfile | null>("registration_profile", null);
+    useSecretStorage<PendingRegProfile | null>("registration_profile", null);
   const pendingRegProfile = ref(LSRegProfile);
 
   // Registration error: when UserInfo broadcast fails with code 18 (username taken/invalid)
@@ -327,7 +327,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
 
   // Registration phase for stepper UI (persisted in LS for reload resilience)
   const { setLSValue: setLSRegPhase, value: LSRegPhase } =
-    useLocalStorage<RegistrationPhase>('registration_phase', 'init');
+    useSecretStorage<RegistrationPhase>('registration_phase', 'init');
   const registrationPhase = ref<RegistrationPhase>(LSRegPhase);
 
   const setRegistrationPhase = (phase: RegistrationPhase) => {

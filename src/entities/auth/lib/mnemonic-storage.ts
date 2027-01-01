@@ -13,9 +13,14 @@
  *  storage full, etc.). Failures are logged but never propagate.
  */
 
+import { isVaultOn, secretStorage } from "@/shared/lib/vault";
+
 export const MNEMONIC_STORAGE_KEY = "forta-chat:registration:mnemonic";
 
-function getStorage(): Storage | null {
+function getStorage(): Pick<Storage, "getItem" | "setItem" | "removeItem"> | null {
+  // The browser writes sessionStorage to the disk as plain text: with a PIN the
+  // phrase goes into the vault, for the same short time.
+  if (isVaultOn()) return secretStorage;
   try {
     if (typeof sessionStorage !== "undefined") return sessionStorage;
   } catch {

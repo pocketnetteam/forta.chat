@@ -1,5 +1,6 @@
 import { Capacitor } from "@capacitor/core";
 import { isNative } from "@/shared/lib/platform";
+import { secretStorage } from "@/shared/lib/vault";
 
 const STORAGE_KEY = "bastyon-chat-share-data";
 
@@ -94,7 +95,7 @@ export async function readShareUriAsBlob(uri: string, mimeType: string): Promise
 
 /** Save share data to localStorage for deferred processing (cold start / not authed) */
 export function saveShareData(data: ExternalShareData): void {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+  secretStorage.setItem(STORAGE_KEY, JSON.stringify(data));
 }
 
 function normalizeShareData(data: ExternalShareData & LegacyShareData): ExternalShareData {
@@ -114,9 +115,9 @@ function normalizeShareData(data: ExternalShareData & LegacyShareData): External
 
 /** Read and clear deferred share data */
 export function consumeShareData(): ExternalShareData | null {
-  const raw = localStorage.getItem(STORAGE_KEY);
+  const raw = secretStorage.getItem(STORAGE_KEY);
   if (!raw) return null;
-  localStorage.removeItem(STORAGE_KEY);
+  secretStorage.removeItem(STORAGE_KEY);
   try {
     return normalizeShareData(JSON.parse(raw) as ExternalShareData & LegacyShareData);
   } catch {

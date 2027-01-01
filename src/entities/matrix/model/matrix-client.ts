@@ -350,7 +350,6 @@ export class MatrixClientService {
       storeDeviceId(this.credentials.address, userData.device_id);
     }
 
-    localStorage.accessToken = userData.access_token;
     writeCachedMatrixSession(credentials.address, {
       userId: userData.user_id,
       accessToken: userData.access_token,

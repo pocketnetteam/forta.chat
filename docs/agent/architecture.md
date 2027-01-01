@@ -69,7 +69,8 @@ Detail reference for [AGENTS.md](../../AGENTS.md). See also [local-first-archite
 
 - **Server state (Matrix):** Pinia stores in `entities/` (auth, chat, user, call, channel, ...) on top of the Dexie SSOT
 - **UI state:** Composition API refs + reactive objects
-- **Local storage:** sessions, theme, pinned/muted rooms, registration via `useLocalStorage()` or direct keys
+- **Local storage:** theme, pinned/muted rooms and other settings via `useLocalStorage()` or direct keys
+- **Secrets** (sessions with private keys, Matrix tokens, drafts, unsent queue, registration state): `secretStorage` / `useSecretStorage()` from `shared/lib/vault`, never `localStorage` directly. Without a PIN they are the same plain `localStorage` entries as before; with a PIN they live encrypted in the vault, and only the accounts the entered PIN opens exist for the app. The vault is first in a file of its own (`vault.json`; in a browser the database `forta-vault`) and in `localStorage` after it, because `localStorage` loses its last seconds when the app is killed: nothing that must survive a kill may be only there, and nothing that must survive a power cut may be only in `localStorage` or IndexedDB. See [pin-lock.md](../pin-lock.md)
 
 ## Key abstractions
 

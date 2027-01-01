@@ -94,6 +94,10 @@ export interface ElectronAPI {
   getUpdateStatus: () => Promise<ElectronUpdateState>;
   checkForUpdates: () => Promise<ElectronUpdateState>;
   quitAndInstallUpdate: () => Promise<boolean>;
+  /** PIN lock: the files of the vault (`electron/vault-files.cjs`). What they have to
+   *  do: `VaultFiles` in shared/lib/vault/vault-files.ts. */
+  readVaultFile?: (name: string) => Promise<string | null>;
+  writeVaultFile?: (name: string, text: string | null) => Promise<void>;
   onUpdateStatus: (cb: (state: ElectronUpdateState) => void) => () => void;
 }
 

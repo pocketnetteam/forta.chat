@@ -1,3 +1,5 @@
+import { secretStorage } from "./vault";
+
 const QUEUE_KEY = "bastyon-chat:offline-queue";
 
 export interface QueuedMessage {
@@ -9,14 +11,14 @@ export interface QueuedMessage {
 
 function loadQueue(): QueuedMessage[] {
   try {
-    return JSON.parse(localStorage.getItem(QUEUE_KEY) || "[]");
+    return JSON.parse(secretStorage.getItem(QUEUE_KEY) || "[]");
   } catch {
     return [];
   }
 }
 
 function saveQueue(queue: QueuedMessage[]) {
-  localStorage.setItem(QUEUE_KEY, JSON.stringify(queue));
+  secretStorage.setItem(QUEUE_KEY, JSON.stringify(queue));
 }
 
 export function enqueue(msg: QueuedMessage) {
@@ -37,5 +39,5 @@ export function getQueue(): QueuedMessage[] {
 }
 
 export function clearQueue() {
-  localStorage.removeItem(QUEUE_KEY);
+  secretStorage.removeItem(QUEUE_KEY);
 }
