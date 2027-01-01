@@ -109,6 +109,7 @@ describe("EventWriter.discardFailedMessage", () => {
     await db.messages.bulkAdd([
       makeMsg({ eventId: "$prev", content: "earlier", timestamp: 1000 }),
       makeMsg({ eventId: "$gone", content: "gone", timestamp: 1200, softDeleted: true }),
+      makeMsg({ eventId: "$redacted", content: "", timestamp: 1300, deleted: true }),
       makeMsg({ eventId: null, clientId: "cli_upload", type: MessageType.image, timestamp: 1500, status: "cancelled" }),
       failed(),
     ]);

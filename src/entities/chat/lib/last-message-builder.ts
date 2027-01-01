@@ -1,6 +1,6 @@
 import type { LocalRoom } from "@/shared/lib/local-db";
 import { deriveOutboundStatus } from "@/shared/lib/local-db";
-import type { Message } from "../model/types";
+import type { Message, MessageStatus } from "../model/types";
 import { MessageType } from "../model/types";
 
 /** Resolve the effective preview body — prefer decrypted-cache value over
@@ -24,6 +24,17 @@ export function resolveLastMessagePreview(
   return rawPreview;
 }
 
+/** What the list marks the last message with, as the open chat does. Read marks
+ *  are dates of message rows. The date of the entry is the server's: compared
+ *  with that, a message both sides have read would keep one check mark. */
+export function lastMessageStatus(lr: LocalRoom, fallbackTs = 0): MessageStatus {
+  return deriveOutboundStatus(
+    lr.lastMessageLocalStatus ?? "synced",
+    lr.lastMessageRowTs ?? lr.lastMessageTimestamp ?? fallbackTs,
+    lr.lastReadOutboundTs ?? 0,
+  );
+}
+
 /** Single source of truth: build `ChatRoom.lastMessage` from a Dexie LocalRoom.
  *  Always invokes `deriveOutboundStatus` so the rendered status reflects the
  *  current `lastMessageLocalStatus` + outbound read watermark — never a stale
@@ -40,19 +51,14 @@ export function buildLastMessage(
   const effectivePreview = resolveLastMessagePreview(lr.lastMessagePreview, decryptedPreview);
   if (effectivePreview == null) return undefined;
 
-  const ts = lr.lastMessageTimestamp ?? 0;
   const type = lr.lastMessageType ?? MessageType.text;
   return {
     id: lr.lastMessageEventId ?? "",
     roomId: lr.id,
     senderId: lr.lastMessageSenderId ?? "",
     content: effectivePreview,
-    timestamp: ts,
-    status: deriveOutboundStatus(
-      lr.lastMessageLocalStatus ?? "synced",
-      ts,
-      lr.lastReadOutboundTs ?? 0,
-    ),
+    timestamp: lr.lastMessageTimestamp ?? 0,
+    status: lastMessageStatus(lr),
     type,
     decryptionStatus: lr.lastMessageDecryptionStatus,
     // Call and system details belong to system records only. Rows written by
@@ -82,11 +88,7 @@ export function buildLastMessage(
  *  When `lr` is absent, returns the message unchanged (caller has more info). */
 export function lastMessageFromMessage(msg: Message, lr?: LocalRoom): Message {
   if (!lr) return msg;
-  const derivedStatus = deriveOutboundStatus(
-    lr.lastMessageLocalStatus ?? "synced",
-    lr.lastMessageTimestamp ?? msg.timestamp,
-    lr.lastReadOutboundTs ?? 0,
-  );
+  const derivedStatus = lastMessageStatus(lr, msg.timestamp);
   if (derivedStatus === msg.status) return msg;
   return { ...msg, status: derivedStatus };
 }

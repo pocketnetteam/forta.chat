@@ -146,6 +146,7 @@ export class MatrixClientService {
   private onFirstSyncProgress: ((progress: FirstSyncProgress) => void) | null = null;
   private readonly syncTransport = new SyncTransport((progress) => this.onFirstSyncProgress?.(progress));
   private onTimeline: TimelineCallback | null = null;
+  private onOwnEcho: ((event: unknown, roomId: string) => void) | null = null;
   private onMembership: MembershipCallback | null = null;
   private onTyping: TypingCallback | null = null;
   private onReceipt: ReceiptCallback | null = null;
@@ -171,6 +172,8 @@ export class MatrixClientService {
     onSync?: SyncCallback;
     onFirstSyncProgress?: (progress: FirstSyncProgress) => void;
     onTimeline?: TimelineCallback;
+    /** The server's copy of an event sent from here, if onTimeline does not get it. */
+    onOwnEcho?: (event: unknown, roomId: string) => void;
     onMembership?: MembershipCallback;
     onTyping?: TypingCallback;
     onReceipt?: ReceiptCallback;
@@ -188,6 +191,7 @@ export class MatrixClientService {
     if (handlers.onSync) this.onSync = handlers.onSync;
     if (handlers.onFirstSyncProgress) this.onFirstSyncProgress = handlers.onFirstSyncProgress;
     if (handlers.onTimeline) this.onTimeline = handlers.onTimeline;
+    if (handlers.onOwnEcho) this.onOwnEcho = handlers.onOwnEcho;
     if (handlers.onMembership) this.onMembership = handlers.onMembership;
     if (handlers.onTyping) this.onTyping = handlers.onTyping;
     if (handlers.onReceipt) this.onReceipt = handlers.onReceipt;
@@ -765,6 +769,17 @@ export class MatrixClientService {
       // Pass all messages (including own) so cross-device sync works.
       // The chat-store's handleTimelineEvent handles dedup for the sending device.
       this.onTimeline?.(message, msg.event.room_id);
+    });
+
+    // The timeline has the copy the SDK made when it sent an event. When the
+    // server's arrives, the SDK merges or drops it without "Room.timeline"; only
+    // "event" still brings it, and with it the time at which the server got it.
+    this.client.on("event" as string, (event: unknown) => {
+      if (!this.chatsReady) return;
+      const raw = (event as { event?: { event_id?: string; room_id?: string; sender?: string; state_key?: string } }).event;
+      if (!raw?.room_id || raw.sender !== userId || raw.state_key !== undefined) return;
+      if (this.client.getRoom(raw.room_id)?.findEventById(raw.event_id) === event) return;
+      this.onOwnEcho?.(event, raw.room_id);
     });
 
     this.client.on("RoomMember.typing", (event: unknown, member: unknown) => {

@@ -128,6 +128,16 @@ describe("classifyTimelineEvent / describeTimeline", () => {
     expect(d.edits).toEqual([{ eventId: "$e", targetId: "$m", ts: 10 }]);
   });
 
+  it("leaves out the SDK's copy of a message on its way, but not a reaction to it", () => {
+    const events = [
+      raw("$m", "m.room.message", { body: "hi" }),
+      raw("~!r:s:c1", "m.room.message", { body: "on its way" }),
+      raw("~!r:s:c2", "m.reaction", { "m.relates_to": { event_id: "$m", key: "👍" } }),
+    ];
+    expect(events.map(classifyTimelineEvent)).toEqual(["message", "local-echo", "reaction"]);
+    expect(describeTimeline(events)).toMatchObject({ messageEventIds: ["$m"], rowEventIds: ["$m"], edits: [] });
+  });
+
   it("pageEventIds takes the prepended page", () => {
     expect([...pageEventIds([raw("$1", "x", {}), raw("$2", "x", {}), raw("$3", "x", {})], 2)]).toEqual(["$1", "$2"]);
   });

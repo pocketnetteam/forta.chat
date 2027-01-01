@@ -29,6 +29,7 @@ import { useSelectionStore } from "@/features/selection";
 import RenameContactDialog from "@/features/chat-info/ui/RenameContactDialog.vue";
 import { hapticImpact } from "@/shared/lib/haptics";
 import { lastMessageRowKey } from "@/features/contacts/lib/last-message-row-key";
+import { showsMessageStatus } from "@/features/contacts/lib/shows-message-status";
 import { reuseIfSameKeys } from "@/features/contacts/lib/stable-scroller-items";
 import { sameSet } from "@/features/contacts/lib/room-name-index";
 import { mergeRoomsAndChannels } from "@/features/contacts/lib/merge-rooms-and-channels";
@@ -958,7 +959,7 @@ const onRoomContextMenu = (e: MouseEvent, room: ChatRoom) => {
                 :class="(item as ChatRoom).unreadCount > 0 ? 'text-color-bg-ac' : 'text-text-on-main-bg-color'"
               >
                 <MessageStatusIcon
-                  v-if="(item as ChatRoom).lastMessage?.senderId === authStore.address && (item as ChatRoom).lastMessage!.type !== MessageType.system && (item as ChatRoom).lastMessage!.content !== ''"
+                  v-if="showsMessageStatus(item as ChatRoom, authStore.address)"
                   :status="(item as ChatRoom).lastMessage!.status"
                 />
                 {{ formatRelativeTime(new Date(getRoomTimestamp(item as ChatRoom)!), locale) }}

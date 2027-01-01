@@ -63,6 +63,13 @@ export interface LocalRoom {
   lastMessageSenderId?: string;
   lastMessageType?: MessageType;
   lastMessageEventId?: string;   // eventId of last message (for reaction cascade)
+  /** clientId of the last message if it was sent from this device: the server
+   *  gives it an event ID and a time of its own only later, see room-preview.ts.
+   *  Not indexed — no schema version bump. */
+  lastMessageClientId?: string;
+  /** `timestamp` of its row, by which the open chat sorts it and knows whether it
+   *  was read. Missing on entries written by older builds. */
+  lastMessageRowTs?: number;
   lastMessageReaction?: {        // last reaction on the last message
     emoji: string;
     senderAddress: string;

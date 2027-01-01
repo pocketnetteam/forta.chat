@@ -727,6 +727,9 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
             chatStore.handleTimelineEvent(event, roomId);
           }
         },
+        onOwnEcho: (event: unknown, roomId: string) => {
+          void chatStore.handleOwnEcho(event, roomId);
+        },
         onMembership: (_event: unknown, member: unknown) => {
           const roomId = (member as any)?.roomId as string;
           if (roomId) {

@@ -117,10 +117,8 @@ function hasExpired(op: PendingOperation): boolean {
   return typeof expiresAt === "number" && Date.now() >= expiresAt;
 }
 
-/** Outbound message-creating ops whose transport status is mirrored onto the
- *  room's `lastMessageLocalStatus` (chat-list preview, WEE-64). Edit/reaction/
- *  delete/vote ops mutate an existing message and must never overwrite the
- *  preview badge. */
+/** Outbound message-creating ops. Edit/reaction/delete/vote ops change an
+ *  existing message: none of these is the state of a message. */
 const SEND_OPS: ReadonlySet<PendingOperation["type"]> = new Set([
   "send_message",
   "send_file",
@@ -1694,29 +1692,9 @@ export class SyncEngine {
   private async markMessageFailed(op: PendingOperation, sendError?: string): Promise<void> {
     if (!op.clientId) return;
     if (await this.isMessageAlreadyConfirmed(op.clientId)) return;
-    await this.messageRepo.updateStatus(
-      { clientId: op.clientId },
-      "failed",
-      sendError,
-    );
-
-    // WEE-64: mirror the success-path room write (:607-610) so the chat-list
-    // preview shows the same failed badge the open chat does. Guarded twice:
-    //   (a) only outbound send-ops — an edit/reaction/delete failure must not
-    //       corrupt the preview badge of an unrelated last message;
-    //   (b) only when this message is still the room's last message
-    //       (RoomRepository.syncLastMessageLocalStatus enforces the timestamp
-    //       check) — a newer message already advanced the preview.
-    if (SEND_OPS.has(op.type)) {
-      const failedMsg = await this.messageRepo.getByClientId(op.clientId);
-      if (failedMsg?.status === "failed" && !failedMsg.eventId) {
-        await this.roomRepo.syncLastMessageLocalStatus(
-          op.roomId,
-          failedMsg.timestamp,
-          "failed",
-        );
-      }
-    }
+    // Edits, reactions and deletions have a client ID of their own: no message
+    // has it, so their failure marks none, neither in the chat nor in the list.
+    await this.messageRepo.updateStatus({ clientId: op.clientId }, "failed", sendError);
   }
 
   /** Returns true when the local message row for `clientId` already has a
@@ -1795,8 +1773,7 @@ export class SyncEngine {
         await this.resetFailedOps("Retry", ops[0].id);
         return;
       }
-      await this.db.messages.update(msg.localId, { status: "pending", sendError: undefined });
-      await this.roomRepo.syncLastMessageLocalStatus(roomId, msg.timestamp, "pending");
+      await this.messageRepo.updateStatus({ clientId }, "pending");
       await this.enqueue("send_message", roomId, {
         content: msg.transferInfo
           ? buildTransferMessageBody(msg.transferInfo.txId, msg.transferInfo.message)
@@ -1907,11 +1884,8 @@ export class SyncEngine {
             if (!blocker) {
               // Keep the bubble, cancel control and room preview in step with
               // the queue. Otherwise the UI still offers Retry mid-upload.
-              await this.db.messages.update(msg.localId!, {
-                status: "pending", sendError: undefined,
-                ...(op.type === "send_file" ? { uploadProgress: 0 } : {}),
-              });
-              await this.roomRepo.syncLastMessageLocalStatus(op.roomId, msg.timestamp, "pending");
+              if (op.type === "send_file") await this.db.messages.update(msg.localId!, { uploadProgress: 0 });
+              await this.messageRepo.updateStatus({ clientId: op.clientId }, "pending");
             }
           }
         }

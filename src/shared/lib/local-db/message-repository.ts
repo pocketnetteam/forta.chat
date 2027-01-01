@@ -5,6 +5,9 @@ import type { ChatDatabase, LocalMessage, LocalMessageStatus } from "./schema";
 import { MessageType } from "@/entities/chat/model/types";
 import type { ReplyTo } from "@/entities/chat/model/types";
 import {
+  isSentHere, placeholderRoom, roomPreviewOf, showNewestInList, showsMessage, syncRoomPreview,
+} from "./room-preview";
+import {
   compareLocalMessagesTimelineAsc,
   localMessageTimelineId,
   sortLocalMessagesTimelineAsc,
@@ -113,7 +116,7 @@ function serverRepairPatch(existing: LocalMessage, incoming: LocalMessage): Part
   return repair;
 }
 
-type EchoIdentity = Pick<LocalMessage, "roomId" | "eventId" | "clientId" | "senderId" | "senderMatrixId">;
+type EchoIdentity = Pick<LocalMessage, "roomId" | "eventId" | "clientId" | "senderId" | "senderMatrixId" | "serverTs">;
 
 function matchesEcho(existing: LocalMessage, incoming: EchoIdentity): boolean {
   return existing.roomId === incoming.roomId && existing.clientId === incoming.clientId &&
@@ -282,7 +285,6 @@ export class MessageRepository {
     systemMeta?: LocalMessage["systemMeta"];
   }): Promise<LocalMessage> {
     const clientId = params.clientId ?? crypto.randomUUID();
-    const now = Date.now();
     const msgType = params.type ?? MessageType.text;
 
     const message: LocalMessage = {
@@ -292,7 +294,7 @@ export class MessageRepository {
       senderId: params.senderId,
       senderMatrixId: this.localSender(params.senderId),
       content: params.content,
-      timestamp: now,
+      timestamp: Date.now(),
       type: msgType,
       status: "pending",
       version: 1,
@@ -310,42 +312,24 @@ export class MessageRepository {
     };
 
     await this.db.transaction("rw", [this.db.messages, this.db.rooms], async () => {
-      const localId = await this.db.messages.add(message);
-      message.localId = localId as number;
+      const room = await this.db.rooms.get(params.roomId);
+      // Later than what it answers, also when the phone's clock is behind.
+      message.timestamp = Math.max(message.timestamp, (room?.lastMessageTimestamp ?? 0) + 1);
+      message.localId = await this.db.messages.add(message) as number;
 
-      // Atomically update room preview so sidebar reflects sent message instantly
-      const preview = this.getPreviewText(msgType, params.content, params.fileInfo);
-      await this.db.rooms.update(params.roomId, {
-        lastMessagePreview: preview.slice(0, 200),
-        lastMessageTimestamp: now,
-        lastMessageSenderId: params.senderId,
-        lastMessageType: msgType,
-        lastMessageLocalStatus: "pending" as import("./schema").LocalMessageStatus,
+      // Atomically update room preview so sidebar reflects sent message instantly.
+      // It replaces every detail of the message before it: a missed call left its
+      // callInfo behind and the sent text showed in the list as a red missed call.
+      await this.db.rooms.put({
+        ...(room ?? placeholderRoom(params.roomId)),
+        ...roomPreviewOf(message),
         lastMessageReaction: null,
-        // Details of the message this one replaces: a missed call left its
-        // callInfo behind and the sent text showed in the list as a red
-        // missed call (the server echo often loses the monotonic guard).
-        lastMessageCallInfo: undefined,
-        lastMessageSystemMeta: params.systemMeta,
-        lastMessageDecryptionStatus: undefined,
-        updatedAt: now,
+        lastMessageTimestamp: message.timestamp,
+        updatedAt: message.timestamp,
       });
     });
 
     return message;
-  }
-
-  /** Generate preview text for sidebar display */
-  private getPreviewText(type: MessageType, content: string, fileInfo?: { name?: string }): string {
-    if (type === MessageType.image) return "[photo]";
-    if (type === MessageType.video) return "[video]";
-    if (type === MessageType.audio) return "[voice message]";
-    if (type === MessageType.file) return fileInfo?.name || "[file]";
-    if (type === MessageType.poll) return "[poll]";
-    // The amount of a legacy JSON transfer is unverified — never show it.
-    if (type === MessageType.transfer) return "[transfer] PKOIN";
-    if (type === MessageType.callLink) return content; // "📞 <label>" — already human-readable
-    return content;
   }
 
   private reportLateEcho(row: LocalMessage): void {
@@ -361,10 +345,12 @@ export class MessageRepository {
         .filter(row => matchesEcho(row, echo)).limit(2).toArray();
       const row = rows[0];
       if (rows.length !== 1 || !row.localId) return false;
-      if (!row.eventId || !row.senderMatrixId) {
-        await this.db.messages.update(row.localId, { eventId: echo.eventId, senderMatrixId: echo.senderMatrixId });
-      }
+      await this.db.messages.update(row.localId, {
+        eventId, senderMatrixId: echo.senderMatrixId,
+        ...(echo.serverTs ? { serverTs: echo.serverTs } : {}),
+      });
       if (row.status !== "synced" || row.localBlobUrl) await this.finishOwnEcho(row, eventId);
+      await syncRoomPreview(this.db, row.localId, echo.serverTs);
       this.reportLateEcho(row);
       return true;
     });
@@ -441,6 +427,7 @@ export class MessageRepository {
             ...repair,
           });
         }
+        if (isSentHere(existing)) await syncRoomPreview(this.db, existing.localId!, msg.serverTs ?? msg.timestamp);
         this.reportLateEcho(existing);
         return "updated";
       }
@@ -473,7 +460,7 @@ export class MessageRepository {
       messages = messages.filter(m => m.timestamp > clearedAtTs);
     }
     if (messages.length === 0) return;
-    await this.db.transaction("rw", this.db.messages, () => this.insertMissing(messages));
+    await this.db.transaction("rw", [this.db.messages, this.db.rooms], () => this.insertMissing(messages));
   }
 
   private async insertMissing(messages: LocalMessage[]): Promise<void> {
@@ -527,13 +514,15 @@ export class MessageRepository {
             // has a blob:/data: URL, so reload doesn't surface a dead
             // blob (WEE-40).
             const healedFileInfo = healFileInfoFromEcho(e.fileInfo, incoming.fileInfo);
+            const serverTs = incoming.serverTs ?? incoming.timestamp;
             await this.db.messages.update(e.localId, {
               eventId: incoming.eventId,
               ...(incoming.senderMatrixId ? { senderMatrixId: incoming.senderMatrixId } : {}),
               status: "synced" as LocalMessageStatus,
-              serverTs: incoming.serverTs ?? incoming.timestamp,
+              serverTs,
               ...(healedFileInfo ? { fileInfo: healedFileInfo } : {}),
             });
+            await syncRoomPreview(this.db, e.localId, serverTs);
           }
         }
         this.reportLateEcho(e);
@@ -557,17 +546,24 @@ export class MessageRepository {
 
   /** Mark a message as edited (local optimistic update) */
   async editLocal(eventId: string, newContent: string, editTs?: number): Promise<void> {
-    await this.db.messages
-      .where("eventId")
-      .equals(eventId)
-      .modify((msg: LocalMessage) => {
-        // Skip stale edit if a newer one was already applied
-        if (editTs && msg.lastEditTs && editTs < msg.lastEditTs) return;
-        msg.content = newContent;
-        msg.edited = true;
-        msg.version++;
-        if (editTs) msg.lastEditTs = editTs;
-      });
+    await this.modifyAndShow("eventId", eventId, (msg) => {
+      // Skip stale edit if a newer one was already applied
+      if (editTs && msg.lastEditTs && editTs < msg.lastEditTs) return;
+      msg.content = newContent;
+      msg.edited = true;
+      msg.version++;
+      if (editTs) msg.lastEditTs = editTs;
+    });
+  }
+
+  /** Change a message, here and in the chat list if it is the one shown there. */
+  private async modifyAndShow(index: "eventId" | "clientId", id: string, change: (msg: LocalMessage) => void): Promise<void> {
+    await this.db.transaction("rw", [this.db.messages, this.db.rooms], async () => {
+      await this.db.messages.where(index).equals(id).modify(change);
+      for (const localId of await this.db.messages.where(index).equals(id).primaryKeys()) {
+        await syncRoomPreview(this.db, localId);
+      }
+    });
   }
 
   /** Soft-delete a message locally.
@@ -704,7 +700,7 @@ export class MessageRepository {
       .modify({ pollInfo });
   }
 
-  /** Update message status */
+  /** Update message status, in the chat list too: WEE-64, WEE-85. */
   async updateStatus(
     identifier: { eventId?: string; clientId?: string },
     status: LocalMessageStatus,
@@ -717,57 +713,23 @@ export class MessageRepository {
       // A server echo may arrive between the queue's last check and this write.
       if (identifier.clientId && status === "failed" && (msg.eventId || msg.status === "synced")) return;
       msg.status = status;
-      if (status === "failed") {
-        if (sendError) msg.sendError = sendError;
-        else delete msg.sendError;
+      if (status === "failed" && sendError) msg.sendError = sendError;
+      else delete msg.sendError;
+      if (status === "failed" || status === "cancelled") {
         delete msg.uploadProgress;
         delete msg.uploadPhase;
-      } else {
-        delete msg.sendError;
       }
     };
     if (identifier.eventId) {
-      await this.db.messages.where("eventId").equals(identifier.eventId).modify(apply);
+      await this.modifyAndShow("eventId", identifier.eventId, apply);
     } else if (identifier.clientId) {
-      await this.db.messages.where("clientId").equals(identifier.clientId).modify(apply);
+      await this.modifyAndShow("clientId", identifier.clientId, apply);
     }
   }
 
-  /** Mark a pending message as failed (e.g. enqueue error).
-   *
-   *  Also mirrors the failed status onto the room's chat-list preview
-   *  (`lastMessageLocalStatus`), but only when this message is still the
-   *  room's last one — a timestamp guard symmetric to
-   *  RoomRepository.syncLastMessageLocalStatus, so a stale failure can't
-   *  overwrite the badge of a newer message. Without this the bubble shows
-   *  «не доставлено» while the sidebar preview stays «отправляется» (WEE-85,
-   *  closing the WEE-64 gap that only the SyncEngine fail-path covered).
-   *
-   *  Unlike SyncEngine.markMessageFailed this has NO already-confirmed (WEE-40)
-   *  guard — safe because its callers fire on a *synchronous* enqueue failure,
-   *  before any send is in flight, so there is no server-echo race to lose to.
-   *  Do not reuse from a post-send/async context without adding that guard. */
+  /** Mark a message as failed, unless the server has it (WEE-40). */
   async markFailed(clientId: string, sendError?: string): Promise<void> {
-    await this.db.transaction("rw", [this.db.messages, this.db.rooms], async () => {
-      const msg = await this.db.messages.where("clientId").equals(clientId).first();
-      if (!msg) return;
-      await this.db.messages
-        .where("clientId")
-        .equals(clientId)
-        .modify((msg) => {
-          msg.status = "failed";
-          if (sendError) msg.sendError = sendError;
-          else delete msg.sendError;
-          delete msg.uploadProgress;
-          delete msg.uploadPhase;
-        });
-      const room = await this.db.rooms.get(msg.roomId);
-      if (room && room.lastMessageTimestamp === msg.timestamp) {
-        await this.db.rooms.update(msg.roomId, {
-          lastMessageLocalStatus: "failed" as LocalMessageStatus,
-        });
-      }
-    });
+    await this.updateStatus({ clientId }, "failed", sendError);
   }
 
   /** Update the eventId on a pending message (after server confirms) */
@@ -776,17 +738,11 @@ export class MessageRepository {
       const local = await this.reconcileConfirmedRow(clientId, eventId, roomId);
       if (!local?.localId) return;
       await this.db.messages.update(local.localId, {
-        eventId, status: "synced", serverTs: Date.now(), sendError: undefined,
+        eventId, status: "synced", sendError: undefined,
         uploadProgress: undefined, uploadPhase: undefined, localBlobUrl: undefined,
       });
-      await this.confirmPreview(local, eventId);
+      await syncRoomPreview(this.db, local.localId);
     });
-  }
-
-  private async confirmPreview(local: LocalMessage, eventId: string): Promise<void> {
-    const room = await this.db.rooms.get(local.roomId);
-    if (room?.lastMessageTimestamp !== local.timestamp) return;
-    await this.db.rooms.update(local.roomId, { lastMessageLocalStatus: "synced", lastMessageEventId: eventId });
   }
 
   /** Drop rows that already hold `eventId` under a different clientId.
@@ -843,14 +799,13 @@ export class MessageRepository {
       await this.db.messages.update(local.localId, {
         eventId,
         status: "synced",
-        serverTs: Date.now(),
         fileInfo: serverFileInfo,
         uploadProgress: undefined,
         uploadPhase: undefined,
         sendError: undefined,
         localBlobUrl: undefined,
       });
-      await this.confirmPreview(local, eventId);
+      await syncRoomPreview(this.db, local.localId);
     });
   }
 
@@ -883,13 +838,16 @@ export class MessageRepository {
       // Older versions could already have marked a live upload failed and
       // removed its progress (and thus the Cancel control) on a previous boot.
       if (queued.size) {
-        await this.db.messages.where("clientId").anyOf([...queued])
-          .filter(m => !m.eventId && (m.status === "failed" || (m.status === "pending" && m.uploadProgress == null)))
+        const waiting = () => this.db.messages.where("clientId").anyOf([...queued])
+          .filter(m => !m.eventId && (m.status === "failed" || (m.status === "pending" && m.uploadProgress == null)));
+        const waitingIds = await waiting().primaryKeys();
+        await waiting()
           .modify(m => {
             m.status = "pending";
             m.uploadProgress = 0;
             delete m.sendError;
           });
+        for (const localId of waitingIds) await syncRoomPreview(this.db, localId);
       }
       let count = 0;
       for (const key of keys) {
@@ -934,7 +892,12 @@ export class MessageRepository {
     if (cancelled.length === 0) return 0;
 
     const ids = cancelled.map((m) => m.localId!).filter(Boolean);
-    await this.db.messages.bulkDelete(ids);
+    await this.db.transaction("rw", [this.db.messages, this.db.rooms], async () => {
+      await this.db.messages.bulkDelete(ids);
+      for (const row of cancelled) {
+        if (showsMessage(await this.db.rooms.get(row.roomId), row)) await showNewestInList(this.db, row.roomId);
+      }
+    });
     return ids.length;
   }
 
@@ -1028,20 +991,6 @@ export class MessageRepository {
       .where("[roomId+timestamp]")
       .between([roomId, lower], [roomId, timestamp], !clearedAtTs, true)
       .reverse()
-      .limit(1)
-      .toArray();
-    return msgs[0];
-  }
-
-  /** Newest message in a room that the timeline still shows (not deleted,
-   *  not a cancelled upload awaiting cleanup). */
-  async getLastVisible(roomId: string, clearedAtTs?: number): Promise<LocalMessage | undefined> {
-    const lower = clearedAtTs ?? Dexie.minKey;
-    const msgs = await this.db.messages
-      .where("[roomId+timestamp]")
-      .between([roomId, lower], [roomId, Dexie.maxKey], !clearedAtTs, true)
-      .reverse()
-      .filter((m) => !m.softDeleted && !m.deleted && m.status !== "cancelled")
       .limit(1)
       .toArray();
     return msgs[0];

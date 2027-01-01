@@ -607,9 +607,9 @@ export class DecryptionWorker {
       ...line,
     });
     if (this.roomRepo) {
-      await this.updateRoomPreviewIfLatest(
+      await this.db.transaction("rw", [this.db.messages, this.db.rooms], () => this.updateRoomPreviewIfLatest(
         msg.roomId, eventId, line?.content ?? body, msg.senderId, line?.type ?? msg.type, msg.timestamp, systemMeta,
-      );
+      ));
     }
   }
 

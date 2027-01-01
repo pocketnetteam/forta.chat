@@ -62,6 +62,8 @@ describe("changing a message that was tapped before it had a server ID", () => {
   });
 
   const row = async () => (await h.db.messages.toArray())[0];
+  /** The entry of the chat in the chat list. */
+  const entry = () => h.db.rooms.get(DEFAULT_ROOM_ID);
 
   it("deletes it by its server ID when it was confirmed in the meantime", async () => {
     await messaging.sendMessage("secret");
@@ -92,6 +94,7 @@ describe("changing a message that was tapped before it had a server ID", () => {
       matrix.ready = !isOffline;
       await messaging.editMessage(isOffline ? "$" + clientId : clientId, "at six");
       expect(await row()).toMatchObject({ content: "at six", edited: true });
+      expect(await entry()).toMatchObject({ lastMessagePreview: "at six", lastMessageLocalStatus: "synced" });
       matrix.ready = true;
       await vi.waitFor(() => expect(matrix.sendEncryptedText).toHaveBeenCalledTimes(2), { timeout: 3000 });
       expect(matrix.sendEncryptedText.mock.calls[1][1]).toMatchObject({
@@ -123,9 +126,11 @@ describe("changing a message that was tapped before it had a server ID", () => {
     vi.useFakeTimers({ toFake: ["setTimeout"] });
     await messaging.cancelMediaUpload({ _key: clientId } as never);
     expect((await row()).status).toBe("cancelled");
+    expect(await entry()).toMatchObject({ lastMessageLocalStatus: "cancelled" });
     await vi.advanceTimersByTimeAsync(3000);
     vi.useRealTimers();
     await vi.waitFor(async () => expect(await h.messages.getMessages(DEFAULT_ROOM_ID)).toEqual([]));
+    expect((await entry())?.lastMessagePreview).toBeUndefined();
 
     await h.messages.rememberOwnEcho({
       eventId: "$landed", clientId, roomId: DEFAULT_ROOM_ID, senderId: DEFAULT_SENDER, senderMatrixId: "@me:server",

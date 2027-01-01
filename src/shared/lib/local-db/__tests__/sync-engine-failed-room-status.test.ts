@@ -15,12 +15,10 @@ import { disposeSyncEngineHarness } from "./sync-engine-test-helpers";
  * `LocalRoom.lastMessageLocalStatus` that drives the sidebar preview — so the
  * preview stayed stuck on "sending" (часики) after a failed send.
  *
- * The fix mirrors the success path (`sync-engine.ts:607-610`) but guards the
- * write twice:
- *   (a) only outbound send-ops (send_message/send_file/send_transfer/send_poll)
- *       — an edit/reaction failure must not corrupt the preview badge;
- *   (b) only when the failed message is STILL the room's last message — a newer
- *       message (ours or the peer's) already advanced the preview.
+ * The preview follows the status of its message (room-preview.ts), but
+ *   (a) an edit/reaction failure must not corrupt the preview badge;
+ *   (b) only while the failed message is STILL the room's last message — a newer
+ *       message (ours or the peer's) already replaced it there.
  * On retry the preview must return to "pending" (sending) symmetrically.
  */
 
@@ -208,12 +206,7 @@ describe("SyncEngine — WEE-64: chat-list preview reflects failed/retried send"
       senderId: "@me:server",
       content: "stale",
     });
-    // Simulate a newer message having advanced the preview to a later timestamp
-    // and a delivered (synced) status.
-    await h.db.rooms.update(ROOM_ID, {
-      lastMessageTimestamp: stale.timestamp + 10_000,
-      lastMessageLocalStatus: "synced",
-    });
+    await h.rooms.updateLastMessage(ROOM_ID, "newer", stale.timestamp + 10_000, "peer", undefined, "$newer");
 
     mockMatrix.sendEncryptedText.mockImplementation(async () => {
       throw new Error("permanent network failure");
@@ -277,23 +270,6 @@ describe("SyncEngine — WEE-64: chat-list preview reflects failed/retried send"
 
     const room = await h.db.rooms.get(ROOM_ID);
     expect(room?.lastMessageLocalStatus).toBe("pending");
-  });
-
-  it("RoomRepository.syncLastMessageLocalStatus only writes when timestamp matches", async () => {
-    await seedRoom(h.db, { lastMessageTimestamp: 1000, lastMessageLocalStatus: "synced" });
-
-    // Non-matching timestamp → no-op.
-    await h.rooms.syncLastMessageLocalStatus(ROOM_ID, 999, "failed");
-    expect((await h.db.rooms.get(ROOM_ID))?.lastMessageLocalStatus).toBe("synced");
-
-    // Matching timestamp → writes.
-    await h.rooms.syncLastMessageLocalStatus(ROOM_ID, 1000, "failed");
-    expect((await h.db.rooms.get(ROOM_ID))?.lastMessageLocalStatus).toBe("failed");
-
-    // Unknown room → no throw.
-    await expect(
-      h.rooms.syncLastMessageLocalStatus("!nope:server", 1000, "failed"),
-    ).resolves.toBeUndefined();
   });
 });
 

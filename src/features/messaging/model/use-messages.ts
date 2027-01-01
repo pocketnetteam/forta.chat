@@ -14,7 +14,6 @@ import { isChatDbReady, getChatDb, isFileTooLargeError } from "@/shared/lib/loca
 import { detectUrl, fetchPreview } from "./use-link-preview";
 import { getDecryptedBlobForMessage } from "./use-file-download";
 import { withDeadline, withTimeout } from "@/shared/lib/with-timeout";
-import type { LocalMessageStatus } from "@/shared/lib/local-db/schema";
 import { useBugReport } from "@/features/bug-report";
 import { tRaw } from "@/shared/lib/i18n";
 import { useToast } from "@/shared/lib/use-toast";
@@ -107,11 +106,7 @@ async function handleUploadCancelled(
   cancellingSet.add(clientId);
 
   try {
-    await dbKit.db.messages.where("clientId").equals(clientId).modify({
-      status: "cancelled" as LocalMessageStatus,
-      uploadProgress: undefined,
-      uploadPhase: undefined,
-    });
+    await dbKit.messages.updateStatus({ clientId }, "cancelled");
 
     if (localBlobUrl) URL.revokeObjectURL(localBlobUrl);
 
@@ -1188,7 +1183,7 @@ export function useMessages() {
           eventId = (await dbKit.messages.getByClientId(messageId))?.eventId;
           if (!eventId) return;
         }
-        await db.transaction("rw", [db.messages, db.pendingOps], async () => {
+        await db.transaction("rw", [db.messages, db.rooms, db.pendingOps], async () => {
           await dbKit.messages.editLocal(eventId, trimmed);
           await dbKit.syncEngine.enqueue("edit_message", roomId, { eventId, newContent: trimmed });
         });

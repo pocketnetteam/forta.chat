@@ -1,6 +1,7 @@
 import Dexie from "dexie";
-import type { ChatDatabase, LocalRoom, LocalMessageStatus } from "./schema";
+import type { ChatDatabase, LocalMessage, LocalRoom, LocalMessageStatus } from "./schema";
 import { MessageType } from "@/entities/chat/model/types";
+import { DELETED_PREVIEW, showsMessage, shownWrittenAt } from "./room-preview";
 
 /**
  * The row an `updating` hook is about to store. Dexie reports a nested object's
@@ -78,11 +79,14 @@ export interface RoomSyncUpdate {
 }
 
 /** The room's date after `update`. It only moves forward, and never to a message
- *  the user has cleared away. */
+ *  the user has cleared away — but for the message the list shows already, the
+ *  server's time replaces the phone's, which can be ahead. */
 function syncedMessageTimestamp(prev: LocalRoom, update: RoomSyncUpdate): number {
   const stored = prev.lastMessageTimestamp ?? 0;
   const ts = update.lastMessageTimestamp ?? 0;
-  return prev.clearedAtTs && ts <= prev.clearedAtTs ? stored : Math.max(stored, ts);
+  if (!ts || (prev.clearedAtTs && ts <= prev.clearedAtTs)) return stored;
+  const isShown = !!update.lastMessageEventId && update.lastMessageEventId === prev.lastMessageEventId;
+  return isShown ? ts : Math.max(stored, ts);
 }
 
 /** What `update` changes in the stored row. Nothing for most rooms: the chat
@@ -95,7 +99,7 @@ export function roomSyncChanges(prev: LocalRoom, update: RoomSyncUpdate): string
   check("membership", update.membership !== undefined && update.membership !== prev.membership);
   check("topic", update.topic !== undefined && update.topic !== (prev.topic ?? ""));
   check("visibility", update.historyVisibility !== undefined && update.historyVisibility !== (prev.historyVisibility ?? null));
-  check("date", syncedMessageTimestamp(prev, update) > (prev.lastMessageTimestamp ?? 0)
+  check("date", syncedMessageTimestamp(prev, update) !== (prev.lastMessageTimestamp ?? 0)
     || (update.updatedAt ?? 0) > (prev.updatedAt ?? 0));
   // The server's count is the truth: EventWriter does not touch unreadCount.
   check("unread", update.serverUnreadCount !== undefined && update.serverUnreadCount !== (prev.unreadCount ?? 0));
@@ -348,6 +352,7 @@ export class RoomRepository {
             lastMessageSenderId: update.lastMessageSenderId,
             lastMessageType: update.lastMessageType,
             lastMessageEventId: update.lastMessageEventId,
+            lastMessageRowTs: update.lastMessageTimestamp,
             lastMessageLocalStatus: update.lastMessageLocalStatus,
             lastMessageDecryptionStatus: undefined,
             lastMessageReaction: update.lastMessageReaction ?? null,
@@ -371,34 +376,12 @@ export class RoomRepository {
     await this.db.rooms.update(roomId, changes);
   }
 
-  /** Keep the chat-list preview transport status in sync with the room's last
-   *  outbound message (WEE-64). Writes `lastMessageLocalStatus` ONLY when
-   *  `messageTimestamp` still matches the room's current `lastMessageTimestamp`
-   *  — i.e. the given message is still the one rendered in the preview. A newer
-   *  message (ours or the peer's) advances `lastMessageTimestamp`, so a stale
-   *  failed/retried send must never overwrite the badge of a later message.
-   *
-   *  Mirrors the SyncEngine success path which stamps `lastMessageLocalStatus:
-   *  "synced"`; used by the failure path (→ "failed") and the retry path
-   *  (→ "pending") so the sidebar matches the open chat. */
-  async syncLastMessageLocalStatus(
-    roomId: string,
-    messageTimestamp: number,
-    status: LocalMessageStatus,
-  ): Promise<void> {
-    const room = await this.db.rooms.get(roomId);
-    if (!room) return;
-    if (room.lastMessageTimestamp !== messageTimestamp) return;
-    await this.db.rooms.update(roomId, { lastMessageLocalStatus: status });
-  }
-
   /** Update the last message preview for a room.
    *  Monotonic: skips the update if the existing preview is already newer,
    *  preventing stale server data from overwriting fresher local-first writes.
    *
-   *  `force` bypasses the monotonic guard — required by redaction rollback,
-   *  which intentionally points the preview back to an older message after
-   *  the current `lastMessage` has been soft-deleted (WEE-43). */
+   *  `own` is the row of a message sent from this device: it has a status, and
+   *  the phone's date beside the server's `timestamp` (see room-preview.ts). */
   async updateLastMessage(
     roomId: string,
     preview: string,
@@ -408,75 +391,54 @@ export class RoomRepository {
     eventId?: string,
     callInfo?: { callType: "voice" | "video"; missed: boolean; duration?: number },
     systemMeta?: { template: string; senderAddr: string; targetAddr?: string; extra?: Record<string, string> },
-    force = false,
+    own?: Pick<LocalMessage, "clientId" | "timestamp" | "status">,
   ): Promise<void> {
     // Monotonic guard — never roll back to an older preview.
     //
     // WEE-44 escape hatch: when the existing row is an OPTIMISTIC push preview
-    // (no lastMessageEventId, or eventId matches the one we're now writing),
+    // (no ID at all, or eventId matches the one we're now writing),
     // we MUST allow the overwrite even if the existing `lastMessageTimestamp`
     // looks "newer". The push handler stamps `Date.now()` which routinely
     // beats `origin_server_ts` by 100–800 ms due to network latency, so a
     // strict `timestamp < existing.lastMessageTimestamp` check would leave
     // the room previewed as "New message" forever.
     const existing = await this.db.rooms.get(roomId);
-    const isReplacingOwnPlaceholder =
-      eventId !== undefined &&
-      (existing?.lastMessageEventId === undefined || existing?.lastMessageEventId === eventId);
-    if (
-      !force &&
-      !isReplacingOwnPlaceholder &&
-      existing?.lastMessageTimestamp &&
-      timestamp < existing.lastMessageTimestamp
-    ) {
-      return;
-    }
+    const rowTs = own?.timestamp ?? timestamp;
+    const isSame = showsMessage(existing, { eventId: eventId ?? null, clientId: own?.clientId ?? "", timestamp: rowTs });
+    const isReplacingPlaceholder =
+      eventId !== undefined && existing?.lastMessageEventId === undefined && !existing?.lastMessageClientId;
+    const isNext = !!existing && !isSame && !isReplacingPlaceholder;
+    if (isNext && Math.min(rowTs, timestamp) < shownWrittenAt(existing)) return;
     // Clear-history guard — never show preview for messages before the clear marker
-    if (existing?.clearedAtTs && timestamp <= existing.clearedAtTs) {
+    if (existing?.clearedAtTs && rowTs <= existing.clearedAtTs) {
       return;
     }
 
+    // The list may have moved on to the time of a later event. The room stays there,
+    // unless it is the phone's time: of a push, or of a message of mine.
+    const isDated = isNext || (!own && existing?.lastMessageRowTs === rowTs);
     const changes: Partial<import("./schema").LocalRoom> = {
       lastMessagePreview: preview.slice(0, 200),
-      lastMessageTimestamp: timestamp,
+      lastMessageTimestamp: isDated ? Math.max(timestamp, existing?.lastMessageTimestamp ?? 0) : timestamp,
       lastMessageSenderId: senderId,
       lastMessageType: type,
+      lastMessageEventId: eventId,
+      lastMessageClientId: own?.clientId,
+      lastMessageRowTs: rowTs,
+      // Whatever the server has sent to us has arrived there.
+      lastMessageLocalStatus: own?.status ?? "synced",
       updatedAt: Math.max(timestamp, existing?.updatedAt ?? 0),
       lastMessageDecryptionStatus: undefined,
       lastMessageCallInfo: callInfo ?? undefined,
       lastMessageSystemMeta: systemMeta ?? undefined,
     };
-    if (eventId !== undefined) {
-      changes.lastMessageEventId = eventId;
-    }
     // A new last message clears the old reaction (no double DB write). The same
     // event written again — opening the chat re-writes it from history — keeps it.
-    if (eventId === undefined || existing?.lastMessageEventId !== eventId) {
-      changes.lastMessageReaction = null;
-    }
+    if (!isSame) changes.lastMessageReaction = null;
     const updated = await this.db.rooms.update(roomId, changes);
     if (updated === 0 && existing) {
       await this.db.rooms.update(roomId, changes);
     }
-  }
-
-  /** Clear all lastMessage* metadata for a room (WEE-43).
-   *  Used when every message in the room has been redacted/soft-deleted —
-   *  the sidebar should fall back to the "no messages yet" hint instead of
-   *  preserving a stale eventId/preview that points at a deleted message. */
-  async clearLastMessage(roomId: string): Promise<void> {
-    await this.db.rooms.where("id").equals(roomId).modify((room) => {
-      delete room.lastMessagePreview;
-      delete room.lastMessageTimestamp;
-      delete room.lastMessageSenderId;
-      delete room.lastMessageType;
-      delete room.lastMessageEventId;
-      delete room.lastMessageLocalStatus;
-      delete room.lastMessageDecryptionStatus;
-      delete room.lastMessageCallInfo;
-      delete room.lastMessageSystemMeta;
-      room.lastMessageReaction = null;
-    });
   }
 
   /** Mark the room's last-message preview as deleted (Telegram-style) — keeps
@@ -488,7 +450,7 @@ export class RoomRepository {
     await this.db.rooms.where("id").equals(roomId).modify((room) => {
       // getPreview() matches this sentinel by content before any type logic,
       // so lastMessageType is left untouched.
-      room.lastMessagePreview = "🚫 Message deleted";
+      room.lastMessagePreview = DELETED_PREVIEW;
       delete room.lastMessageDecryptionStatus;
       delete room.lastMessageCallInfo;
       delete room.lastMessageSystemMeta;
@@ -743,8 +705,11 @@ export class RoomRepository {
     };
 
     // The placeholder replaces the previous last message: drop what belonged to
-    // it, or the row reads as that message (its call preview, its reaction)
-    // until /sync delivers the real event.
+    // it, or the row reads as that message (its call preview, its reaction, its
+    // status) until /sync delivers the real event.
+    changes.lastMessageClientId = undefined;
+    changes.lastMessageRowTs = timestamp;
+    changes.lastMessageLocalStatus = "synced";
     changes.lastMessageReaction = null;
     changes.lastMessageCallInfo = undefined;
     changes.lastMessageSystemMeta = undefined;
@@ -758,7 +723,7 @@ export class RoomRepository {
     // Date.now() routinely beats the event's `origin_server_ts` by ~100–800ms
     // (network latency) and the "New message" placeholder is never replaced
     // by the decrypted body.
-    if (eventId) changes.lastMessageEventId = eventId;
+    changes.lastMessageEventId = eventId || undefined;
 
     await this.db.rooms.update(roomId, changes);
     return true;
@@ -798,6 +763,8 @@ export class RoomRepository {
       lastMessageSenderId: null as unknown as undefined,
       lastMessageType: null as unknown as undefined,
       lastMessageEventId: null as unknown as undefined,
+      lastMessageClientId: null as unknown as undefined,
+      lastMessageRowTs: null as unknown as undefined,
       lastMessageReaction: null,
       lastMessageLocalStatus: null as unknown as undefined,
       lastMessageDecryptionStatus: null as unknown as undefined,

@@ -5,7 +5,7 @@ import { DEFAULT_WATCHDOG_CONFIG } from "@/entities/matrix/model/sync-failover";
 import { ensureRoomMembers, type LazyMembersRoom } from "@/entities/matrix/model/ensure-room-members";
 import { getmatrixid, hexEncode, hexDecode } from "@/shared/lib/matrix/functions";
 import { matrixIdToAddress, messageTypeFromMime, parseFileInfo, cleanMatrixIds, looksLikeProperName, isVideoNoteInfo, isVoiceAudioMessage } from "../lib/chat-helpers";
-import { buildLastMessage, lastMessageFromMessage, resolveLastMessagePreview } from "../lib/last-message-builder";
+import { buildLastMessage, lastMessageFromMessage, lastMessageStatus, resolveLastMessagePreview } from "../lib/last-message-builder";
 import { parseEditBody } from "../lib/parse-edit";
 import { buildPairingLine, previewOfDecrypted } from "../lib/pairing-line";
 import { countUnreadRoomsForTab } from "../lib/room-visibility";
@@ -1675,8 +1675,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     preview: string | null | undefined;
     senderId: string;
     eventId: string;
-    localStatus: string | null | undefined;
-    readOutboundTs: number;
+    status: MessageStatus;
     lastMsgDecryptionStatus: string | undefined;
     callPreview: string;
     reaction: string;
@@ -1717,8 +1716,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     const decryptedPreview = cachedPreviewFor(lr.id, lr.lastMessageEventId);
     const effectivePreview = resolveLastMessagePreview(lr.lastMessagePreview, decryptedPreview);
 
-    const localStatus = lr.lastMessageLocalStatus;
-    const readOutboundTs = lr.lastReadOutboundTs ?? 0;
+    const status = lastMessageStatus(lr);
     const lastMsgDecryptionStatus = lr.lastMessageDecryptionStatus;
     const lastMsgSenderId = lr.lastMessageSenderId ?? "";
     const callPreview = callPreviewKey(lr);
@@ -1735,8 +1733,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       cached.preview === effectivePreview &&
       cached.senderId === lastMsgSenderId &&
       cached.eventId === (lr.lastMessageEventId ?? "") &&
-      cached.localStatus === localStatus &&
-      cached.readOutboundTs === readOutboundTs &&
+      cached.status === status &&
       cached.lastMsgDecryptionStatus === lastMsgDecryptionStatus &&
       cached.callPreview === callPreview &&
       cached.reaction === reaction
@@ -1756,7 +1753,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       lastMessage: buildLastMessage(lr, decryptedPreview),
       lastMessageReaction: lr.lastMessageReaction ?? undefined,
     } as ChatRoom;
-    _chatRoomFromDexieCache.set(lr.id, { ts, updatedAt: effectiveSortKey, unread: lr.unreadCount, name: lr.name, membership: lr.membership, preview: effectivePreview, senderId: lastMsgSenderId, eventId: lr.lastMessageEventId ?? "", localStatus, readOutboundTs, lastMsgDecryptionStatus, callPreview, reaction, room });
+    _chatRoomFromDexieCache.set(lr.id, { ts, updatedAt: effectiveSortKey, unread: lr.unreadCount, name: lr.name, membership: lr.membership, preview: effectivePreview, senderId: lastMsgSenderId, eventId: lr.lastMessageEventId ?? "", status, lastMsgDecryptionStatus, callPreview, reaction, room });
     return room;
   };
 
@@ -2031,7 +2028,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
    *  rows visually flicker (RecycleScroller recycle + CSS transitions). */
   const hasVisibleRoomChange = (prev: LocalRoom, next: LocalRoom): boolean => {
     return prev.unreadCount !== next.unreadCount
-      || prev.lastMessageLocalStatus !== next.lastMessageLocalStatus
+      || lastMessageStatus(prev) !== lastMessageStatus(next)
       || prev.lastMessagePreview !== next.lastMessagePreview
       || prev.lastMessageTimestamp !== next.lastMessageTimestamp
       || prev.lastReadOutboundTs !== next.lastReadOutboundTs
@@ -2683,6 +2680,24 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     ensureRoomsLoaded(roomIds, "high");
   };
 
+  /** Which message is the last one of a room, and its date, as far as the server
+   *  has said. Until /sync brings its copy, the SDK lists what was sent from here
+   *  under a provisional ID, and with the phone's time; the room in memory keeps
+   *  that time longer still. The stored entry waits for the server's. */
+  const syncedLastMessage = (r: ChatRoom, matrixRoom: unknown): { lastMessageEventId?: string; lastMessageTimestamp?: number } => {
+    const id = r.lastMessage?.id;
+    if (id?.startsWith("~")) return {};
+    const event = id
+      ? (matrixRoom as { findEventById?: (id: string) => { status?: unknown; getTs?: () => number } | undefined } | null | undefined)
+        ?.findEventById?.(id)
+      : undefined;
+    if (event?.status) return { lastMessageEventId: id };
+    return {
+      lastMessageEventId: id || undefined,
+      lastMessageTimestamp: event?.getTs?.() || r.lastMessage?.timestamp || r.updatedAt || undefined,
+    };
+  };
+
   /** Full room rebuild — used for initial sync and periodic reconciliation */
   const fullRoomRefresh = async (
     matrixRooms: any[],
@@ -2818,7 +2833,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
           topic: r.topic || "",
           syncedAt: now,
           updatedAt: r.updatedAt,
-          lastMessageTimestamp: r.lastMessage?.timestamp || r.updatedAt || undefined,
+          ...syncedLastMessage(r, mr),
           serverUnreadCount: r.unreadCount, // cross-device unread reconciliation
           // Full insert fields for genuinely new rooms
           unreadCount: r.unreadCount,
@@ -2827,7 +2842,6 @@ export const useChatStore = defineStore(NAMESPACE, () => {
             : r.lastMessage?.content?.slice(0, 200),
           lastMessageSenderId: r.lastMessage?.senderId,
           lastMessageType: r.lastMessage?.type,
-          lastMessageEventId: r.lastMessage?.id || undefined,
           // The chat list builds system/call previews from these, not from the text.
           lastMessageCallInfo: r.lastMessage?.type === MessageType.system ? r.lastMessage.callInfo : undefined,
           lastMessageSystemMeta: r.lastMessage?.type === MessageType.system ? r.lastMessage.systemMeta : undefined,
@@ -3136,7 +3150,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
           topic: r.topic || "",
           syncedAt: now,
           updatedAt: r.updatedAt,
-          lastMessageTimestamp: r.lastMessage?.timestamp || r.updatedAt || undefined,
+          ...syncedLastMessage(r, matrixRoom),
           serverUnreadCount: r.unreadCount, // cross-device unread reconciliation
           unreadCount: r.unreadCount,
           lastMessagePreview: r.lastMessage?.deleted
@@ -3144,7 +3158,6 @@ export const useChatStore = defineStore(NAMESPACE, () => {
             : r.lastMessage?.content?.slice(0, 200),
           lastMessageSenderId: r.lastMessage?.senderId,
           lastMessageType: r.lastMessage?.type,
-          lastMessageEventId: r.lastMessage?.id || undefined,
           // The chat list builds system/call previews from these, not from the text.
           lastMessageCallInfo: r.lastMessage?.type === MessageType.system ? r.lastMessage.callInfo : undefined,
           lastMessageSystemMeta: r.lastMessage?.type === MessageType.system ? r.lastMessage.systemMeta : undefined,
@@ -6138,6 +6151,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         case "poll-response": pollResponseEvents.push(raw); break;
         case "poll-end": pollEndEvents.push(raw); break;
         case "edit": editEvents.push(raw); break;
+        case "local-echo": break;
         default: messageEvents.push(event);
       }
     }
@@ -7842,6 +7856,33 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     }
   };
 
+  /** The server's copy of a message sent from this device: the chat has it already,
+   *  and learns its event ID and when the server got it. */
+  const acceptOwnEcho = async (
+    raw: Record<string, unknown>, roomId: string, clientId: string, myUserId: string,
+  ): Promise<boolean> => {
+    const kit = chatDbKitRef.value;
+    const eventId = raw.event_id as string;
+    const accepted = !!kit && await kit.messages.rememberOwnEcho({
+      roomId, eventId, clientId, senderId: matrixIdToAddress(myUserId), senderMatrixId: myUserId,
+      serverTs: raw.origin_server_ts as number | undefined,
+    });
+    if (accepted) await kit.eventWriter.applyPendingEdit(eventId, roomId);
+    return accepted;
+  };
+
+  /** Such a copy that the SDK has merged with its own, without a timeline event. */
+  const handleOwnEcho = async (event: unknown, roomId: string) => {
+    try {
+      const raw = getRawEvent(event);
+      const myUserId = getMatrixClientService().getUserId();
+      const clientId = raw && ownEventTransaction(raw, raw.event_id as string, roomId, myUserId);
+      if (clientId && myUserId) await acceptOwnEcho(raw, roomId, clientId, myUserId);
+    } catch (e) {
+      console.warn("[chat-store] own echo not stored:", e);
+    }
+  };
+
   /** Handle incoming timeline event from Matrix sync */
   const handleTimelineEvent = async (event: unknown, roomId: string) => {
     try {
@@ -8076,15 +8117,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
           // Check if this is an echo of a message sent from THIS device.
           // Match by the SDK transaction or the original outgoing UUID.
           const transactionId = ownEventTransaction(raw, eventId, roomId, myUserId);
-          if (transactionId) {
-            const kit = chatDbKitRef.value;
-            if (await kit.messages.rememberOwnEcho({
-              roomId, eventId, clientId: transactionId, senderId: matrixIdToAddress(myUserId), senderMatrixId: myUserId,
-            })) {
-              await kit.eventWriter.applyPendingEdit(eventId, roomId);
-              return;
-            }
-          }
+          if (transactionId && await acceptOwnEcho(raw, roomId, transactionId, myUserId)) return;
 
           // Also check: if the eventId already exists in Dexie, skip (duplicate sync)
           const existing = await chatDbKitRef.value.messages.getByEventId(eventId);
@@ -9082,6 +9115,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     handleRoomAccountData,
     handleReceiptEvent,
     handleRedactionEvent,
+    handleOwnEcho,
     handleTimelineEvent,
     exitDetachedMode,
     inviteMember,
