@@ -1424,6 +1424,20 @@ bigger window. The cross, Escape and Android Back close one screen.
 - **Bastywin** — "Connect to Bastywin on this computer?" with both accounts,
   then three steps and the answer of the computer.
 
+### 12.6 PIN Lock (shipped 2026-12)
+
+What it protects and how: [pin-lock.md](pin-lock.md).
+
+- **Setting a PIN** (Settings → PIN lock) — one step a screen: the end of the
+  private key of every account, as proof that it is saved; the PIN twice. Six
+  digits on a number pad, or a longer one with letters.
+- **Lock screen** — the logo, "Enter your PIN", the pad, "Forgot your PIN?".
+  Nothing of an account. A wrong PIN shakes the dots; after a few, a countdown.
+  The PIN of a single account is typed on the same screen.
+- **Settings of the PIN** — Lock now, Change, when to lock by itself, what
+  notifications say meanwhile, a separate PIN for one account, what is and is not
+  encrypted, Turn off. Under the separate PIN only what concerns that account.
+
 ---
 
 ## 13. UX Scenarios

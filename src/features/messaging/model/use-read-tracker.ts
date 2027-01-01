@@ -1,4 +1,5 @@
-import { type Ref } from "vue";
+import { watch, type Ref } from "vue";
+import { appLocked } from "@/shared/lib/app-lock";
 
 const VISIBILITY_THRESHOLD = 0.3;        // lowered from 0.5 for mobile (dynamic toolbar clips viewport)
 const BATCH_INTERVAL_MS = 2000;           // flush batch every 2 seconds
@@ -43,6 +44,7 @@ export function useReadTracker(options: ReadTrackerOptions) {
   const pendingElements = new Set<HTMLElement>();
 
   function promoteToRead(el: HTMLElement) {
+    if (appLocked.value) return; // nobody sees what is behind the lock
     const ts = getMessageTs(el);
     if (ts !== null && ts > pendingHighestTs) {
       pendingHighestTs = ts;
@@ -50,6 +52,7 @@ export function useReadTracker(options: ReadTrackerOptions) {
   }
 
   function flushBatch() {
+    if (appLocked.value) return;
     if (pendingHighestTs > flushedHighestTs) {
       const ts = pendingHighestTs;
       flushedHighestTs = ts;
@@ -181,6 +184,17 @@ export function useReadTracker(options: ReadTrackerOptions) {
 
     return true;
   }
+
+  // What arrived behind the lock is seen once it opens. After a frame: opening
+  // it may lead to another chat, which starts its own tracking.
+  watch(appLocked, (locked) => {
+    if (locked) return;
+    requestAnimationFrame(() => {
+      if (!observer) return;
+      scanViewport();
+      flushBatch();
+    });
+  });
 
   /** Synchronous scan + flush — for callers that need to force re-checking. */
   function performManualScan() {

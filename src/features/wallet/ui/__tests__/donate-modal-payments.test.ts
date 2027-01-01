@@ -165,6 +165,23 @@ describe("DonateModal after a payment without an answer", () => {
     expect(net.paidTo("PAnna")).toEqual([50]);
   });
 
+  it("says nothing about it in another account of this device, which may be all its PIN opens", async () => {
+    await openUnanswered("down");
+    address.value = "PWork";
+    net.fund("PWork", 100);
+    restart();
+    await usePaymentsStore().checkAll();
+    try {
+      for (const receiver of ["Anna", "Boris"]) {
+        const w = await open(receiver);
+        expect([isForm(w), w.text().includes("not answered"), w.text().includes("50 PKOIN")]).toEqual([true, false, false]);
+      }
+      expect(toast).not.toHaveBeenCalled();
+    } finally {
+      address.value = ME;
+    }
+  });
+
   it("gives the form back when the payment turns out to be impossible", async () => {
     const w = await openUnanswered("down");
     net.spendElsewhere(usePaymentsStore().unanswered[0].inputs);

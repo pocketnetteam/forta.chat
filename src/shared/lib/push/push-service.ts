@@ -20,6 +20,8 @@ import {
   findCallSelectAnswerPushRule,
 } from './call-select-answer-push-rule';
 import { tRaw } from '@/shared/lib/i18n';
+import { isAppLocked } from '@/shared/lib/app-lock';
+import { chatPrivacy, nameToShow } from '@/shared/lib/notifications/chat-privacy';
 import { buildMessageNotificationContent } from '@/shared/lib/notifications/message-notification-content';
 import { interopLog } from '@/shared/lib/interop';
 
@@ -724,6 +726,8 @@ class PushService {
     eventId: string | undefined,
     result: { senderName: string; body: string },
   ): Promise<void> {
+    // The native notification already says as much as may be said.
+    if (chatPrivacy(roomId) !== 'full') return;
     // Group chats get the room name as the title and the author folded into
     // the body — without it a group push is indistinguishable from a DM.
     const room = this.getRoomInfo?.(roomId) ?? null;
@@ -878,7 +882,7 @@ class PushService {
 
       this.onCallPush?.({
         callId,
-        callerName: data.sender_display_name || tRaw('push.unknownSender'),
+        callerName: nameToShow(roomId, data.sender_display_name || tRaw('push.unknownSender')),
         roomId,
         hasVideo: false,
       });
@@ -894,7 +898,7 @@ class PushService {
     }
 
     // Suppress notification if user is actively viewing this chat (app in foreground + room open)
-    if (!document.hidden && this.getActiveRoomId?.() === roomId) {
+    if (!document.hidden && !isAppLocked() && this.getActiveRoomId?.() === roomId) {
       PushData.cancelNotification({ roomId }).catch(() => {});
       return;
     }

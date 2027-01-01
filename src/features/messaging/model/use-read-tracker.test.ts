@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { ref } from "vue";
+import { nextTick, ref } from "vue";
+import { setAppLocked } from "@/shared/lib/app-lock";
 import { useReadTracker } from "./use-read-tracker";
 
 function makeContainer(height = 400) {
@@ -208,6 +209,67 @@ describe("useReadTracker", () => {
     expect(onBatchReady).toHaveBeenCalledWith(7777);
 
     tracker.stopTracking();
+  });
+
+  describe("behind the PIN lock", () => {
+    afterEach(() => setAppLocked(false));
+
+    const start = () => {
+      vi.stubGlobal("requestAnimationFrame", (frame: () => void) => setTimeout(frame, 16));
+      const container = makeContainer();
+      const onBatchReady = vi.fn();
+      const tracker = useReadTracker({
+        containerRef: ref(container),
+        getMessageTs: (el) => Number(el.dataset.messageTs),
+        onBatchReady,
+      });
+      makeMessage(container, 1000, { top: 100, height: 60 });
+      tracker.startTracking(container);
+      vi.advanceTimersByTime(600);
+      onBatchReady.mockClear();
+      return { container, tracker, onBatchReady };
+    };
+
+    it("nothing that arrives is read, until the lock opens over the same chat", async () => {
+      const { container, tracker, onBatchReady } = start();
+      setAppLocked(true);
+      await nextTick();
+      makeMessage(container, 2000, { top: 200, height: 60 });
+      container.dispatchEvent(new Event("scroll"));
+      tracker.performManualScan();
+      tracker.flushNow();
+      vi.advanceTimersByTime(5000);
+      expect(onBatchReady).not.toHaveBeenCalled();
+
+      setAppLocked(false);
+      await nextTick();
+      vi.advanceTimersByTime(50);
+      expect(onBatchReady).toHaveBeenCalledWith(2000);
+      tracker.stopTracking();
+    });
+
+    it("what was read just before it is still told, and nothing when another chat is opened meanwhile", async () => {
+      const { container, tracker, onBatchReady } = start();
+      makeMessage(container, 1500, { top: 160, height: 60 });
+      tracker.performManualScan();
+      setAppLocked(true);
+      await nextTick();
+      vi.advanceTimersByTime(3000);
+      expect(onBatchReady).not.toHaveBeenCalled();
+      setAppLocked(false);
+      vi.advanceTimersByTime(3000);
+      expect(onBatchReady.mock.calls).toEqual([[1500]]);
+
+      setAppLocked(true);
+      await nextTick();
+      makeMessage(container, 3000, { top: 220, height: 60 });
+      tracker.performManualScan();
+      setAppLocked(false);
+      tracker.stopTracking(); // unlocking led to another chat
+      await nextTick();
+      vi.advanceTimersByTime(3000);
+      expect(onBatchReady.mock.calls).toEqual([[1500]]);
+    });
   });
 
   it("skips collapsed container (height=0)", () => {

@@ -53,6 +53,7 @@ function close() {
     <Transition name="perm-modal">
       <div
         v-if="show"
+        data-lock-layer
         class="perm-modal-backdrop fixed inset-0 z-[60] flex items-center justify-center"
         role="dialog"
         aria-modal="true"

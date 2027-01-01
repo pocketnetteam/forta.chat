@@ -10,6 +10,7 @@ import { checkOtherTabHasCall } from "./call-tab-lock";
 import { isNative } from "@/shared/lib/platform";
 import { consumePendingAnswerCallId, consumePendingRejectCallId, nativeCallBridge } from "@/shared/lib/native-calls";
 import { finalizeCall } from "./finalize-call";
+import { nameToShow } from "@/shared/lib/notifications/chat-privacy";
 import { resolveIncomingCallsEnabled } from "@/shared/lib/push/incoming-calls-setting";
 import { clearIncomingCallSeen, isIncomingCallSeen, markIncomingCallSeen } from "./incoming-call-dedup";
 import { refreshPeerNameAsync, resolvePeerInfo } from "./call-peer-info";
@@ -338,7 +339,7 @@ async function setUpIncomingCall(matrixCall: MatrixCall) {
     // incoming-ring screen flash through before answerCall() sets
     // status=connecting a moment later.
     launchNativeCallScreen({
-      callerName: peerName,
+      callerName: nameToShow(matrixCall.roomId, peerName),
       callType: callInfo.type,
       callId: matrixCall.callId,
       direction: "incoming",
@@ -392,7 +393,7 @@ async function setUpIncomingCall(matrixCall: MatrixCall) {
     // that path needs a Kotlin-side updateCallerInfo bridge.
     void nativeCallBridge.ensureIncomingCallVisible({
       callId: matrixCall.callId,
-      callerName: peerName,
+      callerName: nameToShow(matrixCall.roomId, peerName),
       roomId: matrixCall.roomId ?? "",
       hasVideo: callInfo.type === "video",
     });

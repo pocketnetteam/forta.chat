@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.telecom.TelecomManager
 import android.util.Log
+import com.forta.chat.plugins.applock.LockState
 import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
@@ -235,11 +236,11 @@ class CallPlugin : Plugin() {
     @PluginMethod
     fun reportIncomingCall(call: PluginCall) {
         val callId = call.getString("callId") ?: ""
-        val callerName = call.getString("callerName") ?: "Unknown"
         val roomId = call.getString("roomId") ?: ""
+        val callerName = LockState.callerName(context, roomId, call.getString("callerName") ?: "Unknown")
         val hasVideo = call.getBoolean("hasVideo", false) ?: false
 
-        Log.d(TAG, "reportIncomingCall: $callerName ($callId)")
+        Log.d(TAG, "reportIncomingCall: $callId")
 
         // The push path skips an invite for a call whose hangup/reject/answer it
         // has already seen; this path must too. An invite push queued for a
@@ -300,7 +301,7 @@ class CallPlugin : Plugin() {
         val callerName = call.getString("callerName") ?: ""
         val hasVideo = call.getBoolean("hasVideo", false) ?: false
 
-        Log.d(TAG, "reportOutgoingCall: $callerName ($callId)")
+        Log.d(TAG, "reportOutgoingCall: $callId")
         captureHangupTarget(callId)
 
         try {

@@ -26,6 +26,8 @@ import { useSidebarTab } from "../model/use-sidebar-tab";
 import type { SettingsSubView } from "../model/use-sidebar-tab";
 
 const { settingsSubView, closeSettingsContent } = useSidebarTab();
+/** Brings the cryptography along: loaded when the page is opened. */
+const PinSettings = defineAsyncComponent(async () => (await import("@/features/app-lock")).PinSettings);
 
 // ─── About section logic ───
 
@@ -162,6 +164,7 @@ const title = computed(() => {
     case "appearance": return t("settings.appearance");
     case "callMethods": return t("settings.callProviders.title");
     case "notifications": return t("settings.notifications");
+    case "pin": return t("settings.pin");
     case "storage": return t("settings.storage");
     case "networking": return t("tor.networking");
     case "desktop": return t("desktopSettings.title");
@@ -531,6 +534,11 @@ const title = computed(() => {
     <!-- ════════ Notifications (WEE-75) ════════ -->
     <div v-else-if="settingsSubView === 'notifications'" class="flex-1 overflow-y-auto">
       <NotificationSettings />
+    </div>
+
+    <!-- ════════ PIN lock ════════ -->
+    <div v-else-if="settingsSubView === 'pin'" class="flex-1 overflow-y-auto pb-safe">
+      <PinSettings />
     </div>
 
     <!-- ════════ Storage ════════ -->

@@ -31,6 +31,10 @@ import com.forta.chat.plugins.savemedia.SaveMediaPlugin
 import com.forta.chat.plugins.sync.SyncKeepAlivePlugin
 import com.forta.chat.plugins.download.ModelDownloadPlugin
 import com.forta.chat.plugins.aiinference.AiInferencePlugin
+import com.forta.chat.plugins.applock.AppLockPlugin
+import com.forta.chat.plugins.applock.LockState
+import com.forta.chat.plugins.applock.LockWindow
+import com.forta.chat.plugins.applock.StorageRenewal
 import com.forta.chat.plugins.videopip.PipExitPolicy
 import com.forta.chat.plugins.videopip.VideoPipPlugin
 import com.forta.chat.updater.AppUpdater
@@ -55,6 +59,9 @@ class MainActivity : BridgeActivity() {
     }
 
     private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    /** What this window shows of itself while a PIN is set. */
+    val lockWindow by lazy { LockWindow(this) { bridge?.reload() } }
 
     /**
      * Keeps a dead render process from taking the whole app down with it.
@@ -110,6 +117,10 @@ class MainActivity : BridgeActivity() {
                 }
             }
         }
+    }
+
+    private val lockWindowListener = object : WebViewListener() {
+        override fun onPageLoaded(webView: WebView?) = lockWindow.onPageLoaded()
     }
 
     private fun discardDeadWebView(webView: WebView?) {
@@ -218,9 +229,29 @@ class MainActivity : BridgeActivity() {
     override fun onStop() {
         super.onStop()
         restoreKeyguard()
+        lockWindow.onStop()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        lockWindow.onPause()
+    }
+
+    /** The camera, a file picker, the share sheet: opened by the app, which waits for the answer. */
+    @Deprecated("Deprecated in Java")
+    override fun startActivityForResult(intent: Intent, requestCode: Int, options: Bundle?) {
+        LockState.away.announceOwnTrip(SystemClock.elapsedRealtime())
+        @Suppress("DEPRECATION")
+        super.startActivityForResult(intent, requestCode, options)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Before anything is drawn: the page starts with the lock, if there is one.
+        LockState.onPageStart()
+        LockState.watch(application)
+        lockWindow.update()
+        // Before there is a WebView, which keeps the files open.
+        StorageRenewal.onProcessStart(this)
         registerPlugin(TorPlugin::class.java)
         registerPlugin(CallPlugin::class.java)
         registerPlugin(TorFilePlugin::class.java)
@@ -236,9 +267,11 @@ class MainActivity : BridgeActivity() {
         registerPlugin(AiInferencePlugin::class.java)
         registerPlugin(VideoPipPlugin::class.java)
         registerPlugin(SyncKeepAlivePlugin::class.java)
+        registerPlugin(AppLockPlugin::class.java)
         // Must precede super.onCreate: that is where the Bridge — and with it
         // the WebViewClient that consults these listeners — is built.
         bridgeBuilder.addWebViewListener(renderProcessRecovery)
+        bridgeBuilder.addWebViewListener(lockWindowListener)
         if (UsedLinkPolicy.isUsed(intent?.action, intent?.flags ?: 0, isRestored = savedInstanceState != null)) {
             intent.data = null
         }
@@ -319,6 +352,7 @@ class MainActivity : BridgeActivity() {
 
     override fun onResume() {
         super.onResume()
+        lockWindow.onResume()
         // Re-inject after resume — WebView may have reloaded or CSS may have been reset
         injectAllCssVars()
     }

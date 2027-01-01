@@ -1,4 +1,4 @@
-import { isVaultOn } from "@/shared/lib/vault";
+import { currentVault, isVaultOn, vaultDisk } from "@/shared/lib/vault";
 import { sessionStore } from "./session-store";
 
 export interface StoredSession {
@@ -84,6 +84,12 @@ export class SessionManager {
     }
 
     sessionStore().add({ address, privateKey, addedAt: Date.now() });
+  }
+
+  /** After a change of the accounts. With a PIN they are encrypted and written in the
+   *  background: resolves when they are on disk, rejects when they could not be written. */
+  async saved(): Promise<void> {
+    await (currentVault()?.flush() ?? vaultDisk.followPlain());
   }
 
   removeSession(address: string): void {

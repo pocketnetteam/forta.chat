@@ -26,6 +26,9 @@ const {
 } = require("./deep-links.cjs");
 const { createAppTray } = require("./tray.cjs");
 const { registerCallMediaPermissions } = require("./display-capture.cjs");
+const { createLockTicket } = require("./lock-ticket.cjs");
+const { createStorageRenewal } = require("./storage-renewal.cjs");
+const { createVaultFiles } = require("./vault-files.cjs");
 const { initAutoUpdater } = require("./auto-updater.cjs");
 const {
   isElectronSmokeMode,
@@ -68,6 +71,11 @@ function bootElectronApp() {
   /** @type {import("electron").Tray | null} */
   let tray = null;
   let windowIpcRegistered = false;
+  const lockTicket = createLockTicket();
+  // Only as long as no window has opened these files.
+  const storageRenewal = createStorageRenewal(app.getPath("sessionData"));
+  const vaultFiles = createVaultFiles(app.getPath("sessionData"));
+  storageRenewal.onStart();
   /** When true, window close quits instead of hiding to tray. */
   let isQuitting = false;
   /** Desktop prefs (close-to-tray / open-at-login). */
@@ -134,6 +142,17 @@ function bootElectronApp() {
     app.quit();
   }
 
+  /** The files of the page can only be changed before there is a window. */
+  async function restartApp() {
+    isQuitting = true;
+    // The file an AppImage was started from; what runs is a copy that goes away with the app.
+    const execPath = process.env.APPIMAGE;
+    app.relaunch(execPath ? { execPath, args: process.argv.slice(1) } : undefined);
+    const timeout = new Promise((resolve) => setTimeout(resolve, 3000));
+    await Promise.race([torControl?.stop(), timeout]).catch(() => undefined);
+    app.exit(0); // quit() would ask the page first
+  }
+
   /**
    * Badge / taskbar unread count (dock on macOS, overlay on Win/Linux).
    * @param {number} count
@@ -141,6 +160,14 @@ function bootElectronApp() {
   function setBadgeCount(count) {
     const safe = Math.max(0, Math.floor(Number(count) || 0));
     app.setBadgeCount(safe);
+  }
+
+  /** The message comes from our own page, not from a frame or another document. */
+  function isAppFrame(event) {
+    const contents = mainWindow?.webContents;
+    const frame = event.senderFrame;
+    return !!contents && event.sender === contents && !!frame && frame === contents.mainFrame &&
+      !frame.detached && frame.url.split("#", 1)[0] === appDocumentUrl;
   }
 
   function registerWindowIpc() {
@@ -160,12 +187,7 @@ function bootElectronApp() {
     });
     ipcMain.on("win:show", (event, reason) => {
       const activateForCall = process.platform === "darwin" && reason === "incoming-call";
-      if (activateForCall) {
-        const contents = mainWindow?.webContents;
-        const frame = event.senderFrame;
-        if (!contents || event.sender !== contents || !frame || frame !== contents.mainFrame ||
-            frame.detached || frame.url.split("#", 1)[0] !== appDocumentUrl) return;
-      }
+      if (activateForCall && !isAppFrame(event)) return;
       focusMainWindow(activateForCall);
     });
 
@@ -206,6 +228,25 @@ function bootElectronApp() {
         });
       }
       return { ...desktopSettings };
+    });
+
+    // No answer would count as "written" or "there is none".
+    const vaultFilesFor = (event) => {
+      if (!isAppFrame(event)) throw new Error("Not the page of the app");
+      return vaultFiles;
+    };
+    ipcMain.handle("vault:read", (event, name) => vaultFilesFor(event).read(name));
+    ipcMain.handle("vault:write", (event, name, text) => vaultFilesFor(event).write(name, text));
+    ipcMain.handle("lock:put-ticket", (event, ticket) => isAppFrame(event) && lockTicket.put(ticket));
+    ipcMain.handle("lock:take-ticket", (event) => (isAppFrame(event) ? lockTicket.take() : null));
+    ipcMain.handle("lock:set-state", async (event, state) => {
+      if (isAppFrame(event) && storageRenewal.onPageState(!!state?.pin, !!state?.locked)) await restartApp();
+    });
+    ipcMain.handle("lock:renew-storage", (event) => isAppFrame(event) && storageRenewal.request());
+    ipcMain.handle("lock:erase", async (event) => {
+      if (!isAppFrame(event) || !storageRenewal.eraseAtNextStart()) return false;
+      await restartApp();
+      return true;
     });
 
     ipcMain.handle("app:set-badge-count", (_event, count) => {

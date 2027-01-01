@@ -124,6 +124,15 @@ export class BlockchainWsService {
     }
   }
 
+  /** The signing key is back (the app was locked): connect again if the socket
+   *  was given up for want of a signature. */
+  resume(): void {
+    const { options } = this;
+    if (!this.started || !options || this.socket) return;
+    this.stop();
+    this.start(options);
+  }
+
   /** Tear everything down. Safe to call repeatedly and from anywhere. */
   stop(): void {
     if (!this.started) return;

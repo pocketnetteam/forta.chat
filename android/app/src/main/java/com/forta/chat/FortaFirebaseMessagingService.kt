@@ -28,6 +28,9 @@ import com.forta.chat.plugins.push.PushSessionPolicy
 import com.forta.chat.plugins.push.PushSessionStore
 import com.forta.chat.plugins.push.PushSenderPolicy
 import com.forta.chat.plugins.push.PushTokenStore
+import com.forta.chat.plugins.applock.LockState
+import com.forta.chat.plugins.applock.PushNames
+import com.forta.chat.plugins.applock.Show
 import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
@@ -134,11 +137,6 @@ class FortaFirebaseMessagingService : FirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         val data = message.data
-        Log.d(TAG, "Push received: room_id=${data["room_id"]}, event_id=${data["event_id"]}, " +
-            "sender=${data["sender"]}, sender_display_name=${data["sender_display_name"]}, " +
-            "room_name=${data["room_name"]}, msg_type=${data["msg_type"]}, " +
-            "content_msgtype=${data["content_msgtype"]}")
-
         // A push through the pusher of another Firebase project (the one this
         // app used before) duplicates the one through our own. See PushSenderPolicy.
         if (!PushSenderPolicy.shouldDeliver(message.from, ownSenderIds(), PushTokenStore.isOwnPusherLive(this))) {
@@ -155,6 +153,11 @@ class FortaFirebaseMessagingService : FirebaseMessagingService() {
             Log.i(TAG, "Push dropped: signed out (msg_type=${data["msg_type"]})")
             return
         }
+
+        // Under the separate PIN the other accounts do not exist: no word, not even in the log.
+        if (!LockState.exists(this, roomId)) return
+        Log.d(TAG, "Push received: room_id=$roomId, event_id=${data["event_id"]}, " +
+            "msg_type=${data["msg_type"]}, content_msgtype=${data["content_msgtype"]}")
 
         val eventId = data["event_id"]
         val msgType = data["msg_type"] ?: ""
@@ -394,9 +397,23 @@ class FortaFirebaseMessagingService : FirebaseMessagingService() {
             // Cancel any existing message notification for this room
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.cancel(NOTIF_TAG, roomId.hashCode())
-            showCallNotification(roomId, senderName ?: getCachedRoomName(roomId) ?: "Forta Chat", data)
+            showCallNotification(roomId, LockState.callerName(this, roomId, senderName ?: getCachedRoomName(roomId)), data)
             forwardToJs(data)
             return
+        }
+
+        // The PIN lock and hidden chats: nothing at all, or only that something has come.
+        when (LockState.messageFrom(this, roomId)) {
+            Show.FULL -> Unit
+            Show.NEUTRAL -> {
+                showMessageNotification(roomId, eventId, getString(R.string.app_name), getString(R.string.push_new_message))
+                forwardToJs(data)
+                return
+            }
+            Show.NOTHING -> {
+                forwardToJs(data)
+                return
+            }
         }
 
         // Build notification text — fallback chain for best possible title.
@@ -450,15 +467,9 @@ class FortaFirebaseMessagingService : FirebaseMessagingService() {
         }
     }
 
-    private fun getCachedRoomName(roomId: String): String? {
-        return getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString("room_name_$roomId", null)
-    }
+    private fun getCachedRoomName(roomId: String): String? = PushNames.room(this, roomId)
 
-    private fun getCachedSenderName(sender: String): String? {
-        return getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString("sender_name_$sender", null)
-    }
+    private fun getCachedSenderName(sender: String): String? = PushNames.sender(this, sender)
 
     /**
      * Is [roomId] a group chat? Mirrored from Dexie by JS via
@@ -467,10 +478,7 @@ class FortaFirebaseMessagingService : FirebaseMessagingService() {
      * before the next sync) read as `false`, which keeps the old
      * sender-titled layout instead of guessing.
      */
-    private fun isGroupRoom(roomId: String): Boolean {
-        return getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(groupRoomKey(roomId), false)
-    }
+    private fun isGroupRoom(roomId: String): Boolean = PushNames.isGroup(this, roomId)
 
     private fun showMessageNotification(roomId: String, eventId: String?, title: String, body: String) {
         val intent = Intent(this, MainActivity::class.java).apply {
@@ -526,7 +534,7 @@ class FortaFirebaseMessagingService : FirebaseMessagingService() {
                 putExtra("hasVideo", false)
             }
             startActivity(intent)
-            Log.d(TAG, "Started IncomingCallActivity for $callerName")
+            Log.d(TAG, "Started IncomingCallActivity")
         } catch (e: Exception) {
             Log.w(TAG, "IncomingCallActivity.startActivity blocked, notification fallback active", e)
         }
@@ -816,19 +824,11 @@ class FortaFirebaseMessagingService : FirebaseMessagingService() {
             return MessageNotification(group, "$author: $body")
         }
 
-        fun cacheRoomName(context: Context, roomId: String, name: String) {
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putString("room_name_$roomId", name)
-                .apply()
-        }
+        fun cacheRoomName(context: Context, roomId: String, name: String) =
+            PushNames.putRooms(context, mapOf(roomId to name))
 
-        fun cacheSenderName(context: Context, sender: String, name: String) {
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putString("sender_name_$sender", name)
-                .apply()
-        }
+        fun cacheSenderName(context: Context, sender: String, name: String) =
+            PushNames.putSenders(context, mapOf(sender to name))
 
         /**
          * Dismiss the FSI ringer notification for [roomId] posted by

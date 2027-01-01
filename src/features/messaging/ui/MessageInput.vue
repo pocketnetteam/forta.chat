@@ -31,6 +31,7 @@ import { deriveInputLayout } from "../model/input-layout";
 import { useInputBarHeight } from "../model/use-input-bar-height";
 import { isPeerKeysOk } from "../model/peer-keys-ok";
 import { isNative } from "@/shared/lib/platform";
+import { appLocked } from "@/shared/lib/app-lock";
 import {
   requestFocus,
   requestFocusNextTick,
@@ -683,6 +684,12 @@ const recState = computed<RecState>(() => {
   if (vs === "locked" || vds === "locked") return "locked";
   if (vs === "preview" || vds === "preview") return "preview";
   return "idle";
+});
+
+// Behind the PIN lock no button could stop the microphone. What has been said waits in the preview.
+watch(appLocked, (locked) => {
+  if (!locked || (recState.value !== "recording" && recState.value !== "locked")) return;
+  void (isVideoMode.value ? videoRecorder : voiceRecorder).stopAndPreview();
 });
 
 const recDuration = computed(() =>

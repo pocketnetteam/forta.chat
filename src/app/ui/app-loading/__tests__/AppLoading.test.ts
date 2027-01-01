@@ -6,6 +6,7 @@ import { mount } from "@vue/test-utils";
 import { bootStatus } from "@/app/model/boot-status";
 import { PAYMENT_DB_NAME } from "@/shared/config";
 import { tRaw } from "@/shared/lib/i18n";
+import { resetCurrentVaultForTests } from "@/shared/lib/vault/current-vault";
 import AppLoading from "../AppLoading.vue";
 
 describe("AppLoading", () => {
@@ -32,5 +33,19 @@ describe("AppLoading", () => {
     await wrapper.findAll("button")[1].trigger("click");
     await vi.waitFor(() => expect(reload).toHaveBeenCalled());
     expect((await indexedDB.databases()).map((db) => db.name)).toEqual([PAYMENT_DB_NAME]);
+  });
+
+  it("clears the caches, but not the encrypted keys and not the count of wrong PINs", async () => {
+    const reload = vi.spyOn(window.location, "reload").mockImplementation(() => {});
+    reload.mockClear();
+    const kept = { "forta-chat:vault": "{}", "forta-chat:vault-data:abc": "sealed", "forta-chat:vault-tries": "{}" };
+    for (const [key, value] of Object.entries({ ...kept, "bastyon-chat-users": "{}" })) localStorage.setItem(key, value);
+    resetCurrentVaultForTests();
+    bootStatus.setError("no server");
+    await mount(AppLoading).findAll("button")[1].trigger("click");
+    await vi.waitFor(() => expect(reload).toHaveBeenCalled());
+    expect({ ...localStorage }).toEqual(kept);
+    localStorage.clear();
+    resetCurrentVaultForTests();
   });
 });

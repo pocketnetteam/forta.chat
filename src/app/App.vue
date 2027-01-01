@@ -8,6 +8,7 @@ migrateAll();
 import { useToast } from "@/shared/lib/use-toast";
 import Toast from "@/shared/ui/toast/Toast.vue";
 import TitleBar from "@/widgets/title-bar/TitleBar.vue";
+import LockedTitleBar from "@/widgets/title-bar/LockedTitleBar.vue";
 import VoicePlayerBar from "@/widgets/voice-player-bar/VoicePlayerBar.vue";
 import IncomingCallModal from "@/features/video-calls/ui/IncomingCallModal.vue";
 import CallWindow from "@/features/video-calls/ui/CallWindow.vue";
@@ -18,7 +19,7 @@ import PermissionDeniedModal from "@/features/video-calls/ui/PermissionDeniedMod
 import QuickSearchModal from "@/features/search/ui/QuickSearchModal.vue";
 import { JoinRoomPreviewModal } from "@/features/join-room";
 import { handleSdkSync } from "@/features/sync-status";
-import { getElectronAPI, isElectron, isIOS, isNative } from "@/shared/lib/platform";
+import { getElectronAPI, isAndroid, isElectron, isIOS, isNative } from "@/shared/lib/platform";
 import { useRouter } from "vue-router";
 import { initAndroidBackListener, useAndroidBackHandler } from "@/shared/lib/composables/use-android-back-handler";
 import { initShareTargetListener, consumeShareData, saveShareData, type ExternalShareData } from "@/shared/lib/share-target";
@@ -42,6 +43,9 @@ import {
 import { useResumeRedirect } from "@/shared/lib/composables/use-resume-redirect";
 import { useUnreadDocumentTitle } from "@/shared/lib/composables/use-unread-document-title";
 import { useElectronUnreadBadge } from "@/shared/lib/composables/use-electron-unread-badge";
+import { appLocked } from "@/shared/lib/app-lock";
+import { currentVault, isVaultOn, vaultRevision } from "@/shared/lib/vault";
+import { watchNativeChatRules } from "@/app/model/native-chat-rules";
 import { registerDeepLinkHandlers } from "@/app/providers/initializers/deep-link-handler";
 import { setNotificationClickHandler } from "@/shared/lib/notifications/web-notifier";
 import { JOIN_ROOM_REQUEST_EVENT } from "@/shared/lib/join-room-request";
@@ -60,6 +64,8 @@ const authStore = useAuthStore();
 authStore.setSyncStatusCallback(handleSdkSync);
 const chatStore = useChatStore();
 const qrConnect = useQrConnectStore();
+// A code or a link that comes while the app is locked opens after it.
+qrConnect.waitWhile(() => appLocked.value);
 const router = useRouter();
 
 // On resume after >60s background, return to chat list (unless in a call or already there).
@@ -110,11 +116,24 @@ const handleCancelRegistration = async () => {
   }
 };
 
+// The PIN lock: loaded only when there is a PIN.
+const hasPin = computed(() => {
+  void vaultRevision.value;
+  return isVaultOn();
+});
+const AppLockLayer = defineAsyncComponent(async () => (await import("@/features/app-lock")).AppLockLayer);
+
+/** Links, shares and tapped notifications wait until the account is ready and
+ *  somebody has unlocked the app. */
+const canOpenChats = () => authStore.isAuthenticated && authStore.matrixReady && !appLocked.value;
+
+if (isAndroid) watchNativeChatRules();
+
 // Pending roomId consumed from deep-link storage — the preview modal driver.
 const pendingJoinRoomId = ref<string | null>(null);
 
 const processJoinRoom = () => {
-  if (!authStore.isAuthenticated || !authStore.matrixReady) return;
+  if (!canOpenChats()) return;
 
   const roomId = localStorage.getItem("bastyon-chat-join-room");
   if (!roomId) return;
@@ -179,8 +198,8 @@ const cancelJoinRoom = () => {
 //      so the device "Back" button doesn't strand the user on the list
 //      they never asked to see.
 const processPushOpenRoom = (roomId: string) => {
-  if (!authStore.isAuthenticated || !authStore.matrixReady) {
-    // Defer until Matrix is ready
+  if (!canOpenChats()) {
+    // Defer until Matrix is ready and the app is unlocked
     localStorage.setItem("bastyon-chat-push-room", roomId);
     return;
   }
@@ -190,6 +209,10 @@ const processPushOpenRoom = (roomId: string) => {
   }).catch(() => {});
 
   const navigateToChat = () => {
+    // Tapped while locked, then opened with the PIN of a single account: not a word about the others.
+    const isElsewhere = currentVault()?.scope === "account"
+      && ![...chatStore.sortedRooms, ...chatStore.rooms].some((r) => r.id === roomId);
+    if (isElsewhere) return;
     chatStore.setActiveRoom(roomId);
     const target = { name: "ChatPage" } as const;
     // Use replace only when we're already on ChatPage — that just swaps the
@@ -210,9 +233,8 @@ const processPushOpenRoom = (roomId: string) => {
 
 const processPendingPushRoom = () => {
   const roomId = localStorage.getItem("bastyon-chat-push-room");
-  if (!roomId) return;
+  if (!roomId || !canOpenChats()) return;
   localStorage.removeItem("bastyon-chat-push-room");
-  if (!authStore.isAuthenticated || !authStore.matrixReady) return;
   processPushOpenRoom(roomId);
 };
 
@@ -220,7 +242,7 @@ const processExternalShare = (data?: ExternalShareData) => {
   const shareData = data || consumeShareData();
   if (!shareData) return;
 
-  if (!authStore.isAuthenticated || !authStore.matrixReady) {
+  if (!canOpenChats()) {
     saveShareData(shareData);
     return;
   }
@@ -252,8 +274,9 @@ if (isNative) {
 }
 
 // Watch for Matrix becoming ready (e.g., after registration poll completes)
+// and for the app being unlocked
 watch(
-  () => authStore.matrixReady,
+  () => authStore.matrixReady && !appLocked.value,
   (ready) => {
     if (ready) {
       if (localStorage.getItem("bastyon-chat-join-room")) processJoinRoom();
@@ -333,6 +356,7 @@ useAndroidBackHandler("quick-search", 95, () => {
 });
 
 const handleGlobalKeydown = (e: KeyboardEvent) => {
+  if (appLocked.value) return;
   if ((e.metaKey || e.ctrlKey) && e.key === "k") {
     e.preventDefault();
     showQuickSearch.value = !showQuickSearch.value;
@@ -510,6 +534,9 @@ onUnmounted(() => {
     />
     <ProxyLocalOfferDialog />
     <QrConnectHost v-if="qrConnect.isOpen" />
+    <AppLockLayer v-if="hasPin">
+      <template #top><LockedTitleBar v-if="isElectron" /></template>
+    </AppLockLayer>
   </div>
 </template>
 

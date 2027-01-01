@@ -298,7 +298,7 @@ class CallForegroundService : Service() {
                 startForegroundWithNotification(getString(R.string.call_connecting))
                 acquireWakeLock()
                 requestAudioFocus()
-                Log.d(TAG, "Service started for call with $callerName")
+                Log.d(TAG, "Service started for a call")
             }
             ACTION_UPDATE -> {
                 // WEE-45: ignore ACTION_UPDATE that arrives before ACTION_START

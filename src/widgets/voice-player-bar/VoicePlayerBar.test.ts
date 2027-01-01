@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mount, enableAutoUnmount } from "@vue/test-utils";
 import { ref, shallowRef } from "vue";
+import { setAppLocked } from "@/shared/lib/app-lock";
 
 vi.mock("@/shared/lib/i18n", () => ({
   useI18n: () => ({ t: (k: string) => k }),
@@ -181,6 +182,17 @@ describe("VoicePlayerBar", () => {
     mountBar();
     const info = mediaSessionInfo.mock.calls[0][0] as { value: unknown };
     expect(info.value).toEqual({ title: "name:peer", artist: "Team", artworkUrl: "https://x/peer.png" });
+  });
+
+  it("names nobody in the system's media control while the app is locked", () => {
+    state.value = "playing";
+    current.value = META;
+    mountBar();
+    const info = mediaSessionInfo.mock.calls[0][0] as { value: unknown };
+    setAppLocked(true);
+    expect(info.value).toEqual({ title: "message.voiceMessage", artist: "titleBar.appName" });
+    setAppLocked(false);
+    expect(info.value).toMatchObject({ title: "name:peer" });
   });
 
   it("hides while the voice's chat is on screen, shows again when it is left", async () => {

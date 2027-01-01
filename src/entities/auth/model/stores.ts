@@ -33,6 +33,9 @@ import { isNative } from "@/shared/lib/platform";
 import { interopLog } from "@/shared/lib/interop";
 import { isNetworkSwitch, onConnectivityChange, useConnectivity } from "@/shared/lib/connectivity";
 import { useSecretStorage } from "@/shared/lib/browser";
+import { appLocked } from "@/shared/lib/app-lock";
+import { currentVault, touchVault, vaultRevision } from "@/shared/lib/vault";
+import { tRaw } from "@/shared/lib/i18n";
 import { convertToHexString } from "@/shared/lib/convert-to-hex-string";
 import { mergeObjects } from "@/shared/lib/merge-objects";
 
@@ -40,7 +43,7 @@ import { useAsyncOperation } from "@/shared/use";
 import { bootStatus } from "@/app/model/boot-status";
 import { withTimeout } from "@/shared/lib/with-timeout";
 import { defineStore } from "pinia";
-import { computed, ref, shallowRef } from "vue";
+import { computed, ref, shallowRef, watch } from "vue";
 
 import type { AuthData, UserData } from "./types";
 import { SessionManager, type StoredSession } from "./session-manager";
@@ -232,12 +235,15 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
 
   // Current account credentials (derived from active session)
   const address = computed(() => {
+    void vaultRevision.value;
     const s = activeAddress.value ? sessionManager.getSession(activeAddress.value) : null;
     return s?.address ?? null;
   });
+  /** Null also while the app is locked with a PIN. */
   const privateKey = computed(() => {
+    void vaultRevision.value;
     const s = activeAddress.value ? sessionManager.getSession(activeAddress.value) : null;
-    return s?.privateKey ?? null;
+    return s?.privateKey || null;
   });
 
   // Multi-account computed helpers
@@ -346,13 +352,36 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
   const matrixKit = shallowRef<MatrixKit | null>(null);
   const pcrypto = shallowRef<Pcrypto | null>(null);
 
-  const isAuthenticated = computed(() => !!(address.value && privateKey.value));
+  /** Signed in. Locking the app takes the key away, not the account. */
+  const isAuthenticated = computed(() => !!address.value && (!!privateKey.value || appLocked.value));
+
+  watch(registrationPending, (pending) => {
+    if (!pending && appLocked.value) forgetKeysWhileLocked();
+  });
 
   /** Sync reactive state from SessionManager (after any mutation) */
   const syncSessionsFromStorage = () => {
     sessions.value = sessionManager.getSessions();
     activeAddress.value = sessionManager.getActiveAddress();
   };
+
+  /** A new account counts only once it is on disk; without a PIN it is at once.
+   *  False: it could not be written, and nothing of it stays. */
+  const keepNewSession = async (addr: string): Promise<boolean> => {
+    try {
+      await sessionManager.saved();
+      return true;
+    } catch {
+      sessionManager.removeSession(addr);
+      syncSessionsFromStorage();
+      return false;
+    }
+  };
+
+  /** With a PIN, signing out is over when it is on disk: a kill before that would
+   *  bring the account back. If it cannot be written, the lock tells the user. */
+  const sessionsSaved = (): Promise<void> =>
+    withTimeout(sessionManager.saved(), 5000, "Saving the accounts").catch(logCatch("[auth] Sign-out"));
 
   /** Legacy compat setter — uses SessionManager internally */
   const setAuthData = (authData: AuthData) => {
@@ -363,6 +392,28 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
       sessionManager.setActive(authData.address);
     }
     syncSessionsFromStorage();
+  };
+
+  /** The lock screen goes up over the running app: the private keys leave
+   *  memory. Matrix goes on with its token and the message keys it has, so
+   *  messages and calls still arrive. */
+  const forgetKeysWhileLocked = () => {
+    // A registration signs with the key for minutes after it was started.
+    if (registrationPending.value) return;
+    currentVault()?.veil();
+    touchVault();
+    clearEncryptionKeysCache();
+    syncSessionsFromStorage();
+  };
+
+  /** The PIN brought the keys back: start what could not start without them. */
+  const resumeAfterUnlock = () => {
+    touchVault();
+    syncSessionsFromStorage();
+    if (!privateKey.value || registrationPending.value) return;
+    blockchainWs.resume();
+    if (!userInfo.value) void fetchUserInfo();
+    if (!matrixReady.value) void initMatrix();
   };
 
   const setUserInfo = (info: UserData) => {
@@ -500,6 +551,8 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
 
   /** Initialize Matrix client, kit and crypto after login */
   const initMatrixInner = async () => {
+    // Locked: resumeAfterUnlock() starts it.
+    if (appLocked.value && address.value && !privateKey.value) return;
     if (!address.value || !privateKey.value) {
       console.warn("[auth] initMatrix skipped: no credentials");
       matrixError.value = "No credentials";
@@ -979,7 +1032,8 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
           blockchainWs.start({
             address: address.value!,
             deviceId: PocketnetInstance.options.device,
-            getSignature: () => window.POCKETNETINSTANCE.user.signature?.() ?? null,
+            getSignature: () =>
+              privateKey.value ? window.POCKETNETINSTANCE.user.signature?.() ?? null : null,
             getApi: () => appInitializer.getRawApi(),
             getLastKnownBlock: () => pcrypto.value?.currentblock?.height ?? 0,
             handlers: {
@@ -1255,10 +1309,15 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
   /** Give the Pocketnet SDK the account's address and key pair (signed
    *  requests, wallet). Both are known locally — this used to run only inside
    *  a successful own-profile load, so one failed getuserprofile at boot left
-   *  the SDK without a signer for the whole session. */
-  const configureSdkUser = (addr: string, key: string) => {
+   *  the SDK without a signer for the whole session. The key is looked up when
+   *  something is signed: a locked app has none. */
+  const configureSdkUser = (addr: string) => {
     PocketnetInstanceConfigurator.setUserAddress(addr);
-    PocketnetInstanceConfigurator.setUserGetKeyPairFc(() => createKeyPair(key));
+    PocketnetInstanceConfigurator.setUserGetKeyPairFc(() => {
+      const key = sessionManager.getSession(addr)?.privateKey;
+      if (!key) throw new Error("No signing key: the app is locked");
+      return createKeyPair(key);
+    });
   };
 
   // A failed own-profile load was never retried (only logged as non-fatal),
@@ -1284,8 +1343,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
     // RPC cannot cause us to write the first account's profile into the
     // second account's cache slot.
     const requestAddress = address.value;
-    const requestPrivateKey = privateKey.value;
-    configureSdkUser(requestAddress, requestPrivateKey);
+    configureSdkUser(requestAddress);
     // Image URL rewriting list; goes out with the profile once the proxy answered.
     void appInitializer.loadArchivedPeertubeServers();
 
@@ -1630,6 +1688,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
     async (cryptoCredential: string) => {
       try {
         const authData = establishAuthSession(cryptoCredential);
+        if (!(await keepNewSession(authData.address!))) return { data: null, error: tRaw("auth.notSaved") };
         await completeLoginNetwork();
         return { data: authData, error: null };
       } catch (e){
@@ -1772,6 +1831,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
       sessionManager.removeSession(logoutAddress);
     }
     syncSessionsFromStorage();
+    await sessionsSaved();
   };
 
   // ── Registration methods ──
@@ -2304,10 +2364,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
       clearMnemonic();
 
       if (!matrixReady.value) {
-        PocketnetInstanceConfigurator.setUserAddress(address.value!);
-        PocketnetInstanceConfigurator.setUserGetKeyPairFc(() =>
-          createKeyPair(privateKey.value!)
-        );
+        configureSdkUser(address.value!);
         try {
           await initMatrix();
         } catch (e) {
@@ -2404,12 +2461,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
     if (!registrationPending.value || registrationPollTimer) return;
 
     // Ensure POCKETNETINSTANCE has user address set
-    if (address.value && privateKey.value) {
-      PocketnetInstanceConfigurator.setUserAddress(address.value);
-      PocketnetInstanceConfigurator.setUserGetKeyPairFc(() =>
-        createKeyPair(privateKey.value!)
-      );
-    }
+    if (address.value && privateKey.value) configureSdkUser(address.value);
 
     // Before resuming poll, check if keys are already on blockchain
     // (registrationPending may be stale from a previous session)
@@ -2549,6 +2601,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
       const pk = convertToHexString(keyPair.privateKey);
       sessionManager.addSession(addr, pk);
       syncSessionsFromStorage();
+      if (!(await keepNewSession(addr))) return { error: tRaw("auth.notSaved") };
 
       // Switch to the new account
       await switchAccount(addr);
@@ -2570,6 +2623,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
     backgroundSyncManager.stop(targetAddress);
     sessionManager.removeSession(targetAddress);
     syncSessionsFromStorage();
+    await sessionsSaved();
   };
 
   /** Permanently delete the active account, as Pocketnet does (see
@@ -2711,6 +2765,9 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
     removeAccount,
     deleteAccount,
     switchAccount,
+    forgetKeysWhileLocked,
+    resumeAfterUnlock,
+    syncSessionsFromStorage,
     /** Get unread count for a background account */
     getBackgroundUnreadCount: (addr: string) => backgroundSyncManager.getUnreadCount(addr),
     clearRegistrationState,

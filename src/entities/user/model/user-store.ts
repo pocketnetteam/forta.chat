@@ -3,6 +3,7 @@ import { shallowRef, triggerRef } from "vue";
 import { createAppInitializer } from "@/app/providers/initializers/app-initializer";
 import { ProfileLoader, PROFILE_LOADER_BATCH_ACTIVE } from "@/shared/lib/profile-loader";
 import { PromisePool } from "@/shared/lib/promise-pool";
+import { currentVault } from "@/shared/lib/vault";
 
 import { isEmptyUserProfile } from "../lib/is-empty-profile";
 import { normalizeUserKeys } from "../lib/normalize-user-keys";
@@ -71,6 +72,11 @@ const profilePool = new PromisePool<void>();
  *  lost with a write that never happens: the SDK's own store has the profiles. */
 const CACHE_WRITE_DELAY_MS = 10_000;
 
+/** The record holds the contacts of every account. Under the PIN of a single
+ *  account the search would offer those of the others, and there must be no sign
+ *  of them: there the profiles come from the SDK's own store instead. */
+const isCacheOffLimits = (): boolean => currentVault()?.scope === "account";
+
 let _cacheTimer: ReturnType<typeof setTimeout> | null = null;
 let _usersToCache: Record<string, User> | null = null;
 
@@ -92,6 +98,7 @@ function writeUsersCache(): void {
 
 /** Store the profiles soon, or as soon as the app is out of sight. */
 function scheduleUsersCache(usersRecord: Record<string, User>): void {
+  if (isCacheOffLimits()) return;
   _usersToCache = usersRecord;
   _cacheTimer ??= setTimeout(writeUsersCache, CACHE_WRITE_DELAY_MS);
 }
@@ -104,6 +111,7 @@ if (typeof document !== "undefined") {
 
 /** Restore users from localStorage (synchronous). Empty-name rows are dropped. */
 function readCachedUsers(): Record<string, User> {
+  if (isCacheOffLimits()) return {};
   try {
     const raw = localStorage.getItem(LS_KEY);
     if (!raw) return {};
@@ -566,7 +574,7 @@ export const useUserStore = defineStore(NAMESPACE, () => {
     if (_revalidateTimer) { clearTimeout(_revalidateTimer); _revalidateTimer = null; }
     _revalidateQueue = new Set();
     missingProfiles.clear();
-    localStorage.removeItem(LS_KEY);
+    if (!isCacheOffLimits()) localStorage.removeItem(LS_KEY);
   };
 
   return {

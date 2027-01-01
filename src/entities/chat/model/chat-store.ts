@@ -67,6 +67,8 @@ import { focusCryptoRoom, isCryptoWorkerSupported, pendingCryptoRequests } from 
 import { createPatchScheduler } from "@/shared/lib/patch-scheduler";
 import { createBurstCoalescer } from "@/shared/lib/burst-coalescer";
 import { isNative } from "@/shared/lib/platform";
+import { isAppLocked } from "@/shared/lib/app-lock";
+import { chatPrivacy } from "@/shared/lib/notifications/chat-privacy";
 import { notifyNewMessage } from "@/shared/lib/notifications/web-notifier";
 import { buildMessageNotificationContent } from "@/shared/lib/notifications/message-notification-content";
 import { tRaw } from "@/shared/lib/i18n";
@@ -4567,6 +4569,8 @@ export const useChatStore = defineStore(NAMESPACE, () => {
    *  Coalesces rapid updates: waits 100ms before committing to Dexie + Matrix,
    *  so fast scrolling through 100 messages produces ~1 write instead of many. */
   const advanceInboundWatermark = async (roomId: string, timestamp: number) => {
+    // Behind the PIN lock an open chat is not being read. The read tracker looks again after unlocking.
+    if (isAppLocked()) return;
     // Room changed — flush previous immediately
     if (watermarkCoalesceRoomId && watermarkCoalesceRoomId !== roomId) {
       if (watermarkCoalesceTimer !== null) {
@@ -7789,12 +7793,18 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   const notifyInboundMessageIfBackground = (msg: Message, roomId: string): void => {
     if (isNative) return;
     if (msg.type === MessageType.system) return;
-    if (roomId === activeRoomId.value) return;
+    if (roomId === activeRoomId.value && !isAppLocked()) return;
     if (mutedRoomIds.value.has(roomId)) return;
     const myAddr = useAuthStore().address ?? "";
     if (msg.senderId && myAddr && msg.senderId === myAddr) return;
     const room = getRoomById(roomId);
     const fallbackBody = tRaw("notifications.newMessage");
+    const privacy = chatPrivacy(roomId);
+    if (privacy === "none") return;
+    if (privacy === "hidden") {
+      notifyNewMessage({ roomId, body: fallbackBody, fallbackTitle: tRaw("titleBar.appName") });
+      return;
+    }
     const rawBody = msg.content && msg.content !== "[encrypted]" ? msg.content : fallbackBody;
     // Group chats: the room name is the title and the author moves into the
     // body, so the banner shows which group the message came from.

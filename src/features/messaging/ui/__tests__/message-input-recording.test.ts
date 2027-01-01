@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 /** The microphone is on only while a button of the composer can stop it. */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { setAppLocked } from "@/shared/lib/app-lock";
 import { stubRecording } from "../../model/__tests__/recording-test-stubs";
 import { mountComposer, recordHandsFree, settle, type ComposerHarness } from "./composer-test-helpers";
 
@@ -56,6 +57,18 @@ it("leaving the chat ends a hands-free recording", async () => {
   await chat.open(null);
   expect(device.isMicrophoneOn()).toBe(false);
   expect(sendAudio).not.toHaveBeenCalled();
+});
+
+it("the PIN lock ends a recording, since nothing behind it could: it waits in the preview", async () => {
+  await recordHandsFree(chat, device.isMicrophoneOn);
+  setAppLocked(true);
+  await vi.waitFor(() => expect(device.isMicrophoneOn()).toBe(false));
+  await settle();
+  setAppLocked(false);
+  expect(sendAudio).not.toHaveBeenCalled();
+  const buttons = chat.wrapper.findAll("button"); // throw away, listen, send
+  await buttons[buttons.length - 1].trigger("click");
+  await vi.waitFor(() => expect(sendAudio).toHaveBeenCalledOnce());
 });
 
 it("a recording that was sent arrives although the chat is left at once", async () => {

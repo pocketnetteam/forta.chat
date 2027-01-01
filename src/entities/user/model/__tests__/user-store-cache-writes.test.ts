@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from "pinia";
 
 vi.mock("@/app/providers/initializers/app-initializer", () => ({ createAppInitializer: vi.fn() }));
 
+import { setCurrentVault } from "@/shared/lib/vault";
 import { useUserStore } from "../user-store";
 
 const LS_KEY = "bastyon-chat-users";
@@ -67,5 +68,25 @@ describe("stored profiles", () => {
     setVisibility("hidden");
     vi.advanceTimersByTime(20_000);
     expect(localStorage.getItem(LS_KEY)).toBeNull();
+  });
+
+  /** The record holds the contacts of every account on this device. */
+  it("are neither read nor written nor deleted under the PIN of a single account", () => {
+    localStorage.setItem(LS_KEY, JSON.stringify({ PHidden: person("PHidden", "Contact of the hidden account") }));
+    setCurrentVault({ scope: "account" } as never);
+    try {
+      setActivePinia(createPinia());
+      store = useUserStore();
+      expect(store.getUser("PHidden")).toBeUndefined();
+      store.setUser("A", person("A"));
+      vi.advanceTimersByTime(20_000);
+      setVisibility("hidden");
+      store.cleanup();
+      expect(stored()).toEqual(["PHidden"]);
+    } finally {
+      setCurrentVault(null);
+    }
+    store = useUserStore(createPinia());
+    expect(store.getUser("PHidden")?.name).toBe("Contact of the hidden account");
   });
 });

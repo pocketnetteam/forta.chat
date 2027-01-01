@@ -13,7 +13,7 @@ const screens = [{ name: "Screen 1", id: "screen:1:0" }, { name: "Screen 2", id:
 
 // Boot the real main process against inert OS adapters so the suite exercises
 // the handlers registered on the window's Electron session.
-async function setup(devUrl?: string, packaged = !devUrl, platform = "linux") {
+async function setup(devUrl?: string, packaged = !devUrl, platform = "linux", env: Record<string, string> = {}) {
   const url = (!packaged && devUrl) || entry;
   const frame = { url, detached: false };
   const session = {
@@ -32,26 +32,37 @@ async function setup(devUrl?: string, packaged = !devUrl, platform = "linux") {
   const app = Object.assign(new EventEmitter(), {
     requestSingleInstanceLock: () => true, whenReady: () => Promise.resolve(),
     setLoginItemSettings: vi.fn(), getLocale: () => "en-US", isPackaged: packaged, focus: vi.fn(),
+    getPath: (name: string) => `/${name}`, relaunch: vi.fn(), exit: vi.fn(),
   });
   const ipc = new EventEmitter();
+  const handle = vi.fn<(channel: string, handler: (event: object, ...args: unknown[]) => unknown) => void>();
+  const storageRenewal = {
+    onStart: vi.fn(), request: vi.fn(() => true), onPageState: vi.fn(() => false), eraseAtNextStart: vi.fn(() => true),
+  };
+  const createStorageRenewal = vi.fn(() => storageRenewal);
+  const vaultFiles = { read: vi.fn(async () => "text"), write: vi.fn(async () => undefined) };
+  const createVaultFiles = vi.fn(() => vaultFiles);
+  const torControl = { onAny: vi.fn(), stop: vi.fn(async () => true) };
   const modules: Record<string, unknown> = {
     electron: {
       app, BrowserWindow: function () { return win; },
       protocol: { handle: vi.fn(), registerSchemesAsPrivileged: vi.fn() },
-      ipcMain: Object.assign(ipc, { handle: vi.fn() }), desktopCapturer: { getSources },
+      ipcMain: Object.assign(ipc, { handle }), desktopCapturer: { getSources },
       dialog: { showMessageBox },
     },
     "electron-squirrel-startup": false,
     "./desktop-settings.cjs": { loadDesktopSettings: () => ({}) },
     "./deep-links.cjs": { extractDeepLinkFromArgv: vi.fn(), registerProtocolClient: vi.fn() },
-    "./tor/index.cjs": { initTor: () => ({ torControl: { onAny: vi.fn() } }) },
+    "./tor/index.cjs": { initTor: () => ({ torControl }) },
+    "./storage-renewal.cjs": { createStorageRenewal },
+    "./vault-files.cjs": { createVaultFiles },
     "./tray.cjs": {}, "./auto-updater.cjs": {},
     "./smoke-env.cjs": { isElectronSmokeMode: () => true, resolveTorModeForBoot: vi.fn() },
   };
   runInNewContext(readFileSync(main, "utf8"), {
     require: (id: string) => Object.hasOwn(modules, id) ? modules[id] : requireMain(id),
-    process: { argv: [], env: { VITE_DEV_SERVER_URL: devUrl }, platform },
-    __dirname: dirname(main), console, URL,
+    process: { argv: ["forta", "--hidden"], env: { VITE_DEV_SERVER_URL: devUrl, ...env }, platform },
+    __dirname: dirname(main), console, URL, setTimeout,
   }, { filename: main });
   await Promise.resolve();
   const [handler, options] = session.setDisplayMediaRequestHandler.mock.calls[0];
@@ -70,7 +81,12 @@ async function setup(devUrl?: string, packaged = !devUrl, platform = "linux") {
     permission(sender, kind, answer, details);
     return answer.mock.calls[0][0];
   };
-  return { app, ipc, win, frame, capture, invokeCapture, allowed, options, getSources, showMessageBox, webContents };
+  const invoke = (channel: string, args: unknown[] = [], senderFrame: object = frame) =>
+    handle.mock.calls.find(([name]) => name === channel)![1]({ sender: webContents, senderFrame }, ...args);
+  return {
+    app, ipc, win, frame, capture, invokeCapture, allowed, options, getSources, showMessageBox, webContents,
+    invoke, storageRenewal, createStorageRenewal, vaultFiles, createVaultFiles, torControl,
+  };
 }
 
 describe("Electron call screen sharing", () => {
@@ -203,5 +219,61 @@ describe("Electron incoming call activation", () => {
     api.show();
     api.show({ steal: true });
     expect(send.mock.calls).toEqual([["win:show", "incoming-call"], ["win:show"], ["win:show"]]);
+  });
+});
+
+describe("Electron and the files of the page under the PIN lock", () => {
+  const NO_PIN = [{ pin: false, locked: false }];
+
+  it("looks after them before there is a window", async () => {
+    const { storageRenewal, createStorageRenewal, invoke } = await setup();
+    expect(createStorageRenewal).toHaveBeenCalledWith("/sessionData");
+    expect(storageRenewal.onStart).toHaveBeenCalledOnce();
+    expect(await invoke("lock:renew-storage")).toBe(true);
+  });
+
+  it("starts the app again when the page finds no vault in the new ones, and stops Tor before", async () => {
+    const { storageRenewal, invoke, app, torControl } = await setup();
+    await invoke("lock:set-state", [{ pin: true, locked: true }]);
+    expect(app.relaunch).not.toHaveBeenCalled();
+    storageRenewal.onPageState.mockReturnValue(true);
+    await invoke("lock:set-state", NO_PIN);
+    expect(storageRenewal.onPageState.mock.calls).toEqual([[true, true], [false, false]]);
+    expect(app.relaunch.mock.calls).toEqual([[undefined]]);
+    expect(app.exit).toHaveBeenCalledWith(0);
+    expect(torControl.stop.mock.invocationCallOrder[0]).toBeLessThan(app.exit.mock.invocationCallOrder[0]);
+  });
+
+  it("erases them by starting again, also from an AppImage, or leaves it to the page", async () => {
+    const { storageRenewal, invoke, app } = await setup(undefined, true, "linux", { APPIMAGE: "/home/forta.AppImage" });
+    storageRenewal.eraseAtNextStart.mockReturnValueOnce(false);
+    expect(await invoke("lock:erase")).toBe(false);
+    expect(app.exit).not.toHaveBeenCalled();
+    expect(await invoke("lock:erase")).toBe(true);
+    expect(app.relaunch).toHaveBeenCalledWith({ execPath: "/home/forta.AppImage", args: ["--hidden"] });
+    expect(app.exit).toHaveBeenCalledOnce();
+  });
+
+  it("gives the page the files of the vault, and nobody else: for them it is an error, not an empty file", async () => {
+    const { vaultFiles, createVaultFiles, invoke } = await setup();
+    expect(createVaultFiles).toHaveBeenCalledWith("/sessionData");
+    expect(await invoke("vault:read", ["vault"])).toBe("text");
+    await invoke("vault:write", ["snapshot", null]);
+    const other = { url: "https://example.org/", detached: false };
+    for (const channel of ["vault:read", "vault:write"]) {
+      expect(() => invoke(channel, ["vault", "theirs"], other)).toThrow("Not the page of the app");
+    }
+    expect([vaultFiles.read.mock.calls, vaultFiles.write.mock.calls]).toEqual([[["vault"]], [["snapshot", null]]]);
+  });
+
+  it("listens to nobody but the page of the app", async () => {
+    const { storageRenewal, invoke, app } = await setup();
+    storageRenewal.onPageState.mockReturnValue(true);
+    const other = { url: "https://example.org/", detached: false };
+    for (const channel of ["lock:set-state", "lock:renew-storage", "lock:erase", "lock:put-ticket", "lock:take-ticket"]) {
+      expect(await invoke(channel, NO_PIN, other)).toBeFalsy();
+    }
+    expect([storageRenewal.onPageState, storageRenewal.request, storageRenewal.eraseAtNextStart, app.exit]
+      .map((fn) => fn.mock.calls.length)).toEqual([0, 0, 0, 0]);
   });
 });

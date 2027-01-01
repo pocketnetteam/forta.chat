@@ -32,6 +32,13 @@ contextBridge.exposeInMainWorld("electronAPI", {
   getUpdateStatus: () => ipcRenderer.invoke("update:get-status"),
   checkForUpdates: () => ipcRenderer.invoke("update:check"),
   quitAndInstallUpdate: () => ipcRenderer.invoke("update:quit-and-install"),
+  putLockTicket: (ticket) => ipcRenderer.invoke("lock:put-ticket", ticket),
+  takeLockTicket: () => ipcRenderer.invoke("lock:take-ticket"),
+  setLockState: (state) => ipcRenderer.invoke("lock:set-state", state),
+  renewStorage: () => ipcRenderer.invoke("lock:renew-storage"),
+  eraseStorage: () => ipcRenderer.invoke("lock:erase"),
+  readVaultFile: (name) => ipcRenderer.invoke("vault:read", name),
+  writeVaultFile: (name, text) => ipcRenderer.invoke("vault:write", name, text),
   onUpdateStatus: (cb) => {
     const channels = [
       "update:checking",

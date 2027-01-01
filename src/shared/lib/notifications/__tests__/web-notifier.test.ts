@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { setAppLocked } from "@/shared/lib/app-lock";
 import {
+  closeNotifications,
   notifyNewMessage,
   requestNotificationPermission,
   setNotificationClickHandler,
@@ -84,6 +86,16 @@ describe("web-notifier", () => {
     expect(document.title).toBe("Forta");
   });
 
+  it("does beep and show the banner when the window in front is locked", () => {
+    visibilityState = "visible";
+    hasFocus = true;
+    setAppLocked(true);
+    notifyNewMessage({ roomId: "!room1", body: "New message", fallbackTitle: "Forta" });
+    setAppLocked(false);
+    expect(FakeAudioContext.instances).toHaveLength(1);
+    expect(FakeNotification.instances.map((n) => [n.title, n.opts?.body])).toEqual([["Forta", "New message"]]);
+  });
+
   it("beeps + fires Notification when tab is hidden, without mutating title", () => {
     notifyNewMessage({ roomId: "!room1", body: "hi", title: "Alice", fallbackTitle: "Forta" });
     expect(FakeAudioContext.instances).toHaveLength(1);
@@ -150,5 +162,14 @@ describe("web-notifier", () => {
     notifyNewMessage({ roomId: "!room1", body: "hi", fallbackTitle: "Forta Chat" });
     expect(FakeNotification.instances).toHaveLength(1);
     expect(FakeNotification.instances[0].title).toBe("Forta Chat");
+  });
+
+  it("takes back what may no longer be seen: the chats that were hidden, or everything", () => {
+    for (const roomId of ["!a", "!b", "!c"]) notifyNewMessage({ roomId, body: "hi", fallbackTitle: "Forta" });
+    const closed = () => FakeNotification.instances.map(({ close }) => close.mock.calls.length);
+    closeNotifications(["!b", "!unknown"]);
+    expect(closed()).toEqual([0, 1, 0]);
+    closeNotifications();
+    expect(closed()).toEqual([1, 1, 1]);
   });
 });

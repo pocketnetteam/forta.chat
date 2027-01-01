@@ -119,6 +119,7 @@ export const useQrConnectStore = defineStore("qr-connect", () => {
 
   function open(scan: Scan): void {
     if (scan.kind === "person") openPerson(scan.address);
+    else if (scan.kind === "self" && auth.address) openPerson(auth.address); // whose it is, shows when it opens
     else if (scan.kind === "pairing") openPairing(scan);
     else if (scan.kind === "join") whenReady(() => openGroup(scan.roomId));
     else whenReady(() => show({ name: "note", note: scan }));

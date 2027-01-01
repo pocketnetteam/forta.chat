@@ -61,3 +61,15 @@ export function clearMnemonic(): void {
     console.warn("[mnemonic-storage] clearMnemonic failed:", err);
   }
 }
+
+/** While `change` sets a PIN or turns it off. Everything else that is secret moves
+ *  between localStorage and the vault, but the phrase must never be in localStorage. */
+export async function carryMnemonic<T>(change: () => Promise<T>): Promise<T> {
+  const mnemonic = loadMnemonic();
+  if (mnemonic) clearMnemonic();
+  try {
+    return await change();
+  } finally {
+    if (mnemonic) saveMnemonic(mnemonic); // to where it belongs now
+  }
+}

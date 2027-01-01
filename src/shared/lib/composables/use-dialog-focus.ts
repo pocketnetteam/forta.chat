@@ -16,6 +16,9 @@ export function useDialogFocus(root: Ref<HTMLElement | undefined>, isOpen: () =>
   };
   const giveBack = () => {
     if (!(before instanceof HTMLElement) || !before.isConnected) return;
+    // Something that opened meanwhile, such as the question for the PIN, has it.
+    const { activeElement } = document;
+    if (activeElement && activeElement !== document.body && !root.value?.contains(activeElement)) return;
     // On a phone the keyboard would jump up.
     if (isNative && before.matches(TEXT_FIELD)) return;
     before.focus({ preventScroll: true });

@@ -50,6 +50,14 @@ describe("useDialogFocus", () => {
     expect(document.activeElement!.id).toBe("before");
   });
 
+  it("leaves the focus to what has opened over it", () => {
+    focus("before");
+    const dialog = open();
+    focus("field");
+    dialog.unmount();
+    expect(document.activeElement!.id).toBe("field");
+  });
+
   it("does the same for a dialog whose component stays", async () => {
     focus("before");
     const dialog = open({ show: false });

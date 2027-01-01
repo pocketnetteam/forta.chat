@@ -13,6 +13,7 @@ import { UserAvatar } from "@/entities/user";
 import { visibleChatRoomId } from "@/features/messaging/model/visible-chat-room";
 import { getVoiceWaveform, waveformBars } from "@/features/messaging/model/voice-waveform";
 import { useSidebarTab } from "@/widgets/sidebar/model/use-sidebar-tab";
+import { chatPrivacy } from "@/shared/lib/notifications/chat-privacy";
 
 const { t } = useI18n();
 const router = useRouter();
@@ -81,6 +82,9 @@ const userStore = useUserStore();
 useVoiceMediaSession(computed(() => {
   const current = meta.value;
   if (!current) return null;
+  if (chatPrivacy(current.roomId) !== "full") {
+    return { title: t("message.voiceMessage"), artist: t("titleBar.appName") };
+  }
   return {
     title: senderName.value,
     artist: roomName.value || t("message.voiceMessage"),

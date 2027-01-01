@@ -26,7 +26,7 @@ const fetchUserInfo = (() => {
 
 describe("own profile load resilience", () => {
   it("configures the SDK user before the network call, not in its success callback", () => {
-    const configureIdx = fetchUserInfo.indexOf("configureSdkUser(requestAddress, requestPrivateKey)");
+    const configureIdx = fetchUserInfo.indexOf("configureSdkUser(requestAddress)");
     const networkIdx = fetchUserInfo.indexOf("initializeAndFetchUserData(");
     expect(configureIdx).toBeGreaterThan(-1);
     expect(networkIdx).toBeGreaterThan(configureIdx);
