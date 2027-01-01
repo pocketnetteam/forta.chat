@@ -56,6 +56,15 @@ describe("RoomListSkeleton", () => {
     expect(wrapper.text()).not.toContain("contactList.loadingChatsHint");
   });
 
+  it("says above the newest chats that only the others are missing", () => {
+    const wrapper = mount(RoomListSkeleton, {
+      props: { firstLoad: true, partial: true, rows: 0, slow: true, progress: { phase: "waiting", bytes: 0 } },
+    });
+    expect(wrapper.text()).toContain("contactList.loadingOtherChats");
+    expect(wrapper.text()).toContain("contactList.firstSyncWaiting");
+    expect(wrapper.text()).not.toContain("contactList.loadingChats");
+  });
+
   it("says that the connection is missing, except for the step that needs none", () => {
     isOnline.value = false;
     try {

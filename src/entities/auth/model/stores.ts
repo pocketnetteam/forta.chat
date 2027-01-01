@@ -674,7 +674,11 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
 
       let _lastSyncState: string | null = null;
       matrixService.setHandlers({
-        onFirstSyncProgress: (progress) => chatStore.setFirstSyncProgress(progress),
+        onFirstSyncProgress: (progress) => {
+          chatStore.setFirstSyncProgress(progress);
+          if (progress.phase === "waiting") matrixService.showNewestChats();
+        },
+        onNewestChats: (roomIds) => chatStore.addNewestChats(roomIds),
         onSync: (state, info) => {
           const wasDisconnected = _lastSyncState === "ERROR" || _lastSyncState === "RECONNECTING";
           _lastSyncState = state;

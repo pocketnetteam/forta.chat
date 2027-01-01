@@ -660,6 +660,16 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     // already there: it only shows when it needs the user.
     firstSyncProgress.value = initialSyncStatus.value !== "ready" || progress.phase === "failed" ? progress : null;
   };
+  /** These chats came ahead of the first sync (quick-start.ts): the app can be
+   *  used from now on, and the first sync completes the list. */
+  const addNewestChats = (roomIds: string[]) => {
+    if (initialSyncStatus.value === "loading") initialSyncStatus.value = "degraded";
+    for (const id of roomIds) changedRoomIds.add(id);
+    refreshRooms();
+    // Their messages, once the list is there: a chat stored by an earlier start
+    // gets its preview from them, and may have a hole before them.
+    postSyncTimers.push(setTimeout(() => { void scheduleContinuityChecks(roomIds); }, 1_000));
+  };
   /** The user's answer to the phase "failed". */
   const retryFirstSync = () => getMatrixClientService().retryFirstSync();
   let initialSyncTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1729,6 +1739,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       cached.unread === lr.unreadCount &&
       cached.name === lr.name &&
       cached.membership === lr.membership &&
+      cached.room.members.length === lr.members.length &&
       cached.room.avatar === lr.avatar &&
       cached.preview === effectivePreview &&
       cached.senderId === lastMsgSenderId &&
@@ -2037,6 +2048,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       || prev.name !== next.name
       || prev.avatar !== next.avatar
       || prev.membership !== next.membership
+      || prev.members.length !== next.members.length
       || prev.lastMessageSenderId !== next.lastMessageSenderId
       || prev.lastMessageEventId !== next.lastMessageEventId
       || prev.lastMessageDecryptionStatus !== next.lastMessageDecryptionStatus
@@ -4024,12 +4036,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       App.addListener("appStateChange", ({ isActive }) => {
         if (isActive) {
           // 1. Kick Matrix sync — WebView suspension aborts the pending /sync long-poll,
-          //    leaving the SDK in backoff. retryImmediately() bypasses backoff delay.
+          //    leaving the SDK in backoff. returned() bypasses backoff delay.
           try {
-            const matrixService = getMatrixClientService();
-            if (matrixService.client) {
-              matrixService.client.retryImmediately();
-            }
+            getMatrixClientService().returned();
           } catch { /* matrix not ready yet */ }
 
           // 2. Process any room changes that accumulated during background
@@ -6951,11 +6960,11 @@ export const useChatStore = defineStore(NAMESPACE, () => {
    *  history is not continuous in Dexie (events dropped before
    *  roomsInitialized, holes). Other rooms are checked when opened
    *  (refreshOpenedRoom). Background, yielding between rooms. */
-  const scheduleContinuityChecks = async () => {
+  const scheduleContinuityChecks = async (roomIds: Iterable<string> = backfillWarmRoomIds()) => {
     const matrixService = getMatrixClientService();
     const toQueue: string[] = [];
     let i = 0;
-    for (const roomId of backfillWarmRoomIds()) {
+    for (const roomId of roomIds) {
       const matrixRoom = matrixService.getRoom(roomId) as { getMyMembership?: () => string } | null;
       if (matrixRoom?.getMyMembership?.() !== "join") continue;
       if (await checkHistoryContinuity(roomId)) toQueue.push(roomId);
@@ -9170,6 +9179,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     roomsInitialized,
     initialSyncStatus,
     firstSyncProgress,
+    addNewestChats,
     setFirstSyncProgress,
     retryFirstSync,
     isRoomListAuthoritativeEmpty,

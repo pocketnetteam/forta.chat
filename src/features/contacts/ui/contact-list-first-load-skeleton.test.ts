@@ -35,9 +35,9 @@ describe("ContactList first-load skeleton", () => {
     expect(template).toMatch(/key-field="_key"\s+class="min-h-0 flex-1"/);
   });
 
-  it("asks above the chats of an earlier start when the first sync needs the user", () => {
+  it("tells above the newest chats that the others are being loaded, and asks when the first sync needs the user", () => {
     expect(template).toMatch(
-      /<RoomListSkeleton\s+v-else-if="filteredRooms\.length > 0 && chatStore\.firstSyncProgress\?\.phase === 'failed'"/,
+      /<RoomListSkeleton\s+v-else-if="filteredRooms\.length > 0 && chatStore\.firstSyncProgress"\s+:first-load="true"\s+partial\s+:rows="0"/,
     );
   });
 

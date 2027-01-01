@@ -183,8 +183,9 @@ export class SimServer {
     return `${body.slice(0, -1)}${" ".repeat(Math.max(0, (this.o.bytes ?? 0) - body.length))}}`;
   }
 
-  readonly fetch: typeof fetch = async (resource, init) => {
-    const url = new URL(String(resource));
+  readonly fetch: typeof fetch = (resource, init) => this.answer(new URL(String(resource)), init);
+
+  protected async answer(url: URL, init?: RequestInit): Promise<Response> {
     const signal = init?.signal;
     const fault = this.faults.get(url.host);
     const isSync = url.pathname.endsWith("/sync");
@@ -203,7 +204,7 @@ export class SimServer {
     this.connections.add(c);
     signal?.addEventListener("abort", () => this.connections.delete(c), { once: true });
     return since ? this.nextAnswer(request, c, signal) : this.firstAnswer(request, c, signal, fault === "freezing");
-  };
+  }
 
   private other(url: URL): Response {
     if (url.pathname.endsWith("/login")) return json({ user_id: "@u:hs", access_token: "t", device_id: "D" });
@@ -307,15 +308,18 @@ export interface App {
   loadedAtS: () => number | null;
 }
 
-/** Opens the app: signs in and starts to sync. `handlers` are added to the log's own. */
+type Handlers = Parameters<MatrixClientService["setHandlers"]>[0];
+
+/** Opens the app: signs in and starts to sync. The handlers are added to the log's own. */
 export async function startApp(
   server: SimServer,
-  handlers: Parameters<MatrixClientService["setHandlers"]>[0] = {},
+  handlersOf: Handlers | ((service: MatrixClientService) => Handlers) = {},
 ): Promise<App> {
   vi.stubGlobal("fetch", server.fetch);
   vi.spyOn(axios, "get").mockImplementation(((url: string) => server.probe(url)) as typeof axios.get);
   const service = new MatrixClientService(PRIMARY);
   service.setCredentials({ username: "u", password: "p", address: "addr" } as never);
+  const handlers = typeof handlersOf === "function" ? handlersOf(service) : handlersOf;
   const log: string[] = [];
   const progress: FirstSyncProgress[] = [];
   let loadedAt: number | null = null;
@@ -329,6 +333,7 @@ export async function startApp(
     onFirstSyncProgress: (p) => {
       progress.push(p);
       if (p.phase !== "downloading") log.push(`${server.nowS()}s [${p.phase}]`);
+      handlers.onFirstSyncProgress?.(p);
     },
   });
   const init = service.init();

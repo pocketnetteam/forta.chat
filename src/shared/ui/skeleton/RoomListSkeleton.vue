@@ -7,11 +7,14 @@ const props = withDefaults(defineProps<{
   rows?: number;
   /** Step of the first sync, shown in place of the general hint. */
   progress?: { phase: "waiting" | "downloading" | "preparing" | "failed"; bytes: number; slow?: boolean } | null;
+  /** The newest chats are below it, only the others are missing. */
+  partial?: boolean;
 }>(), {
   firstLoad: false,
   slow: false,
   rows: 6,
   progress: null,
+  partial: false,
 });
 const emit = defineEmits<{ retry: [] }>();
 const { t } = useI18n();
@@ -19,6 +22,12 @@ const { isOnline } = useConnectivity();
 
 /** The device did not get through the first sync: nothing runs until the user decides. */
 const failed = computed(() => props.firstLoad && props.progress?.phase === "failed");
+
+const title = computed(() => t(
+  props.partial ? "contactList.loadingOtherChats"
+  : props.slow ? "contactList.loadingChatsSlow"
+  : "contactList.loadingChats",
+));
 
 const progressText = computed(() => {
   const mb = ((props.progress?.bytes ?? 0) / 1_000_000).toFixed(1);
@@ -49,7 +58,7 @@ const progressText = computed(() => {
     </div>
     <div v-else-if="props.firstLoad" class="flex flex-col items-center gap-2 px-4 pt-8 pb-4 text-center">
       <div class="contain-strict h-5 w-5 animate-spin rounded-full border-2 border-neutral-grad-2 border-t-primary" />
-      <p class="text-sm font-medium text-neutral-content">{{ props.slow ? t('contactList.loadingChatsSlow') : t('contactList.loadingChats') }}</p>
+      <p class="text-sm font-medium text-neutral-content">{{ title }}</p>
       <p class="text-xs text-neutral-content/60">{{ progressText ?? (props.slow ? t('contactList.loadingChatsSlowHint') : t('contactList.loadingChatsHint')) }}</p>
     </div>
 

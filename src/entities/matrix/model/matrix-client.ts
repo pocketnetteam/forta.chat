@@ -27,7 +27,8 @@ import {
 } from "./sync-store-worker";
 import { deleteIndexedDb, startSyncStoreWithReset } from "./sync-store-reset";
 import { attachSyncTransport, SyncTransport, type FirstSyncProgress } from "./sync-transport";
-import { sliceLargeSyncs } from "./sync-slices";
+import { sliceLargeSyncs, type BetweenSyncs } from "./sync-slices";
+import { startQuickStart, type QuickStart } from "./quick-start";
 import { createSendTimeoutFetch, queueMessagesPerRoom, retryRateLimitOnly, sendInFlightError, STALE_LOCAL_ECHO_MS } from "./send-transport";
 import {
   pickLiveMatrixHost,
@@ -73,6 +74,19 @@ const RELOGIN_REFRESH_TOKEN = "forta-password-relogin";
 // 20 s send deadline, even when the WebView ignores a socket abort.
 const RELOGIN_TIMEOUT_MS = 15_000;
 
+/** The room state the app needs, from every /sync. */
+const SYNC_STATE_TYPES = [
+  "m.room.name",
+  "m.room.avatar",
+  "m.room.canonical_alias",
+  "m.room.encryption",
+  "m.room.member",
+  "m.room.create",
+  "m.room.topic",
+  "m.room.history_visibility",
+  "m.room.tombstone",
+];
+
 /** `fromCache`: PREPARED replayed from the local SDK store, before any live /sync. */
 export type SyncCallback = (
   state: "PREPARED" | "SYNCING" | "ERROR" | "STOPPED" | "RECONNECTING",
@@ -100,6 +114,10 @@ export class MatrixClientService {
   private readonly starting = new Set<MatrixClient>();
   /** Clients whose list of chats is still being filled, see hasAllRooms(). */
   private readonly filling = new Set<MatrixClient>();
+  /** Gives a client chats that do not come with /sync. */
+  private readonly betweenSyncs = new WeakMap<MatrixClient, BetweenSyncs>();
+  /** The newest chats, until /sync has brought the account and caught up. */
+  private quickStart: QuickStart | null = null;
   private db: ChatStorageInstance | null = null;
   private sdk = sdk;
   store: Record<string, unknown> | null = null;
@@ -144,6 +162,7 @@ export class MatrixClientService {
   // Event callbacks
   private onSync: SyncCallback | null = null;
   private onFirstSyncProgress: ((progress: FirstSyncProgress) => void) | null = null;
+  private onNewestChats: ((roomIds: string[]) => void) | null = null;
   private readonly syncTransport = new SyncTransport((progress) => this.onFirstSyncProgress?.(progress));
   private onTimeline: TimelineCallback | null = null;
   private onOwnEcho: ((event: unknown, roomId: string) => void) | null = null;
@@ -171,6 +190,8 @@ export class MatrixClientService {
   setHandlers(handlers: {
     onSync?: SyncCallback;
     onFirstSyncProgress?: (progress: FirstSyncProgress) => void;
+    /** These chats can be used, the others are still being loaded. */
+    onNewestChats?: (roomIds: string[]) => void;
     onTimeline?: TimelineCallback;
     /** The server's copy of an event sent from here, if onTimeline does not get it. */
     onOwnEcho?: (event: unknown, roomId: string) => void;
@@ -190,6 +211,7 @@ export class MatrixClientService {
   }) {
     if (handlers.onSync) this.onSync = handlers.onSync;
     if (handlers.onFirstSyncProgress) this.onFirstSyncProgress = handlers.onFirstSyncProgress;
+    if (handlers.onNewestChats) this.onNewestChats = handlers.onNewestChats;
     if (handlers.onTimeline) this.onTimeline = handlers.onTimeline;
     if (handlers.onOwnEcho) this.onOwnEcho = handlers.onOwnEcho;
     if (handlers.onMembership) this.onMembership = handlers.onMembership;
@@ -544,17 +566,7 @@ export class MatrixClientService {
             // encryption keys even though they were published. Full member
             // state removes that race at the cost of a heavier initial /sync.
             lazy_load_members: false,
-            types: [
-              "m.room.name",
-              "m.room.avatar",
-              "m.room.canonical_alias",
-              "m.room.encryption",
-              "m.room.member",
-              "m.room.create",
-              "m.room.topic",
-              "m.room.history_visibility",
-              "m.room.tombstone",
-            ],
+            types: SYNC_STATE_TYPES,
           },
           ephemeral: {
             types: ["m.receipt", "m.typing"],
@@ -620,10 +632,10 @@ export class MatrixClientService {
     this.syncTransport.useFirstSyncStore(
       createFirstSyncStore(`${userData.user_id}|${syncFilter?.filterId ?? "none"}`), () => !accountOnDisk);
     if (userClient.http) attachSyncTransport(userClient.http, () => syncFilter?.filterId);
-    sliceLargeSyncs(userClient, (loading) => {
+    this.betweenSyncs.set(userClient, sliceLargeSyncs(userClient, (loading) => {
       if (loading) this.filling.add(userClient);
       else this.filling.delete(userClient);
-    });
+    }, (part) => (this.client === userClient ? this.quickStart?.merge(part) : null) ?? part));
     this.starting.add(userClient);
     try {
       await userClient.startClient({
@@ -706,6 +718,19 @@ export class MatrixClientService {
     return userClient;
   }
 
+  /** What happens in this room is news. While the account is being loaded, that
+   *  is so only for the chats that came ahead of it. */
+  private isRoomLive(roomOrMember: unknown): boolean {
+    return this.chatsReady || !!this.quickStart?.has((roomOrMember as { roomId?: string } | null)?.roomId ?? "");
+  }
+
+  /** The newest chats ahead of the first /sync, see quick-start.ts. */
+  showNewestChats(): void {
+    const between = this.client && this.betweenSyncs.get(this.client);
+    if (!this.client || !between || this.quickStart || this.chatsReady) return;
+    this.quickStart = startQuickStart(this.client, between, SYNC_STATE_TYPES, (roomIds) => this.onNewestChats?.(roomIds));
+  }
+
   private initEvents() {
     if (!this.client) return;
 
@@ -730,12 +755,12 @@ export class MatrixClientService {
     });
 
     this.client.on("RoomMember.membership", (event: unknown, member: unknown) => {
-      if (!this.chatsReady) return;
+      if (!this.isRoomLive(member)) return;
       this.onMembership?.(event, member);
     });
 
-    this.client.on("Room.timeline", (message: unknown, _room: unknown, toStartOfTimeline: unknown) => {
-      if (!this.chatsReady) return;
+    this.client.on("Room.timeline", (message: unknown, room: unknown, toStartOfTimeline: unknown) => {
+      if (!this.isRoomLive(room)) return;
       // Ignore events added to start of timeline (from pagination)
       if (toStartOfTimeline) return;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -775,9 +800,9 @@ export class MatrixClientService {
     // server's arrives, the SDK merges or drops it without "Room.timeline"; only
     // "event" still brings it, and with it the time at which the server got it.
     this.client.on("event" as string, (event: unknown) => {
-      if (!this.chatsReady) return;
       const raw = (event as { event?: { event_id?: string; room_id?: string; sender?: string; state_key?: string } }).event;
       if (!raw?.room_id || raw.sender !== userId || raw.state_key !== undefined) return;
+      if (!this.isRoomLive({ roomId: raw.room_id })) return;
       if (this.client.getRoom(raw.room_id)?.findEventById(raw.event_id) === event) return;
       this.onOwnEcho?.(event, raw.room_id);
     });
@@ -787,12 +812,12 @@ export class MatrixClientService {
     });
 
     this.client.on("Room.receipt", (event: unknown, room: unknown) => {
-      if (!this.chatsReady) return;
+      if (!this.isRoomLive(room)) return;
       this.onReceipt?.(event, room);
     });
 
     this.client.on("Room.redaction", (event: unknown, room: unknown) => {
-      if (!this.chatsReady) return;
+      if (!this.isRoomLive(room)) return;
       this.onRedaction?.(event, room);
     });
 
@@ -803,7 +828,7 @@ export class MatrixClientService {
     // half-loaded room list. The PREPARED full refresh covers all of those rooms, and
     // kick handling waits for roomsInitialized anyway.
     this.client.on("Room.myMembership", (room: unknown, membership: string, prevMembership: string | undefined) => {
-      if (!this.chatsReady) return;
+      if (!this.isRoomLive(room)) return;
       this.onMyMembership?.(room, membership, prevMembership);
     });
 
@@ -823,7 +848,7 @@ export class MatrixClientService {
 
     // Room account_data changes (e.g. clear-history markers from other devices)
     this.client.on("Room.accountData" as string, (event: unknown, room: unknown) => {
-      if (!this.chatsReady) return;
+      if (!this.isRoomLive(room)) return;
       this.onRoomAccountData?.(event, room);
     });
 
@@ -845,11 +870,15 @@ export class MatrixClientService {
       }
     });
 
-    this.client.on("sync", (state: string, _prev: string | null, data?: { error?: { message?: string }; fromCache?: boolean }) => {
+    this.client.on("sync", (state: string, _prev: string | null, data?: {
+      error?: { message?: string }; fromCache?: boolean; oldSyncToken?: string | null;
+    }) => {
       if (state === "PREPARED" || state === "SYNCING") {
         if (!this.chatsReady) {
           this.chatsReady = true;
         }
+        // Once for each answer: both states follow on the first one.
+        if ((state === "PREPARED" || data?.oldSyncToken) && this.quickStart?.synced()) this.quickStart = null;
         // Healthy sync — drop any pending backoff retry and reset its attempt
         // counter so the next error episode starts from the base delay again.
         this.clearErrorRetry();
@@ -959,6 +988,7 @@ export class MatrixClientService {
    *  new connection now instead of waiting for the dead one to time out. */
   networkSwitched(): void {
     this.syncTransport.networkSwitched();
+    this.quickStart?.retryNow();
     try {
       // Covers a sync that already failed and waits for its next reconnect try.
       this.client?.retryImmediately();
@@ -967,8 +997,18 @@ export class MatrixClientService {
     }
   }
 
+  /** Back in the app: requests it left behind may have died unnoticed. */
+  returned(): void {
+    this.quickStart?.retryNow();
+    this.client?.retryImmediately();
+  }
+
   private dropClient(client: MatrixClient): void {
-    if (this.client === client) this.client = null;
+    if (this.client === client) {
+      this.client = null;
+      this.quickStart?.stop();
+      this.quickStart = null;
+    }
     try { client.removeAllListeners(); } catch { /* ignore */ }
     // getClient() drops it again as soon as it has started.
     if (this.starting.has(client)) return;

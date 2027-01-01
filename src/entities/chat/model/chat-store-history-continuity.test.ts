@@ -148,6 +148,20 @@ afterEach(async () => {
 });
 
 describe("marking holes", () => {
+  it("a chat of an earlier start that comes ahead of the first sync gets what it missed", async () => {
+    store.initialSyncStatus = "loading";
+    await db.messages.bulkAdd([storedRow("$old", 100)]);
+    await db.rooms.update(ROOM, { lastMessageTimestamp: 100, lastMessagePreview: "body $old", lastMessageEventId: "$old" });
+    liveEvents = [text("$n1", 1_000), text("$n2", 1_100)];
+    liveBackToken = "t0";
+    pages = { t0: { chunk: [text("$g1", 500), text("$old", 100)], end: "t1" } };
+
+    store.addNewestChats([ROOM]);
+    await vi.waitFor(async () => expect(await storedIds()).toEqual(["$g1", "$n1", "$n2", "$old"]), { timeout: 4_000 });
+    await vi.waitFor(async () => expect((await room())?.gapToken).toBe(null));
+    expect((await room())?.lastMessagePreview).toBe("body $n2");
+  });
+
   it("Room.timelineReset marks the hole with the new live timeline's back token", async () => {
     await db.messages.bulkAdd([storedRow("$old", 100)]);
     liveEvents = [text("$n1", 1_000)];

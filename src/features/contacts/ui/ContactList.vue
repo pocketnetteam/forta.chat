@@ -819,11 +819,12 @@ const onRoomContextMenu = (e: MouseEvent, room: ChatRoom) => {
       class="shrink-0"
       @retry="chatStore.retryFirstSync()"
     />
-    <!-- The chats of an earlier start are shown, but nothing new arrives until
-         the user lets the first sync try again. -->
+    <!-- Only the newest chats are here, or those of an earlier start: the first
+         sync that brings the others is under way, or waits for the user. -->
     <RoomListSkeleton
-      v-else-if="filteredRooms.length > 0 && chatStore.firstSyncProgress?.phase === 'failed'"
+      v-else-if="filteredRooms.length > 0 && chatStore.firstSyncProgress"
       :first-load="true"
+      partial
       :rows="0"
       :progress="chatStore.firstSyncProgress"
       class="shrink-0"

@@ -124,6 +124,29 @@ describe("the chat list after the first sync of a big account", () => {
     expect(store.sortedRooms).toHaveLength(ROOMS);
   });
 
+  it("has the newest chats while the first sync runs, and the others after it", async () => {
+    signIn();
+    store.setFirstSyncProgress({ phase: "waiting", bytes: 0 });
+    const newest = async (count: number, ids: number[]) => {
+      sdkRooms = makeRooms(count);
+      store.addNewestChats(ids.map((i) => `!r${i}:s`));
+      await pass(200);
+      expect(store.sortedRooms).toHaveLength(count);
+    };
+    await newest(2, [0, 1]);
+    await newest(3, [2]);
+    expect(store.isRoomListLoading).toBe(false);
+    // A chat opened now is complete: no skeleton in it, its history may load.
+    expect(store.initialSyncStatus).toBe("degraded");
+    expect(store.firstSyncProgress?.phase).toBe("waiting");
+
+    await pass(200_000);
+    await firstSyncLands();
+    expect(store.sortedRooms).toHaveLength(ROOMS);
+    expect(store.initialSyncStatus).toBe("ready");
+    expect(store.firstSyncProgress).toBeNull();
+  });
+
   it("is there before the SDK goes on with the next answer, and is built once", async () => {
     const members = vi.spyOn(kit, "getRoomMembers");
     signIn();
@@ -140,7 +163,7 @@ describe("the chat list after the first sync of a big account", () => {
       ...makeRooms(1)[0], roomId: id, name: "Invitation", selfMembership: "invite",
       currentState: { getStateEvents: () => [], getMember: () => ({ event: { origin_server_ts: date } }) },
     });
-    const stored = (id: string, date: number) => ({ id, name: "Invitation", membership: "invite", members: [], unreadCount: 0, updatedAt: date, lastMessageTimestamp: date });
+    const stored = (id: string, date: number) => ({ id, name: "Invitation", membership: "invite", members: [ME], unreadCount: 0, updatedAt: date, lastMessageTimestamp: date });
     const bulkSyncRooms = vi.fn(async (_rows: Array<{ id: string; lastMessageTimestamp?: number }>) => {});
     sdkRooms = [invitation("!old:s", 1_000), invitation("!ahead:s", 1_000), invitation("!again:s", 3_000), invitation("!new:s", 2_000)] as never;
     signIn();

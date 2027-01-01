@@ -97,6 +97,8 @@ export function roomSyncChanges(prev: LocalRoom, update: RoomSyncUpdate): string
   check("name", update.name !== undefined && update.name !== prev.name);
   check("avatar", update.avatar !== undefined && update.avatar !== prev.avatar);
   check("membership", update.membership !== undefined && update.membership !== prev.membership);
+  // A large group comes with a few of its members first, see quick-start.ts.
+  check("members", (update.members?.length ?? 0) > prev.members.length);
   check("topic", update.topic !== undefined && update.topic !== (prev.topic ?? ""));
   check("visibility", update.historyVisibility !== undefined && update.historyVisibility !== (prev.historyVisibility ?? null));
   check("date", syncedMessageTimestamp(prev, update) !== (prev.lastMessageTimestamp ?? 0)

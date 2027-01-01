@@ -17,6 +17,7 @@ export const en = {
 
   // ── Contact list ──
   "contactList.loadingChats": "Loading your chats and contacts",
+  "contactList.loadingOtherChats": "You can already use these chats, the others are loading",
   "contactList.loadingChatsHint": "This may take a moment on the first launch",
   "contactList.loadingChatsSlow": "Loading is taking longer than usual…",
   "contactList.loadingChatsSlowHint": "Still syncing with the server",
