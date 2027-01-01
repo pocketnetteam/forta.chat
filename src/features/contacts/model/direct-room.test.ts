@@ -30,6 +30,7 @@ const server = {
 
 const matrix = {
   hasAllRooms: vi.fn(() => true),
+  isChatsReady: vi.fn(() => true),
   getUserId: vi.fn<() => string | null>(() => matrixId(ME)),
   getRooms: () => [...server.rooms.values()].filter((r) => !server.unknown.has(r.id)).map((r) => ({
     roomId: r.id, name: r.name, selfMembership: r.members.get(matrixId(ME)) ?? "leave",
@@ -165,6 +166,13 @@ describe("waitForDirectRooms, while the SDK still gets its chats", () => {
     const rooms = waitForDirectRooms(ANNA);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(await rooms).toEqual([]);
+    await expect(createDirectRoom(ANNA, { canRejoin: false })).rejects.toThrow("not all chats");
+    expect(matrix.createRoom).not.toHaveBeenCalled();
+  });
+
+  it("frees no alias before the first answer of /sync is here", async () => {
+    matrix.hasAllRooms.mockReturnValue(true);
+    matrix.isChatsReady.mockReturnValueOnce(false);
     await expect(createDirectRoom(ANNA, { canRejoin: false })).rejects.toThrow("not all chats");
     expect(matrix.createRoom).not.toHaveBeenCalled();
   });

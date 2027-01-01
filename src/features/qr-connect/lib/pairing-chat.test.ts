@@ -40,6 +40,7 @@ const LIVE_EVENTS = 4;
 const matrix = {
   isReady: () => true,
   hasAllRooms: () => true,
+  isChatsReady: () => true,
   getUserId: () => id(ME),
   isMe: (userId: string) => userId === id(ME),
   matrixId: (localpart: string) => `@${localpart}:matrix.pocketnet.app`,

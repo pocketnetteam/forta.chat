@@ -226,7 +226,7 @@ export async function createDirectRoom(address: string, { canRejoin = true } = {
   if (!pair) return null;
   const matrix = getMatrixClientService();
   // Freeing the alias of a chat that is only not loaded yet would lose it.
-  if (!canRejoin && !matrix.hasAllRooms()) throw new Error("not all chats are known yet");
+  if (!canRejoin && !(matrix.isChatsReady() && matrix.hasAllRooms())) throw new Error("not all chats are known yet");
   for (let version = 1; version <= MAX_ALIAS_VERSIONS; version++) {
     const alias = pair.alias(version);
     if (!alias) return null;
