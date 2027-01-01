@@ -189,3 +189,46 @@ describe("sliceLargeSyncs with the real SDK", () => {
     expect(client.getRooms().length).toBeLessThan(JOINED + INVITED);
   });
 });
+
+describe("chats that do not come with /sync", () => {
+  type Api = { processSyncResponse(state: object, data: ISyncResponse): Promise<void>; catchingUp?: boolean };
+  const answer = (...ids: string[]) =>
+    ({ next_batch: "s1", to_device: { events: [{}] }, rooms: { join: Object.fromEntries(ids.map((id) => [id, {}])) } }) as unknown as ISyncResponse;
+
+  it("are given between two parts of an answer, and change nothing of what the SDK knows of /sync", async () => {
+    const given: string[][] = [];
+    let isBusy = false;
+    const api: Api = {
+      async processSyncResponse(_state, data) {
+        expect(isBusy).toBe(false);
+        isBusy = true;
+        await new Promise((resolve) => { setTimeout(resolve, 1); });
+        given.push(idsOf(data));
+        // As the SDK does: an answer with to-device messages is not the last one.
+        api.catchingUp = !!data.to_device;
+        isBusy = false;
+      },
+    };
+    const client = {} as sdk.MatrixClient;
+    const asked: string[][] = [];
+    const between = sliceLargeSyncs(client, () => {}, (part) => {
+      // Decided when the part before it is done.
+      asked.push([...given.flat()]);
+      return part;
+    });
+    await between(async () => { throw new Error("no client has been started"); });
+    (client as unknown as { syncApi: Api }).syncApi = api;
+
+    const ids = Array.from({ length: ROOMS_PER_SLICE + 1 }, (_, i) => `!r${i}:hs`);
+    const whole = api.processSyncResponse({ nextSyncToken: "s1" }, answer(...ids));
+    const failing = between(async () => { throw new Error("gone"); });
+    const quick = between((process) => process({}, { rooms: { join: { "!quick:hs": {} } } } as unknown as ISyncResponse));
+    await expect(failing).rejects.toThrow("gone");
+    await Promise.all([whole, quick]);
+    expect(given).toEqual([ids.slice(0, ROOMS_PER_SLICE), ["!quick:hs"], ids.slice(ROOMS_PER_SLICE)]);
+    expect(asked).toEqual([[], [...ids.slice(0, ROOMS_PER_SLICE), "!quick:hs"]]);
+    await between((process) => process({}, { rooms: {} } as unknown as ISyncResponse));
+    expect(given).toHaveLength(4);
+    expect(api.catchingUp).toBe(true);
+  });
+});

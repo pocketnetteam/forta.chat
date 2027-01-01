@@ -33,6 +33,10 @@ interface SyncApi {
   catchingUp?: boolean;
 }
 
+/** Gives the SDK chats that do not come with /sync, when it is done with the part
+ *  of an answer it is working on. `work` gets the SDK's own function for it. */
+export type BetweenSyncs = (work: (process: SyncApi["processSyncResponse"]) => Promise<void>) => Promise<void>;
+
 function newestTs(room: RoomData): number {
   const events = (room.timeline ?? room.invite_state ?? room.knock_state)?.events;
   return events?.[events.length - 1]?.origin_server_ts ?? 0;
@@ -65,15 +69,31 @@ export function sliceSyncResponse(data: ISyncResponse): ISyncResponse[] {
  * @param onWholeAccount - true while an answer with the whole account (the saved
  *   copy or a first /sync) is being worked through: the SDK's list of chats is
  *   not complete then.
+ * @param beforePart - what the SDK gets of each part, decided when it is the next
+ *   one.
  */
-export function sliceLargeSyncs(client: MatrixClient, onWholeAccount: (loading: boolean) => void): void {
+export function sliceLargeSyncs(
+  client: MatrixClient,
+  onWholeAccount: (loading: boolean) => void,
+  beforePart: (part: ISyncResponse) => ISyncResponse = (part) => part,
+): BetweenSyncs {
   let current: SyncApi | undefined;
+  let process: SyncApi["processSyncResponse"] | undefined;
+  let last: Promise<unknown> = Promise.resolve();
+  /** One after another: two at a time could mix up the messages of a chat. */
+  const inTurn = (work: () => Promise<void>): Promise<void> => {
+    const turn = last.then(work);
+    last = turn.catch(() => { /* the caller has it */ });
+    return turn;
+  };
 
   const slice = (api: SyncApi) => {
     const whole = api.processSyncResponse.bind(api);
+    process = whole;
     api.processSyncResponse = async (state, data) => {
+      const give = (part: ISyncResponse) => inTurn(() => whole(state, beforePart(part)));
       const slices = sliceSyncResponse(data);
-      if (slices.length === 1) return whole(state, data);
+      if (slices.length === 1) return give(data);
       if (!state.oldSyncToken) onWholeAccount(true);
       try {
         let turn = performance.now();
@@ -89,7 +109,7 @@ export function sliceLargeSyncs(client: MatrixClient, onWholeAccount: (loading: 
             if (current !== api) return;
             turn = performance.now();
           }
-          await whole(state, part);
+          await give(part);
           // Only the first part has the to-device messages this depends on.
           if (i === 0) catchingUp = api.catchingUp;
         }
@@ -108,5 +128,13 @@ export function sliceLargeSyncs(client: MatrixClient, onWholeAccount: (loading: 
       current = api;
       if (typeof api?.processSyncResponse === "function") slice(api);
     },
+  });
+  return (work) => inTurn(async () => {
+    const api = current;
+    if (!api || !process) return;
+    const { catchingUp } = api;
+    await work(process);
+    // Says what the last answer of /sync had.
+    api.catchingUp = catchingUp;
   });
 }
