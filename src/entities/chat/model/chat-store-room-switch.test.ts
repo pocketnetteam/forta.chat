@@ -60,6 +60,7 @@ vi.mock("@/entities/matrix", () => ({
     getRoom: vi.fn(() => mockMatrixRoom),
     isReady: vi.fn(() => true),
     getUserId: vi.fn(() => "@mock:s"),
+    getSyncState: vi.fn(() => "SYNCING"),
     getRooms: vi.fn(() => []),
     getRoomAccountData: vi.fn(() => null),
     getIgnoredMatrixUserIds: vi.fn(() => [] as string[]),
@@ -122,6 +123,7 @@ function makeKit(opts: {
 } = {}) {
   return {
     rooms: {
+      setUnreadCount: vi.fn(async () => {}),
       getAllRooms: vi.fn(async () => [makeLocalRoom("!a:s"), makeLocalRoom("!b:s")]),
       observeRoomChanges: vi.fn(() => () => {}),
       bulkSyncRooms: vi.fn(async () => {}),

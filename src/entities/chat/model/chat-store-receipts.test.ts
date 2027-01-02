@@ -4,6 +4,7 @@ import { setActivePinia } from "pinia";
 import { createTestingPinia } from "@pinia/testing";
 import { useChatStore } from "./chat-store";
 import { makeRoom, makeMsg } from "@/test-utils";
+import { setAppLocked } from "@/shared/lib/app-lock";
 
 // ── Mocks ─────────────────────────────────────────────────────────
 vi.mock("@/shared/lib/cache/chat-cache", () => ({
@@ -23,12 +24,17 @@ vi.mock("@/shared/lib/platform", () => ({
   currentPlatform: "web" as const,
 }));
 
+// On a phone the store imports it lazily: the real one can arrive after the test
+// environment is gone.
+vi.mock("@capacitor/app", () => ({ App: { addListener: vi.fn() } }));
+
 const mockSendReadReceipt = vi.fn(async () => true);
 
 vi.mock("@/entities/matrix", () => ({
   getMatrixClientService: vi.fn(() => ({
     isReady: () => true,
     getUserId: () => "@mock:s",
+    getSyncState: () => "SYNCING",
     getRoom: vi.fn((roomId: string) => ({
       roomId,
       getLiveTimeline: () => ({
@@ -172,6 +178,15 @@ describe("receipt throttling", () => {
     await flushCoalescing();
 
     expect(mockSendReadReceipt).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads nothing behind the PIN lock, although the chat is open there", async () => {
+    setAppLocked(true);
+    await store.advanceInboundWatermark("!r1:s", 3000);
+    await flushCoalescing();
+    setAppLocked(false);
+    await flushCoalescing();
+    expect(mockSendReadReceipt).not.toHaveBeenCalled();
   });
 
   it("sends receipt on native even when document.visibilityState is hidden", async () => {

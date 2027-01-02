@@ -41,8 +41,8 @@ export {
   localMessageTimelineId,
   sortLocalMessagesTimelineAsc,
 } from "./timeline-sort";
-export { RoomRepository, needsSystemPreviewRepair } from "./room-repository";
-export type { RoomChange } from "./room-repository";
+export { RoomRepository, roomSyncChanges } from "./room-repository";
+export type { RoomChange, RoomSyncUpdate } from "./room-repository";
 export { ChannelRepository } from "./channel-repository";
 export { UserRepository } from "./user-repository";
 export { SyncEngine } from "./sync-engine";
@@ -70,7 +70,7 @@ export type { BufferedWrite, WriteBufferOptions } from "./write-buffer";
 // ---------------------------------------------------------------------------
 
 import { logCatch } from "@/shared/lib/log-catch";
-import { ChatDatabase } from "./schema";
+import { ChatDatabase, type LocalRoom } from "./schema";
 import { MessageRepository } from "./message-repository";
 import { RoomRepository } from "./room-repository";
 import { ChannelRepository } from "./channel-repository";
@@ -83,6 +83,7 @@ import { EventWriter } from "./event-writer";
 import { DecryptionWorker } from "./decryption-worker";
 import { ListenedRepository } from "./listened-repository";
 import { SearchCacheRepository } from "./search-cache-repository";
+import { repairChatList } from "./repair-chat-list";
 import { whenChatsInteractive } from "@/shared/lib/boot-signals";
 import type { PcryptoRoomInstance } from "@/entities/matrix/model/matrix-crypto";
 
@@ -105,6 +106,9 @@ export interface ChatDbKit {
   searchCache: SearchCacheRepository;
   /** Debounced retry for a room — wire to key-arrival callbacks */
   retryRoomDecryption?: (roomId: string) => void;
+  /** Entries of the chat list that an older build, or a kill, left behind the
+   *  state of their messages. Takes the rooms the list has just read. */
+  repairChatList?: (rooms: LocalRoom[]) => Promise<void>;
   /**
    * Run the deferred recovery table scans (stranded ops, stuck media,
    * stuck encrypted messages, cross-device heal, GC). Idempotent — fires
@@ -170,6 +174,7 @@ export function initChatDb(
   const searchCache = new SearchCacheRepository(db);
   const syncEngine = new SyncEngine(db, messages, rooms, getSendRoomCrypto, onChange);
   const eventWriter = new EventWriter(db, messages, rooms, users, onChange, fetchPreviewFn);
+  syncEngine.onExpired = (clientId) => eventWriter.deleteUnsentMessage(clientId, true);
   const decryptionWorker = new DecryptionWorker(db, async (roomId: string) => {
     const crypto = await getRoomCrypto(roomId);
     if (!crypto) return undefined;
@@ -177,22 +182,27 @@ export function initChatDb(
       decryptEvent: (raw: unknown) => crypto.decryptEvent(raw as Record<string, unknown>),
       getKeysLoadState: () => crypto.getKeysLoadState?.() ?? "idle",
     };
-  }, rooms, fetchRawEventFromServer, preloadKeysFn);
+  }, rooms, fetchRawEventFromServer, preloadKeysFn, userId);
 
   // --- Event-driven decryption retry triggers ---
-  const debouncedRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  // Every start reports the keys of hundreds of rooms within seconds. They are
+  // retried together: four transactions for each room held up the messages of
+  // the chat being opened.
+  const roomsToRetry = new Set<string>();
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
   const retryRoomDebounced = (roomId: string) => {
-    const existing = debouncedRetryTimers.get(roomId);
-    if (existing) clearTimeout(existing);
-    debouncedRetryTimers.set(roomId, setTimeout(() => {
-      debouncedRetryTimers.delete(roomId);
-      // Recover ONLY the room's newest persisted "[encrypted]" message (queue
+    roomsToRetry.add(roomId);
+    retryTimer ??= setTimeout(() => {
+      retryTimer = undefined;
+      const roomIds = [...roomsToRetry];
+      roomsToRetry.clear();
+      // Recover ONLY a room's newest persisted "[encrypted]" message (queue
       // may have drifted/died, e.g. after the 502 key-outage) so the sidebar
       // preview refreshes on key arrival — the rest of the history decrypts
       // lazily as bubbles scroll into view. Also retry any live queue jobs.
-      decryptionWorker.recoverLatestStuckMessages(roomId).catch(logCatch("[local-db] Stuck message recovery on key arrival"));
-      decryptionWorker.retryForRoom(roomId);
-    }, 500));
+      decryptionWorker.recoverLatestStuckMessages(roomIds).catch(logCatch("[local-db] Stuck message recovery on key arrival"));
+      decryptionWorker.retryForRooms(roomIds).catch(logCatch("[local-db] Decryption retry on key arrival"));
+    }, 500);
   };
 
   // Trigger: online transition — retry all waiting jobs
@@ -204,8 +214,7 @@ export function initChatDb(
   const disposeRetryTriggers = () => {
     disposed = true;
     window.removeEventListener("online", onOnline);
-    for (const timer of debouncedRetryTimers.values()) clearTimeout(timer);
-    debouncedRetryTimers.clear();
+    clearTimeout(retryTimer);
     decryptionWorker.dispose();
     // Stop SyncEngine's 30s watchdog interval — without this, every user
     // switch / logout leaves the previous SyncEngine's watchdog ticking
@@ -297,7 +306,7 @@ export function initChatDb(
     setTimeout(runDeferredRecovery, DEFERRED_RECOVERY_SETTLE_MS);
   });
 
-  currentKit = { db, messages, rooms, channels, users, callProviders, aiChats, aiMessages, syncEngine, eventWriter, decryptionWorker, listened, searchCache, retryRoomDecryption: retryRoomDebounced, runDeferredRecovery, dispose: disposeRetryTriggers };
+  currentKit = { db, messages, rooms, channels, users, callProviders, aiChats, aiMessages, syncEngine, eventWriter, decryptionWorker, listened, searchCache, retryRoomDecryption: retryRoomDebounced, repairChatList: (stored) => repairChatList(db, stored, userId), runDeferredRecovery, dispose: disposeRetryTriggers };
   currentUserId = userId;
 
   return currentKit;
@@ -343,6 +352,12 @@ export function getChatDb(): ChatDbKit {
  */
 export function isChatDbReady(): boolean {
   return currentKit !== null;
+}
+
+/** Address of the account whose DB is open now. It can differ from the signed-in
+ *  one for a moment while the account changes. */
+export function chatDbAccount(): string | null {
+  return currentKit && currentUserId;
 }
 
 /**

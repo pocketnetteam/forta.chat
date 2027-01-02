@@ -1,12 +1,13 @@
 import { getMatrixClientService } from "@/entities/matrix";
-import type { MatrixKit } from "@/entities/matrix";
+import type { FirstSyncProgress, MatrixKit } from "@/entities/matrix";
 import type { Pcrypto, PcryptoRoomInstance } from "@/entities/matrix/model/matrix-crypto";
 import { DEFAULT_WATCHDOG_CONFIG } from "@/entities/matrix/model/sync-failover";
 import { ensureRoomMembers, type LazyMembersRoom } from "@/entities/matrix/model/ensure-room-members";
 import { getmatrixid, hexEncode, hexDecode } from "@/shared/lib/matrix/functions";
 import { matrixIdToAddress, messageTypeFromMime, parseFileInfo, cleanMatrixIds, looksLikeProperName, isVideoNoteInfo, isVoiceAudioMessage } from "../lib/chat-helpers";
-import { buildLastMessage, lastMessageFromMessage, resolveLastMessagePreview } from "../lib/last-message-builder";
+import { buildLastMessage, lastMessageFromMessage, lastMessageStatus, resolveLastMessagePreview } from "../lib/last-message-builder";
 import { parseEditBody } from "../lib/parse-edit";
+import { buildPairingLine, previewOfDecrypted } from "../lib/pairing-line";
 import { countUnreadRoomsForTab } from "../lib/room-visibility";
 import {
   mutedRoomIdsFromPushRules,
@@ -28,8 +29,11 @@ import { indexCallEvents, isMissedCallHangup, type CallEventIndex } from "../lib
 import {
   classifyTimelineEvent,
   describeTimeline,
+  FIRST_SCREEN_ROWS,
   isTimelineStoredInDexie,
+  newestFirst,
   pageEventIds,
+  readableBeforeSync,
   selectEventIdsToParse,
 } from "../lib/timeline-parse-plan";
 import { collectTimelineReactions } from "../lib/timeline-reactions";
@@ -39,8 +43,7 @@ import { unreadPeerHangupCount, unreadCountWithoutHangups, hasCallEvent } from "
 import { createHangupGapCounter } from "./hangup-gap-counter";
 import { callHangupRuleSince } from "@/shared/lib/push/call-hangup-push-rule";
 import { callSelectAnswerRuleSince } from "@/shared/lib/push/call-select-answer-push-rule";
-import { buildExternalShareForward } from "../lib/external-share-forward";
-import type { ExternalShareData } from "@/shared/lib/share-target";
+import { createForwardDrafts } from "./forward-drafts";
 import {
   readJoinRule,
   getMyPowerLevel,
@@ -53,26 +56,32 @@ import { useAuthStore } from "@/entities/auth/model/stores";
 import { useUserStore } from "@/entities/user/model";
 import { defineStore } from "pinia";
 import { computed, reactive, ref, shallowRef, toRaw, triggerRef, watch } from "vue";
+import { beginOpenTrace, openSpan } from "@/shared/lib/open-trace";
 import { perfMark, perfMeasure, perfCount } from "@/shared/lib/perf-markers";
 import { signalChatsInteractive } from "@/shared/lib/boot-signals";
 import { yieldToMain, yieldEveryN } from "@/shared/lib/yield-to-main";
+import { openChatFirst } from "@/shared/lib/open-chat-first";
+import { afterMessages, loadMessagesFirst } from "@/shared/lib/network/open-chat-line";
 import { runInBatches } from "@/shared/lib/run-in-batches";
-import { isCryptoWorkerSupported } from "@/shared/lib/crypto-worker/bridge";
+import { focusCryptoRoom, isCryptoWorkerSupported, pendingCryptoRequests } from "@/shared/lib/crypto-worker/bridge";
 import { createPatchScheduler } from "@/shared/lib/patch-scheduler";
 import { createBurstCoalescer } from "@/shared/lib/burst-coalescer";
 import { isNative } from "@/shared/lib/platform";
+import { isAppLocked } from "@/shared/lib/app-lock";
+import { isOutOfSight, mayOpenChat, onlyHiddenChats, withoutHiddenChats } from "@/shared/lib/hidden-chats";
+import { chatPrivacy } from "@/shared/lib/notifications/chat-privacy";
 import { notifyNewMessage } from "@/shared/lib/notifications/web-notifier";
 import { buildMessageNotificationContent } from "@/shared/lib/notifications/message-notification-content";
 import { tRaw } from "@/shared/lib/i18n";
 import { parseCallLinkBody, callLinkPreview } from "@/shared/lib/call-link";
 
 
-import type { ChatDbKit, ParsedMessage, LocalRoom } from "@/shared/lib/local-db";
-import type { RoomChange } from "@/shared/lib/local-db";
-import { ChatDatabase, useLiveQuery, localToMessage, localToMessages, deriveOutboundStatus, readUserAliases, needsSystemPreviewRepair } from "@/shared/lib/local-db";
+import type { ChatDbKit, ParsedMessage, LocalMessage, LocalRoom } from "@/shared/lib/local-db";
+import type { RoomChange, RoomSyncUpdate } from "@/shared/lib/local-db";
+import { ChatDatabase, RoomRepository, useLiveQuery, localToMessage, localToMessages, deriveOutboundStatus, readUserAliases, roomSyncChanges } from "@/shared/lib/local-db";
 import { logCatch } from "@/shared/lib/log-catch";
-import type { ChatRoom, FileInfo, ForwardingMessage, LinkPreview, Message, PeerKeysStatus, PollInfo, ReplyTo, TransferInfo } from "./types";
-import { MessageStatus, MessageType, POST_SHARE_ROOM_ID } from "./types";
+import type { ChatRoom, FileInfo, LinkPreview, Message, PeerKeysStatus, PollInfo, ReplyTo, TransferInfo } from "./types";
+import { MessageStatus, MessageType } from "./types";
 import { resolveCachedRoomsAddress } from "./cached-rooms-address";
 
 /** How long boot waits for the SDK's own push rules before fetching them. */
@@ -178,6 +187,19 @@ function readCallRuleSinces(myUserId: string): CallRuleSinces | null {
   }
 }
 
+/** Is the newest event the SDK has read by us? Counts a receipt that was just
+ *  sent and that no answer of the server confirms yet. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function isReadToTheEnd(room: any, myUserId: string): boolean {
+  try {
+    const events = room.getLiveTimeline?.()?.getEvents?.() ?? [];
+    const newestId = events[events.length - 1]?.getId?.();
+    return !!newestId && room.hasUserReadEvent?.(myUserId, newestId) === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The room's unread count for the chat list: the server's count without the call
  * hangups a peer sent, which the server counts once the account has the hangup push
@@ -191,6 +213,9 @@ function roomUnreadCount(
   callRules: CallRuleSinces | null = readCallRuleSinces(myUserId),
 ): number {
   const total = (room.getUnreadNotificationCount?.("total") as number) ?? 0;
+  // The SDK keeps the server's count until the next answer: a chat read in the
+  // first seconds after a start got its badge back when the list was built.
+  if (total > 0 && isReadToTheEnd(room, myUserId)) return 0;
   if (!callRules) return total;
   try {
     const { hangupSince, selectAnswerSince } = callRules;
@@ -596,20 +621,6 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   const messages = shallowRef<Record<string, Message[]>>({});
   const typing = ref<Record<string, string[]>>({});
   const replyingTo = ref<ReplyTo | null>(null);
-  const forwardingMessage = ref<ForwardingMessage | null>(null);
-  /** True only when initForward is called (context menu) — NOT on draft restore */
-  const forwardPickerRequested = ref(false);
-  const forwardDrafts = new Map<string, ForwardingMessage>();
-  // Bulk forward (additive, sits alongside singular `forwardingMessage`).
-  // Mirrors the singular draft-flow (save per-target, restore on room-switch,
-  // preview bar + composer, send on tap) — NOT immediate dispatch. That matches
-  // the Telegram/Element UX where the user lands in the target room first and
-  // optionally types a caption before shipping the batch.
-  const forwardingMessages = ref<Message[]>([]);
-  const bulkForwardDrafts = new Map<string, Message[]>();
-  // Per-session toggle: if false, forwarded messages are shipped without
-  // the `forwarded_from` attribution (Telegram "hide sender" option).
-  const bulkForwardWithSenderInfo = ref(true);
   const isDetachedFromLatest = ref(false);
   /** Bumped by setActiveRoom whenever the active room changes (leaving and
    *  re-entering the same room included). History work started for the
@@ -645,10 +656,32 @@ export const useChatStore = defineStore(NAMESPACE, () => {
    * Prevents post-registration infinite skeleton when SYNCING never arrives.
    */
   const PREPARED_EMPTY_GRACE_MS = 3000;
+  /** How far the first /sync of this login is; null once the list is built. */
+  const firstSyncProgress = ref<FirstSyncProgress | null>(null);
+  const setFirstSyncProgress = (progress: FirstSyncProgress) => {
+    // A later one (another server, nothing stored) runs behind a list that is
+    // already there: it only shows when it needs the user.
+    firstSyncProgress.value = initialSyncStatus.value !== "ready" || progress.phase === "failed" ? progress : null;
+  };
+  /** These chats came ahead of the first sync (quick-start.ts): the app can be
+   *  used from now on, and the first sync completes the list. */
+  const addNewestChats = (roomIds: string[]) => {
+    if (initialSyncStatus.value === "loading") initialSyncStatus.value = "degraded";
+    for (const id of roomIds) changedRoomIds.add(id);
+    refreshRooms();
+    // Their messages, once the list is there: a chat stored by an earlier start
+    // gets its preview from them, and may have a hole before them.
+    postSyncTimers.push(setTimeout(() => { void scheduleContinuityChecks(roomIds); }, 1_000));
+  };
+  /** The user's answer to the phase "failed". */
+  const retryFirstSync = () => getMatrixClientService().retryFirstSync();
   let initialSyncTimer: ReturnType<typeof setTimeout> | null = null;
   let preparedEmptyTimer: ReturnType<typeof setTimeout> | null = null;
   /** True once the PREPARED empty-list grace timer has fired. */
   const roomListEmptyAccepted = ref(false);
+  /** The rooms of a sync are being turned into the list, tens of seconds on a
+   *  big account: until then an empty list means nothing. */
+  const roomListBuilding = ref(false);
 
   const clearInitialSyncTimer = () => {
     if (initialSyncTimer) {
@@ -1060,103 +1093,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     selectedMessageIds.value = new Set();
   };
 
-  const initForward = (message: Message) => {
-    forwardPickerRequested.value = true;
-    forwardingMessage.value = {
-      id: message.id,
-      roomId: message.roomId,
-      senderId: message.forwardedFrom?.senderId ?? message.senderId,
-      senderName: message.forwardedFrom?.senderName
-        ?? getDisplayName(message.forwardedFrom?.senderId ?? message.senderId),
-      content: message.content,
-      type: message.type,
-      fileInfo: message.fileInfo,
-      forwardedFrom: message.forwardedFrom,
-      withSenderInfo: true,
-      sourceTimestamp: message.timestamp,
-      pollInfo: message.pollInfo,
-      transferInfo: message.transferInfo,
-      callLinkInfo: message.callLinkInfo,
-    };
-  };
-
-  /** Initialize forwarding from an external share (system Share Sheet).
-   *  Creates a synthetic ForwardingMessage and opens the ForwardPicker. */
-  const initExternalShare = (data: ExternalShareData) => {
-    forwardPickerRequested.value = true;
-    forwardingMessage.value = buildExternalShareForward(data);
-  };
-
-  /** Initialize forwarding a channel post link. Opens ForwardPicker. */
-  const initPostForward = (postLink: string, channelName?: string) => {
-    forwardPickerRequested.value = true;
-    forwardingMessage.value = {
-      id: `__post_share_${Date.now()}`,
-      roomId: POST_SHARE_ROOM_ID,
-      senderId: "",
-      senderName: channelName,
-      content: postLink,
-      type: MessageType.text,
-      withSenderInfo: false,
-    };
-  };
-
-  const cancelForward = () => {
-    // Also remove from drafts so it doesn't resurrect on room switch
-    const roomId = activeRoomId.value;
-    if (roomId) forwardDrafts.delete(roomId);
-    forwardingMessage.value = null;
-    // Clear bulk selection too — a single "cancel" should close both modes.
-    forwardingMessages.value = [];
-  };
-
-  /** Start a bulk-forward session with the currently selected messages.
-   *  Does NOT replace the singular flow — legacy single-message forward
-   *  (context menu → ForwardPicker draft → target room input) keeps working. */
-  const initBulkForward = (msgs: Message[]) => {
-    if (msgs.length === 0) return;
-    forwardingMessages.value = [...msgs];
-    forwardPickerRequested.value = true;
-  };
-
-  /** Persist the current bulk selection to drafts keyed by target room so it
-   *  survives the room-switch watcher (same trick the singular flow uses). */
-  const saveBulkForwardDraft = (targetRoomId: string) => {
-    if (forwardingMessages.value.length > 0) {
-      bulkForwardDrafts.set(targetRoomId, [...forwardingMessages.value]);
-    } else {
-      bulkForwardDrafts.delete(targetRoomId);
-    }
-  };
-
-  const restoreBulkForwardDraft = (roomId: string) => {
-    const draft = bulkForwardDrafts.get(roomId);
-    forwardingMessages.value = draft ? [...draft] : [];
-  };
-
-  /** Clear the bulk forward — both the in-flight array and any saved draft
-   *  for the given (or active) room. Use after Send or when user cancels. */
-  const cancelBulkForward = (roomId?: string) => {
-    const key = roomId ?? activeRoomId.value;
-    if (key) bulkForwardDrafts.delete(key);
-    forwardingMessages.value = [];
-    bulkForwardWithSenderInfo.value = true; // reset to default for next session
-  };
-
-  /** Save current forward to drafts for the given room (called on room switch) */
-  const saveForwardDraft = (roomId: string) => {
-    if (forwardingMessage.value) {
-      forwardDrafts.set(roomId, { ...forwardingMessage.value });
-    } else {
-      forwardDrafts.delete(roomId);
-    }
-  };
-
-  /** Restore forward draft for the given room (called on room switch) */
-  const restoreForwardDraft = (roomId: string) => {
-    const draft = forwardDrafts.get(roomId);
-    forwardingMessage.value = draft ? { ...draft } : null;
-  };
+  const { clearForwards, ...forwards } = createForwardDrafts((address) => getDisplayName(address));
 
   // Server-synced pinned messages (m.room.pinned_events state event)
   const pinnedMessages = ref<Message[]>([]);
@@ -1430,7 +1367,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     perfCount(`unreadCount:${source}`);
 
     if (chatDbKitRef.value) {
-      chatDbKitRef.value.db.rooms.update(roomId, { unreadCount: safeCount })
+      chatDbKitRef.value.rooms.setUnreadCount(roomId, safeCount)
         .catch((e: unknown) => console.warn(`[chat-store] _setUnreadCount(${source}) Dexie write failed:`, e));
     }
   };
@@ -1751,8 +1688,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     preview: string | null | undefined;
     senderId: string;
     eventId: string;
-    localStatus: string | null | undefined;
-    readOutboundTs: number;
+    status: MessageStatus;
     lastMsgDecryptionStatus: string | undefined;
     callPreview: string;
     reaction: string;
@@ -1793,8 +1729,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     const decryptedPreview = cachedPreviewFor(lr.id, lr.lastMessageEventId);
     const effectivePreview = resolveLastMessagePreview(lr.lastMessagePreview, decryptedPreview);
 
-    const localStatus = lr.lastMessageLocalStatus;
-    const readOutboundTs = lr.lastReadOutboundTs ?? 0;
+    const status = lastMessageStatus(lr);
     const lastMsgDecryptionStatus = lr.lastMessageDecryptionStatus;
     const lastMsgSenderId = lr.lastMessageSenderId ?? "";
     const callPreview = callPreviewKey(lr);
@@ -1807,12 +1742,12 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       cached.unread === lr.unreadCount &&
       cached.name === lr.name &&
       cached.membership === lr.membership &&
+      cached.room.members.length === lr.members.length &&
       cached.room.avatar === lr.avatar &&
       cached.preview === effectivePreview &&
       cached.senderId === lastMsgSenderId &&
       cached.eventId === (lr.lastMessageEventId ?? "") &&
-      cached.localStatus === localStatus &&
-      cached.readOutboundTs === readOutboundTs &&
+      cached.status === status &&
       cached.lastMsgDecryptionStatus === lastMsgDecryptionStatus &&
       cached.callPreview === callPreview &&
       cached.reaction === reaction
@@ -1832,7 +1767,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       lastMessage: buildLastMessage(lr, decryptedPreview),
       lastMessageReaction: lr.lastMessageReaction ?? undefined,
     } as ChatRoom;
-    _chatRoomFromDexieCache.set(lr.id, { ts, updatedAt: effectiveSortKey, unread: lr.unreadCount, name: lr.name, membership: lr.membership, preview: effectivePreview, senderId: lastMsgSenderId, eventId: lr.lastMessageEventId ?? "", localStatus, readOutboundTs, lastMsgDecryptionStatus, callPreview, reaction, room });
+    _chatRoomFromDexieCache.set(lr.id, { ts, updatedAt: effectiveSortKey, unread: lr.unreadCount, name: lr.name, membership: lr.membership, preview: effectivePreview, senderId: lastMsgSenderId, eventId: lr.lastMessageEventId ?? "", status, lastMsgDecryptionStatus, callPreview, reaction, room });
     return room;
   };
 
@@ -2097,6 +2032,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     dexieChangesUnsub = dbKit.rooms.observeRoomChanges((changes) => {
       applyDexieDeltas(changes);
     });
+    dbKit.repairChatList?.(allRooms).catch(logCatch("[chat-store] Chat list repair"));
   };
 
   /** Returns true when the delta would change something visible in the
@@ -2107,7 +2043,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
    *  rows visually flicker (RecycleScroller recycle + CSS transitions). */
   const hasVisibleRoomChange = (prev: LocalRoom, next: LocalRoom): boolean => {
     return prev.unreadCount !== next.unreadCount
-      || prev.lastMessageLocalStatus !== next.lastMessageLocalStatus
+      || lastMessageStatus(prev) !== lastMessageStatus(next)
       || prev.lastMessagePreview !== next.lastMessagePreview
       || prev.lastMessageTimestamp !== next.lastMessageTimestamp
       || prev.lastReadOutboundTs !== next.lastReadOutboundTs
@@ -2115,6 +2051,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       || prev.name !== next.name
       || prev.avatar !== next.avatar
       || prev.membership !== next.membership
+      || prev.members.length !== next.members.length
       || prev.lastMessageSenderId !== next.lastMessageSenderId
       || prev.lastMessageEventId !== next.lastMessageEventId
       || prev.lastMessageDecryptionStatus !== next.lastMessageDecryptionStatus
@@ -2240,7 +2177,8 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     { immediate: true },
   );
 
-  const sortedRooms = computed(() => _sortedRoomsRef.value);
+  const sortedRooms = computed(() => withoutHiddenChats(_sortedRoomsRef.value));
+  const hiddenRooms = computed(() => onlyHiddenChats(_sortedRoomsRef.value));
 
   // ── Room-list first-load states ──────────────────────────────────────────
   // Split the single roomsInitialized flag into three UI states so the 8s
@@ -2251,8 +2189,10 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   // PREPARED). PREPARED_EMPTY_GRACE_MS accepts empty for brand-new accounts
   // when SYNCING never arrives. Before the first sync lands there is no
   // escape: an empty cache keeps the (slow) skeleton, never a false "no chats".
+  // Hidden chats count here: a list whose chats are all hidden has been loaded.
   const isRoomListAuthoritativeEmpty = computed(() =>
-    sortedRooms.value.length === 0
+    _sortedRoomsRef.value.length === 0
+    && !roomListBuilding.value
     && (
       (initialSyncStatus.value === "ready" && syncState.value === "SYNCING")
       || roomListEmptyAccepted.value
@@ -2260,7 +2200,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   );
   // Still loading the first room snapshot → show skeleton.
   const isRoomListLoading = computed(() =>
-    sortedRooms.value.length === 0 && !isRoomListAuthoritativeEmpty.value,
+    _sortedRoomsRef.value.length === 0 && !isRoomListAuthoritativeEmpty.value,
   );
   // Loading is taking longer than usual (watchdog degraded, cache still empty)
   // → show the same skeleton with a "taking longer" placeholder text.
@@ -2272,9 +2212,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   // after PREPARED before an empty list is accepted (post-registration
   // skeleton when SYNCING never arrives).
   watch(
-    [() => sortedRooms.value.length, initialSyncStatus, syncState, roomListEmptyAccepted],
+    [() => _sortedRoomsRef.value.length, initialSyncStatus, syncState, roomListEmptyAccepted],
     () => {
-      if (sortedRooms.value.length > 0) {
+      if (_sortedRoomsRef.value.length > 0) {
         clearEmptyEscapeTimers();
         roomListEmptyAccepted.value = false;
         return;
@@ -2293,7 +2233,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
           preparedEmptyTimer = setTimeout(() => {
             preparedEmptyTimer = null;
             if (
-              sortedRooms.value.length === 0
+              _sortedRoomsRef.value.length === 0
               && initialSyncStatus.value === "ready"
               && syncState.value === "PREPARED"
             ) {
@@ -2316,7 +2256,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       void dexieRooms.value; // register reactive dependency
       let sum = 0;
       for (const r of dexieRoomMap.values()) {
-        if (isStreamHistoryVisibility(r.historyVisibility ?? null)) continue;
+        if (isOutOfSight(r.id) || isStreamHistoryVisibility(r.historyVisibility ?? null)) continue;
         if (!r.isGroup && myHex) {
           const others = r.members.filter(m => m !== myHex);
           if (others.length === 1 && ms.isReady() && ignoredMatrixUserIdSet.value.has(ms.matrixId(others[0]))) {
@@ -2327,7 +2267,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       }
       return sum;
     }
-    return rooms.value.reduce((sum, r) => {
+    return withoutHiddenChats(rooms.value).reduce((sum, r) => {
       const lr = dexieRoomMap.get(r.id);
       if (lr && (isStreamHistoryVisibility(lr.historyVisibility ?? null) || shouldExcludeLocalRoomFromSidebar(lr))) {
         return sum;
@@ -2468,7 +2408,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     const waiters = quietWaiters.splice(0);
     for (const run of waiters) run();
   };
-  const beginRoomOpenQuiet = () => {
+  const beginRoomOpenQuiet = (roomId: string) => {
     roomOpenQuietUntil = Date.now() + ROOM_OPEN_QUIET_MS;
     if (quietEndTimer) clearTimeout(quietEndTimer);
     quietEndTimer = setTimeout(() => {
@@ -2479,6 +2419,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       roomOpenQuietUntil = 0;
       releaseQuietWaiters();
     }, ROOM_OPEN_QUIET_MS);
+    // The SDK's reading of the saved account waits too, unless this chat is
+    // still to come from it.
+    if (hasSdkRoom(roomId)) openChatFirst(new Promise<void>((resolve) => { quietWaiters.push(resolve); }));
   };
   /** The opened room is on screen: background work may resume. */
   const endRoomOpenQuiet = () => {
@@ -2755,6 +2698,24 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     ensureRoomsLoaded(roomIds, "high");
   };
 
+  /** Which message is the last one of a room, and its date, as far as the server
+   *  has said. Until /sync brings its copy, the SDK lists what was sent from here
+   *  under a provisional ID, and with the phone's time; the room in memory keeps
+   *  that time longer still. The stored entry waits for the server's. */
+  const syncedLastMessage = (r: ChatRoom, matrixRoom: unknown): { lastMessageEventId?: string; lastMessageTimestamp?: number } => {
+    const id = r.lastMessage?.id;
+    if (id?.startsWith("~")) return {};
+    const event = id
+      ? (matrixRoom as { findEventById?: (id: string) => { status?: unknown; getTs?: () => number } | undefined } | null | undefined)
+        ?.findEventById?.(id)
+      : undefined;
+    if (event?.status) return { lastMessageEventId: id };
+    return {
+      lastMessageEventId: id || undefined,
+      lastMessageTimestamp: event?.getTs?.() || r.lastMessage?.timestamp || r.updatedAt || undefined,
+    };
+  };
+
   /** Full room rebuild — used for initial sync and periodic reconciliation */
   const fullRoomRefresh = async (
     matrixRooms: any[],
@@ -2763,6 +2724,10 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   ) => {
     if (fullRefreshInFlight) return;
     fullRefreshInFlight = true;
+    // Signed out or switched while this waits: its rooms are not the new account's.
+    const session = postSyncSession;
+    const accountGone = () => session !== postSyncSession;
+    const startedAt = Date.now();
     _suppressDexieRecompute = true;
     try {
     perfMark("fullRoomRefresh-start");
@@ -2791,9 +2756,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     const prevActiveRoom = activeRoomId.value ? getRoomById(activeRoomId.value) : undefined;
 
     const interactiveRooms = filterInteractiveRooms(matrixRooms);
-    if (import.meta.env.DEV) {
-      console.log(`[perf] fullRoomRefresh: ${interactiveRooms.length} rooms to process`);
-    }
+    console.info(`[sync] chat list: building, ${interactiveRooms.length} rooms`);
     const prevActiveIsExternal = prevActiveRoom && !interactiveRooms.some((r: any) => (r.roomId as string) === prevActiveRoom.id);
 
     const ROOM_CHUNK = 50;
@@ -2830,6 +2793,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       // Publishing per-chunk caused 4-6 intermediate re-sorts on large accounts.
       if (i + ROOM_CHUNK < interactiveRooms.length) {
         await yieldToMain();
+        if (accountGone()) return;
       }
     }
 
@@ -2855,6 +2819,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     }
 
     perfMark("fullRoomRefresh-allBuilt");
+    console.info(`[sync] chat list: ${newRooms.length} rooms built in ${Date.now() - startedAt} ms`);
     perfMeasure("fullRoomRefresh:allBuilt", "fullRoomRefresh-start", "fullRoomRefresh-allBuilt");
 
     // Dual-write: sync room metadata to Dexie in a single transaction.
@@ -2868,69 +2833,50 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         ? newRooms.filter(r => r.id !== prevActiveRoom!.id)
         : newRooms;
 
-      // OPTIMIZATION: Only write rooms with display-relevant changes to Dexie
       const matrixById = new Map<string, unknown>(
         interactiveRooms.map((mr: { roomId: string }) => [mr.roomId as string, mr]),
       );
-      const changedForDexie: ChatRoom[] = [];
+      const updates: RoomSyncUpdate[] = [];
+      /** How many rooms are stored for which reason, for the log. */
+      const reasons: Record<string, number> = {};
       for (const r of dexieSourceRooms) {
-        const prev = dexieRoomMap.get(r.id);
-        const mr = matrixById.get(r.id) as { currentState?: { getStateEvents?: (t: string, k: string) => unknown } } | undefined;
-        const hv = mr ? getHistoryVisibilityFromMatrixRoom(mr) : null;
-        if (!prev
-          || prev.name !== r.name
-          || prev.unreadCount !== r.unreadCount
-          || (r.lastMessage?.timestamp ?? 0) !== (prev.lastMessageTimestamp ?? 0)
-          || prev.membership !== (r.membership ?? "join")
-          || prev.avatar !== r.avatar
-          || (prev.historyVisibility ?? null) !== (hv ?? null)
-          || needsSystemPreviewRepair(prev, {
-            lastMessageEventId: r.lastMessage?.id,
-            lastMessageSystemMeta: r.lastMessage?.systemMeta,
-          })
-        ) {
-          changedForDexie.push(r);
-        }
-      }
-
-      if (import.meta.env.DEV) {
-        console.log(`[perf] fullRoomRefresh: ${dexieSourceRooms.length} total, ${changedForDexie.length} changed, ${dexieSourceRooms.length - changedForDexie.length} skipped`);
-      }
-
-      const updates = changedForDexie.map(r => {
         const mr = matrixById.get(r.id) as Parameters<typeof getHistoryVisibilityFromMatrixRoom>[0] | undefined;
-        const historyVisibility = mr ? getHistoryVisibilityFromMatrixRoom(mr) : null;
-        return {
-        id: r.id,
-        name: r.name,
-        avatar: r.avatar,
-        isGroup: r.isGroup,
-        members: r.members,
-        membership: (r.membership ?? "join") as "join" | "invite" | "leave",
-        topic: r.topic || "",
-        syncedAt: now,
-        updatedAt: r.updatedAt,
-        lastMessageTimestamp: r.lastMessage?.timestamp || r.updatedAt || undefined,
-        serverUnreadCount: r.unreadCount, // cross-device unread reconciliation
-        // Full insert fields for genuinely new rooms
-        unreadCount: r.unreadCount,
-        lastMessagePreview: r.lastMessage?.deleted
-          ? "🚫 Message deleted"
-          : r.lastMessage?.content?.slice(0, 200),
-        lastMessageSenderId: r.lastMessage?.senderId,
-        lastMessageType: r.lastMessage?.type,
-        lastMessageEventId: r.lastMessage?.id || undefined,
-        // The chat list builds system/call previews from these, not from the text.
-        lastMessageCallInfo: r.lastMessage?.type === MessageType.system ? r.lastMessage.callInfo : undefined,
-        lastMessageSystemMeta: r.lastMessage?.type === MessageType.system ? r.lastMessage.systemMeta : undefined,
-        lastMessageLocalStatus: (
-          r.lastMessage?.status === MessageStatus.sending ? "pending"
-          : r.lastMessage?.status === MessageStatus.failed ? "failed"
-          : "synced"
-        ) as import("@/shared/lib/local-db").LocalMessageStatus,
-        historyVisibility,
+        const update: RoomSyncUpdate = {
+          id: r.id,
+          name: r.name,
+          avatar: r.avatar,
+          isGroup: r.isGroup,
+          members: r.members,
+          membership: (r.membership ?? "join") as "join" | "invite" | "leave",
+          topic: r.topic || "",
+          syncedAt: now,
+          updatedAt: r.updatedAt,
+          ...syncedLastMessage(r, mr),
+          serverUnreadCount: r.unreadCount, // cross-device unread reconciliation
+          // Full insert fields for genuinely new rooms
+          unreadCount: r.unreadCount,
+          lastMessagePreview: r.lastMessage?.deleted
+            ? "🚫 Message deleted"
+            : r.lastMessage?.content?.slice(0, 200),
+          lastMessageSenderId: r.lastMessage?.senderId,
+          lastMessageType: r.lastMessage?.type,
+          // The chat list builds system/call previews from these, not from the text.
+          lastMessageCallInfo: r.lastMessage?.type === MessageType.system ? r.lastMessage.callInfo : undefined,
+          lastMessageSystemMeta: r.lastMessage?.type === MessageType.system ? r.lastMessage.systemMeta : undefined,
+          lastMessageLocalStatus: (
+            r.lastMessage?.status === MessageStatus.sending ? "pending"
+            : r.lastMessage?.status === MessageStatus.failed ? "failed"
+            : "synced"
+          ),
+          historyVisibility: mr ? getHistoryVisibilityFromMatrixRoom(mr) : null,
         };
-      });
+        // Only what changes a row: the rest of a large account is as it was.
+        const prev = dexieRoomMap.get(r.id);
+        const changes = prev ? roomSyncChanges(prev, update) : ["new"];
+        if (changes.length === 0) continue;
+        updates.push(update);
+        for (const what of changes) reasons[what] = (reasons[what] ?? 0) + 1;
+      }
       // Await Dexie writes so that when _suppressDexieRecompute is lifted,
       // the recompute sees fresh timestamps — avoids stale sort order AND
       // avoids source-switching blink (Dexie→in-memory→Dexie).
@@ -2946,7 +2892,10 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         if (i + DB_CHUNK < updates.length) {
           await yieldToMain();
         }
+        if (accountGone()) return;
       }
+      const why = Object.entries(reasons).map(([what, count]) => `${what} ${count}`).join(", ") || "nothing new";
+      console.info(`[sync] chat list: ${updates.length} changed rooms stored (${why}), ${Date.now() - startedAt} ms in all`);
     }
 
     // Build user display name cache from room members (sync — no API calls)
@@ -2984,24 +2933,27 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     perfMeasure("fullRoomRefresh", "fullRoomRefresh-start", "fullRoomRefresh-end");
     debouncedCacheRooms();
     } finally {
-      fullRefreshInFlight = false;
-      _suppressDexieRecompute = false;
-      // Apply accumulated delta changes: incremental patch if few, full rebuild if many
-      if (_deferredChanges.length > 0) {
-        const deferred = _deferredChanges;
-        _deferredChanges = [];
-        dexieRooms.value = Array.from(dexieRoomMap.values());
-        if (deferred.length > 100) {
-          scheduleFullSortedRebuild();
-        } else {
-          patchSortedRooms(deferred);
+      // Otherwise cleanup() has reset all this, and it is the next account's.
+      if (!accountGone()) {
+        fullRefreshInFlight = false;
+        _suppressDexieRecompute = false;
+        // Apply accumulated delta changes: incremental patch if few, full rebuild if many
+        if (_deferredChanges.length > 0) {
+          const deferred = _deferredChanges;
+          _deferredChanges = [];
+          dexieRooms.value = Array.from(dexieRoomMap.values());
+          if (deferred.length > 100) {
+            scheduleFullSortedRebuild();
+          } else {
+            patchSortedRooms(deferred);
+          }
         }
-      }
-      // Flush any room changes that accumulated while the chunked refresh was running.
-      // Without this, changedRoomIds pile up because refreshRoomsImmediate() returns
-      // early during fullRefreshInFlight, and no subsequent trigger may arrive to drain them.
-      if (changedRoomIds.size > 0) {
-        refreshRooms();
+        // Flush any room changes that accumulated while the chunked refresh was running.
+        // Without this, changedRoomIds pile up because refreshRoomsImmediate() returns
+        // early during fullRefreshInFlight, and no subsequent trigger may arrive to drain them.
+        if (changedRoomIds.size > 0) {
+          refreshRooms();
+        }
       }
     }
   };
@@ -3216,7 +3168,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
           topic: r.topic || "",
           syncedAt: now,
           updatedAt: r.updatedAt,
-          lastMessageTimestamp: r.lastMessage?.timestamp || r.updatedAt || undefined,
+          ...syncedLastMessage(r, matrixRoom),
           serverUnreadCount: r.unreadCount, // cross-device unread reconciliation
           unreadCount: r.unreadCount,
           lastMessagePreview: r.lastMessage?.deleted
@@ -3224,7 +3176,6 @@ export const useChatStore = defineStore(NAMESPACE, () => {
             : r.lastMessage?.content?.slice(0, 200),
           lastMessageSenderId: r.lastMessage?.senderId,
           lastMessageType: r.lastMessage?.type,
-          lastMessageEventId: r.lastMessage?.id || undefined,
           // The chat list builds system/call previews from these, not from the text.
           lastMessageCallInfo: r.lastMessage?.type === MessageType.system ? r.lastMessage.callInfo : undefined,
           lastMessageSystemMeta: r.lastMessage?.type === MessageType.system ? r.lastMessage.systemMeta : undefined,
@@ -3526,12 +3477,14 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     }
   };
 
-  const refreshRoomsImmediate = () => {
+  const refreshRoomsImmediate = (forceFullRefresh = false) => {
     const matrixService = getMatrixClientService();
     const kit = matrixKitRef.value;
     if (!matrixService.isReady() || !kit) {
       return;
     }
+    // A list built now would lack chats; the refresh of "PREPARED" is next.
+    if (matrixService.hasAllRooms?.() === false) return;
 
     refreshIgnoredMatrixUserCache();
 
@@ -3541,9 +3494,12 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
     const myUserId = matrixService.getUserId() ?? "";
 
-    // Determine if we need a full rebuild or incremental update
-    const isInitial = lastSyncState === "PREPARED" || !roomsInitialized.value;
-    const forceFullRefresh = Date.now() - lastFullRefresh > FULL_REFRESH_INTERVAL;
+    // Determine if we need a full rebuild or incremental update. One that is due
+    // waits while disconnected: nothing has come, and the first answer brings a
+    // rebuild anyway. Back in the app after hours, the list was built twice.
+    const isDue = lastSyncState === "PREPARED" || Date.now() - lastFullRefresh > FULL_REFRESH_INTERVAL;
+    const isDisconnected = syncState.value === "ERROR" || syncState.value === "RECONNECTING";
+    const isFullRefresh = forceFullRefresh || !roomsInitialized.value || (isDue && !isDisconnected);
     const changed = new Set(changedRoomIds);
     changedRoomIds.clear();
 
@@ -3552,11 +3508,14 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     // account the full rebuild takes tens of seconds, and tasks started on a
     // fixed delay from here competed with it.
     let refreshDone: Promise<void> = Promise.resolve();
-    if (isInitial || forceFullRefresh) {
+    const session = postSyncSession;
+    if (isFullRefresh) {
+      if (lastSyncState) lastSyncState = "SYNCING";
       lastFullRefresh = Date.now();
       // Full refresh needs all rooms from SDK
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const matrixRooms = matrixService.getRooms() as any[];
+      roomListBuilding.value = matrixRooms.length > 0;
       refreshDone = fullRoomRefresh(matrixRooms, kit, myUserId).catch((e) => {
         console.warn("[chat-store] fullRoomRefresh failed:", e);
       });
@@ -3569,7 +3528,8 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     // WEE-55: gate the one-time post-sync side effects on initialSyncStatus
     // rather than roomsInitialized, because the degraded watchdog may have
     // already flipped roomsInitialized=true before the first real sync landed.
-    const firstSyncComplete = initialSyncStatus.value !== "ready";
+    // A new chat refreshes the list too, also while the first sync still runs.
+    const firstSyncComplete = initialSyncStatus.value !== "ready" && lastSyncState !== null;
     if (!roomsInitialized.value) roomsInitialized.value = true;
     // WEE-97: release deferred boot work (recovery scans, Tor, telemetry).
     // Idempotent — safe to call on every refresh after the first.
@@ -3581,15 +3541,16 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       // History continuity (stage 3): rooms with holes or unwritten events
       // go to the backfill queue, which may run from now on.
       historyBackfill.kick();
-
-      // The list is on screen now (roomsInitialized above); the follow-up
-      // passes start once the room rebuild has finished.
-      const session = postSyncSession;
-      void refreshDone.then(() => {
-        if (session !== postSyncSession) return; // logged out meanwhile
-        schedulePostSyncTasks();
-      });
     }
+    // The list is on screen now (roomsInitialized above); the follow-up
+    // passes start once the room rebuild has finished.
+    void refreshDone.then(() => {
+      if (session !== postSyncSession) return; // logged out meanwhile
+      roomListBuilding.value = false;
+      if (!firstSyncComplete) return;
+      firstSyncProgress.value = null;
+      schedulePostSyncTasks();
+    });
   };
 
   /** One-time tasks after the first sync, timed from the end of the first
@@ -3620,15 +3581,27 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   /** Debounced refresh: batches multiple rapid calls into one (150ms window) */
   const refreshRooms = (state?: "PREPARED" | "SYNCING") => {
     if (state) {
-      lastSyncState = state;
+      // PREPARED stays until its full rebuild: on a first sync the SDK reports
+      // SYNCING in the same tick, and the list was only patched, from nothing.
+      if (lastSyncState !== "PREPARED") lastSyncState = state;
       syncState.value = state;
+      if (state === "SYNCING") reportReadBeforeAnswer();
+    }
+    // The first list at once: after this call the SDK goes on with the next
+    // answer, which has the messages of the hours offline. They are written as
+    // they come once there is a list; without one, the newest chats lost them to
+    // the history backfill and showed them many seconds later.
+    if (state === "PREPARED" && !roomsInitialized.value) {
+      flushPendingReadWatermarks();
+      refreshRoomsImmediate();
     }
     if (refreshDebounceTimer) clearTimeout(refreshDebounceTimer);
     refreshDebounceTimer = setTimeout(() => {
       refreshDebounceTimer = null;
-      refreshRoomsImmediate();
-      // Retry pending read watermarks — timeline may now have the events we need
+      // Retry pending read watermarks — timeline may now have the events we need.
+      // Before the list: it takes a chat for read once the receipt is on its way.
       flushPendingReadWatermarks();
+      refreshRoomsImmediate();
     }, 150);
   };
 
@@ -3643,8 +3616,8 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       clearTimeout(refreshDebounceTimer);
       refreshDebounceTimer = null;
     }
-    lastSyncState = "PREPARED"; // Force full refresh
-    refreshRoomsImmediate();
+    lastSyncState = "PREPARED";
+    refreshRoomsImmediate(true);
   };
 
   /** Decrypt last-message previews for rooms that show [encrypted].
@@ -3747,7 +3720,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
           try {
             const decrypted = await roomCrypto.decryptEvent(raw);
-            if (decrypted.body) return { roomId, eventId: (raw.event_id as string) ?? "", body: decrypted.body };
+            if (decrypted.body) return { roomId, eventId: (raw.event_id as string) ?? "", body: previewOfDecrypted(decrypted.body) };
           } catch {
             decryptFailedRooms.set(roomId, { count: (decryptFailedRooms.get(roomId)?.count ?? 0) + 1, lastAttempt: Date.now() });
           }
@@ -3951,7 +3924,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     const dbKit = chatDbKitRef.value;
     if (!dbKit) return;
     const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) return;
+    // The SDK corrects its counts at the end of a large answer: chats whose last
+    // message is one's own read as unread until then.
+    if (!matrixService.isReady() || matrixService.hasAllRooms?.() === false) return;
 
     try {
       const matrixRooms = matrixService.getRooms() as any[];
@@ -3970,22 +3945,13 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
       if (updates.length === 0) return;
 
-      // Route every update through the single writer — bulks Dexie writes
-      // into one transaction and patches in-memory state synchronously.
-      await dbKit.db.transaction("rw", dbKit.db.rooms, async () => {
-        for (const { id, count } of updates) {
-          await dbKit.db.rooms.update(id, { unreadCount: count });
-        }
-      });
-
-      console.log(`[chat-store] synced unreadCount from Matrix for ${updates.length} room(s)`);
-
-      // Sync in-memory state through the unified writer so dexieRoomMap,
-      // rooms ref, and sortedRooms all update consistently (the Dexie write
-      // above already happened in a single tx for atomicity).
+      // The single writer patches dexieRoomMap, rooms and sortedRooms; its
+      // Dexie writes share one transaction (RoomRepository.patchRoom).
       for (const { id, count } of updates) {
         setUnreadCountFromMatrix(id, count);
       }
+
+      console.log(`[chat-store] synced unreadCount from Matrix for ${updates.length} room(s)`);
     } catch (e) {
       console.warn("[chat-store] syncAllUnreadFromMatrix failed:", e);
     }
@@ -4075,12 +4041,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       App.addListener("appStateChange", ({ isActive }) => {
         if (isActive) {
           // 1. Kick Matrix sync — WebView suspension aborts the pending /sync long-poll,
-          //    leaving the SDK in backoff. retryImmediately() bypasses backoff delay.
+          //    leaving the SDK in backoff. returned() bypasses backoff delay.
           try {
-            const matrixService = getMatrixClientService();
-            if (matrixService.client) {
-              matrixService.client.retryImmediately();
-            }
+            getMatrixClientService().returned();
           } catch { /* matrix not ready yet */ }
 
           // 2. Process any room changes that accumulated during background
@@ -4141,6 +4104,18 @@ export const useChatStore = defineStore(NAMESPACE, () => {
    *  dedupe must not rely on `markAsRead` returning true. */
   const lastReadReceiptSentTs = new Map<string, number>();
 
+  /** Chats read further than the SDK knew them before the server's first answer
+   *  (loadNewestMessages): a receipt needs the SDK's event, so the rest of them
+   *  is reported when the answer has brought it. */
+  const readBeforeAnswer = new Map<string, number>();
+  const reportReadBeforeAnswer = () => {
+    const entries = [...readBeforeAnswer];
+    readBeforeAnswer.clear();
+    for (const [roomId, timestamp] of entries) {
+      commitReadWatermark(roomId, timestamp).catch(logCatch("[chat-store] Read before the answer"));
+    }
+  };
+
   /** Atomically commit a read watermark: update Dexie (instant UI) + send
    *  Matrix receipt (server sync) with per-room throttling.
    *  Local commit is always immediate; network send is throttled to max 1/3s per room. */
@@ -4170,6 +4145,10 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     }
 
     // 2. SERVER SYNC — throttled per room
+    const event = findMatrixEventForTimestamp(roomId, timestamp);
+    if (event && !hasServerAnswered() && getMatrixEventTimestamp(event) < timestamp) {
+      readBeforeAnswer.set(roomId, Math.max(readBeforeAnswer.get(roomId) ?? 0, timestamp));
+    }
     const now = Date.now();
     const lastSent = receiptCooldowns.get(roomId) ?? 0;
     if (now - lastSent < RECEIPT_COOLDOWN_MS) {
@@ -4179,7 +4158,6 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       return;
     }
 
-    const event = findMatrixEventForTimestamp(roomId, timestamp);
     if (event) {
       receiptCooldowns.set(roomId, now);
       const success = await sendReadReceiptIfVisible(roomId, event);
@@ -4259,18 +4237,55 @@ export const useChatStore = defineStore(NAMESPACE, () => {
    *  room switch invalidates the previous watcher instead of leaving it to
    *  poll for a room the user has already navigated away from. */
   let _sdkRoomRecoveryGen = 0;
-  /** Poll cadence while waiting for the SDK to materialize the active room. */
-  const SDK_ROOM_RECOVERY_POLL_MS = 1_000;
-  /** Head start given to the open path before the watcher takes over.
-   *  `loadRoomMessages({ waitForSdk: true })` parks ~3s for the same room, so
-   *  a room that arrives that quickly needs no recovery at all. Overlap is
-   *  harmless either way — loads of the same room are coalesced — this just
-   *  keeps the watcher out of the case the open path already covers. */
-  const SDK_ROOM_RECOVERY_INITIAL_DELAY_MS = 4_000;
+  /** An opened chat is often not in the SDK yet: the list comes from Dexie
+   *  seconds before the SDK has read its saved copy of a large account. Such a
+   *  chat is late, not gone, so its room is looked for often (a Map lookup). */
+  const SDK_ROOM_POLL_MS = 100;
   /** Upper bound on the watch. Past this the room is not "late", it is absent
    *  (left elsewhere, or sync is down), and a user-visible error beats an
    *  invisible poll running for the rest of the session. */
-  const SDK_ROOM_RECOVERY_BUDGET_MS = 60_000;
+  const SDK_ROOM_BUDGET_MS = 60_000;
+  /** `loadRoomMessages({ waitForSdk: true })` gives up earlier. */
+  const SDK_ROOM_LOAD_WAIT_MS = 3_000;
+
+  /** Has the server answered since the start, or since the connection was lost?
+   *  Until then the SDK knows only what the phone had. */
+  const hasServerAnswered = (): boolean => getMatrixClientService().getSyncState() === "SYNCING";
+
+  const hasSdkRoom = (roomId: string): boolean => {
+    try {
+      return !!getMatrixClientService().getRoom(roomId);
+    } catch {
+      // Matrix service not constructed yet — treat as "not there", retry.
+      return false;
+    }
+  };
+
+  const pollForSdkRoom = async (roomId: string): Promise<boolean> => {
+    const visit = roomVisitGeneration;
+    const deadline = Date.now() + SDK_ROOM_BUDGET_MS;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, SDK_ROOM_POLL_MS));
+      if (roomVisitGeneration !== visit) return false;
+      if (hasSdkRoom(roomId)) return true;
+    }
+    return false;
+  };
+
+  let sdkRoomWait: { roomId: string; visit: number; found: Promise<boolean> } | null = null;
+
+  /** Everything in an opened chat that needs the SDK's room waits here, so that
+   *  it all starts the moment the room is there. Resolves to false when the
+   *  user left the chat or the room did not come. */
+  const waitForSdkRoom = (roomId: string): Promise<boolean> => {
+    if (hasSdkRoom(roomId)) return Promise.resolve(true);
+    if (sdkRoomWait?.roomId !== roomId || sdkRoomWait.visit !== roomVisitGeneration) {
+      sdkRoomWait = {
+        roomId, visit: roomVisitGeneration, found: openSpan(roomId, "room", pollForSdkRoom(roomId)),
+      };
+    }
+    return sdkRoomWait.found;
+  };
 
   const cancelSdkRoomRecovery = () => { _sdkRoomRecoveryGen++; };
 
@@ -4294,47 +4309,59 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     const gen = ++_sdkRoomRecoveryGen;
     const stale = () => gen !== _sdkRoomRecoveryGen || activeRoomId.value !== roomId;
 
-    const sdkRoom = (): unknown => {
-      try {
-        return getMatrixClientService().getRoom(roomId);
-      } catch {
-        // Matrix service not constructed yet — treat as "not there", retry.
-        return null;
-      }
-    };
-
     // Already materialized: the normal open path handles it.
-    if (sdkRoom()) return;
+    if (hasSdkRoom(roomId)) return;
 
     void (async () => {
-      const deadline = Date.now() + SDK_ROOM_RECOVERY_BUDGET_MS;
-      await new Promise((r) => setTimeout(r, SDK_ROOM_RECOVERY_INITIAL_DELAY_MS));
-      while (Date.now() < deadline) {
-        if (stale()) return;
-        if (!sdkRoom()) {
-          await new Promise((r) => setTimeout(r, SDK_ROOM_RECOVERY_POLL_MS));
-          continue;
-        }
-
-        console.info("[chat-store] sdk room materialized, replaying open path:", roomId);
-        try {
-          // Crypto first: messages parsed without it would be written to
-          // Dexie as "[encrypted]" and need a second decryption pass.
-          await ensureRoomCrypto(roomId);
-          if (stale()) return;
-          await loadRoomMessages(roomId);
-          if (stale()) return;
-          await checkPeerKeys(roomId);
-        } catch (e) {
-          console.warn("[chat-store] sdk room recovery failed for", roomId, e);
-        }
+      const found = await waitForSdkRoom(roomId);
+      if (stale()) return;
+      if (!found) {
+        console.warn("[chat-store] sdk room never materialized within budget:", roomId);
         return;
       }
-      console.warn("[chat-store] sdk room never materialized within budget:", roomId);
+
+      console.info("[chat-store] sdk room materialized, replaying open path:", roomId);
+      // Read before the SDK knew the chat: now the server can be told.
+      const readUpTo = pendingReadWatermarks.get(roomId);
+      if (readUpTo) commitReadWatermark(roomId, readUpTo).catch(logCatch("[chat-store] Queued read receipt"));
+      try {
+        // Crypto first: messages parsed without it would be written to
+        // Dexie as "[encrypted]" and need a second decryption pass.
+        await ensureRoomCrypto(roomId);
+        if (stale()) return;
+        await checkPeerKeys(roomId);
+        if (stale()) return;
+        // As in any opening: what sync brought, and the server only if nothing
+        // is there. Older history comes from the prefetch, which waited too.
+        const count = await loadRoomMessages(roomId, { scrollback: false });
+        if (count || stale() || activeMessages.value.length > 0) return;
+        await loadRoomMessages(roomId);
+      } catch (e) {
+        console.warn("[chat-store] sdk room recovery failed for", roomId, e);
+      }
     })();
   };
 
+  /** Start the "[open]" lines of the log: what the app has at hand at the tap. */
+  const traceRoomOpen = (roomId: string | null) => {
+    if (!roomId) return beginOpenTrace(null);
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const matrixRoom = getMatrixClientService().getRoom(roomId) as any;
+      beginOpenTrace(roomId, {
+        chats: rooms.value.length,
+        sync: syncState.value ?? "none",
+        sdkEvents: matrixRoom ? getTimelineEvents(matrixRoom).length : undefined,
+        members: matrixRoom?.getJoinedMemberCount?.(),
+        cryptoQueue: pendingCryptoRequests(),
+      });
+    } catch {
+      beginOpenTrace(roomId); // a log line must never get in the way of the chat
+    }
+  };
+
   const setActiveRoom = (roomId: string | null) => {
+    if (roomId && !mayOpenChat(roomId, () => setActiveRoom(roomId))) return;
     perfMark("setActiveRoom-start");
     const previousRoomId = activeRoomId.value;
     // Exit multi-select when leaving the room — selection is bound to the
@@ -4376,7 +4403,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       }).catch(logCatch("[chat-store] Write buffer flush on room switch"));
     }
     if (roomId !== previousRoomId) {
-      if (roomId) beginRoomOpenQuiet();
+      traceRoomOpen(roomId);
+      focusCryptoRoom(roomId);
+      if (roomId) beginRoomOpenQuiet(roomId);
       else endRoomOpenQuiet();
       // Pins of the room being entered — a Dexie read, no longer tied to the
       // history reload a cached open now skips.
@@ -4544,6 +4573,8 @@ export const useChatStore = defineStore(NAMESPACE, () => {
    *  Coalesces rapid updates: waits 100ms before committing to Dexie + Matrix,
    *  so fast scrolling through 100 messages produces ~1 write instead of many. */
   const advanceInboundWatermark = async (roomId: string, timestamp: number) => {
+    // Behind the PIN lock an open chat is not being read. The read tracker looks again after unlocking.
+    if (isAppLocked()) return;
     // Room changed — flush previous immediately
     if (watermarkCoalesceRoomId && watermarkCoalesceRoomId !== roomId) {
       if (watermarkCoalesceTimer !== null) {
@@ -5687,7 +5718,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       if (isRoomPublic(roomId)) return undefined;
 
       try {
-        return await pcrypto.addRoom(matrixRoom as Record<string, unknown>);
+        return await openSpan(roomId, "keys", pcrypto.addRoom(matrixRoom as Record<string, unknown>));
       } catch (e) {
         console.warn("[chat-store] ensureRoomCrypto failed for", roomId, e);
         return undefined;
@@ -5972,6 +6003,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       } catch { /* not valid transfer JSON, continue as text */ }
     }
 
+    const pairingLine = buildPairingLine(raw, roomId, body, getMatrixClientService().isMe(raw.sender as string));
+    if (pairingLine) return pairingLine;
+
     // Detect external call-link messages encoded as JSON (WEE-57)
     {
       const callLinkInfo = parseCallLinkBody(body);
@@ -6135,6 +6169,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         case "poll-response": pollResponseEvents.push(raw); break;
         case "poll-end": pollEndEvents.push(raw); break;
         case "edit": editEvents.push(raw); break;
+        case "local-echo": break;
         default: messageEvents.push(event);
       }
     }
@@ -6151,14 +6186,14 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     // made the messages the user is looking at (the bottom of the chat)
     // decrypt last. `results` stays in timeline order.
     const results: Array<Message | null> = new Array(toParse.length).fill(null);
-    await Promise.all(
+    await openSpan(roomId, "decrypt", Promise.all(
       toParse.map((_, k) => {
         const i = toParse.length - 1 - k;
         const event = toParse[i];
         return parseSingleEvent(event, roomId, roomCrypto, callEvents)
           .then((m) => { results[i] = m; }, () => {});
       }),
-    );
+    ), () => toParse.length);
 
     const msgs = results.filter((m): m is Message => m !== null && (m.content !== "" || m.deleted === true || m.type === MessageType.system));
 
@@ -6542,6 +6577,8 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   // ═══ History continuity in Dexie (plan 2026-09-28, stage 3) ═══
 
   const HISTORY_PAGE_SIZE = 50;
+  /** Enough to fill the screen of a chat that has only what sync brought. */
+  const FIRST_PAGE_SIZE = 20;
   const RELATION_WINDOW_MAX = 1_000;
   /** Rooms whose window is kept at once (the open room plus recent passes). */
   const RELATION_WINDOW_ROOMS = 8;
@@ -6581,11 +6618,13 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   };
 
   /** Parse and write the events of a `/messages` page Dexie lacks. Awaits
-   *  the write, so a backfill pass knows the page is stored. */
+   *  the write, so a backfill pass knows the page is stored. `inOneWrite`: for
+   *  a page whose hole is not marked, should the app be closed halfway. */
   const ingestRawHistory = async (
     roomId: string,
     pageRaws: Record<string, unknown>[],
     dbKit: ChatDbKit | null = chatDbKitRef.value,
+    { inOneWrite = false } = {},
   ): Promise<void> => {
     // The kit the caller started with: after a logout/login the store holds
     // another account's DB, and this page must not land in it.
@@ -6609,12 +6648,19 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     const candidates = [...describeTimeline(page).messageEventIds, ...hangupIds];
     const parseOnly = await planTimelineParse(roomId, all, timeline, candidates);
     rememberRelations(roomId, page);
-    if (parseOnly.size > 0) {
-      const msgs = await parseTimelineEvents(all, roomId, { parseOnly });
+    // The open chat shows the newest part while the rest is still decrypted.
+    const parts = parseOnly.size === 0 ? []
+      : roomId === activeRoomId.value && !inOneWrite ? newestFirst(all, parseOnly) : [parseOnly];
+    const parsing = parts.map((ids) => parseTimelineEvents(all, roomId, { parseOnly: ids }));
+    for (const part of parsing) part.catch(() => { /* reported by the await below */ });
+    for (const part of parsing) {
+      const msgs = await part;
       if (dbKit !== chatDbKitRef.value) return;
       if (msgs.length > 0) {
         perfCount("dexie:rw:open");
-        await dbKit.eventWriter.writeMessages(toParsedMessages(msgs, indexRawEvents(all), getMatrixClientService().getUserId()));
+        await openSpan(roomId, "store", dbKit.eventWriter.writeMessages(
+          toParsedMessages(msgs, indexRawEvents(all), getMatrixClientService().getUserId()),
+        ), () => msgs.length);
       }
     }
     if (dbKit !== chatDbKitRef.value) return;
@@ -6689,6 +6735,10 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     return first?.origin_server_ts as number | undefined;
   };
 
+  /** Fewer rows after the hole than the screen has room for. */
+  const isHoleOnScreen = (rows: LocalMessage[], gapBeforeTs = 0) =>
+    rows.filter((m) => m.timestamp >= gapBeforeTs).length < FIRST_PAGE_SIZE;
+
   /** One backfill pass: write what the SDK holds in memory, then describe
    *  the hole (if any) for the queue to page through. */
   const startBackfillPass = async (roomId: string) => {
@@ -6739,7 +6789,12 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     const matrixService = getMatrixClientService();
     return {
       token,
-      fetchPage: (from: string) => {
+      fetchPage: async (from: string) => {
+        const isOpen = roomId === activeRoomId.value;
+        const asked = isOpen && await takeFirstPage(from);
+        if (asked) return asked;
+        // The page the open chat waits for comes first.
+        if (!isOpen) await afterMessages();
         perfCount("net:messages");
         return matrixService.fetchMessagesPage(roomId, from, HISTORY_PAGE_SIZE);
       },
@@ -6913,11 +6968,11 @@ export const useChatStore = defineStore(NAMESPACE, () => {
    *  history is not continuous in Dexie (events dropped before
    *  roomsInitialized, holes). Other rooms are checked when opened
    *  (refreshOpenedRoom). Background, yielding between rooms. */
-  const scheduleContinuityChecks = async () => {
+  const scheduleContinuityChecks = async (roomIds: Iterable<string> = backfillWarmRoomIds()) => {
     const matrixService = getMatrixClientService();
     const toQueue: string[] = [];
     let i = 0;
-    for (const roomId of backfillWarmRoomIds()) {
+    for (const roomId of roomIds) {
       const matrixRoom = matrixService.getRoom(roomId) as { getMyMembership?: () => string } | null;
       if (matrixRoom?.getMyMembership?.() !== "join") continue;
       if (await checkHistoryContinuity(roomId)) toQueue.push(roomId);
@@ -6927,41 +6982,177 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     for (const roomId of toQueue) backfillRoom(roomId);
   };
 
-  /**
-   * One page of older history for scroll-up, from the token stored in Dexie:
-   * the SDK's in-memory timeline no longer grows with pagination, and after a
-   * restart the page continues where the last one ended. The first token comes
-   * from `/context` of the oldest stored message (or the live timeline when
-   * nothing is stored). Resolves true while more history exists, false at
-   * the start of the room; undefined when no token can be found (caller
-   * falls back to SDK scrollback). Throws on network errors.
-   */
-  const pageOlderFromServer = async (roomId: string): Promise<boolean | undefined> => {
-    const dbKit = chatDbKitRef.value;
-    if (!dbKit) return undefined;
-    const room = await dbKit.rooms.getRoom(roomId);
+  /** Asks the server for the page before the room's oldest stored message.
+   *  Resolves to false at the start of the room, to undefined when no token
+   *  can be found. Rejects on network errors. */
+  const requestOlderPage = async (
+    roomId: string,
+    limit: number,
+    room: LocalRoom | undefined,
+    oldestStored: () => LocalMessage | undefined | Promise<LocalMessage | undefined>,
+  ) => {
     if (!room) return undefined;
     if (room.hasMoreHistory === false) return false;
     const matrixService = getMatrixClientService();
 
     let token = room.paginationToken;
     if (!token) {
-      const oldest = await dbKit.messages.getOldestServerMessage(roomId, dbKit.eventWriter.getClearedAtTs(roomId));
-      if (oldest?.eventId) {
-        token = (await matrixService.fetchTokenBefore(roomId, oldest.eventId)) ?? undefined;
-      } else {
+      const oldest = await oldestStored();
+      // The live timeline leads to what precedes it: no request when it begins
+      // with our oldest message — every chat first opened after a sync.
+      const [firstLiveRowId] = describeTimeline(liveTimelineRaws(roomId)).rowEventIds;
+      if (!oldest?.eventId || oldest.eventId === firstLiveRowId) {
         const matrixRoom = matrixService.getRoom(roomId) as
           | { getLiveTimeline?: () => { getPaginationToken?: (dir: string) => string | null } }
           | null;
         token = matrixRoom?.getLiveTimeline?.()?.getPaginationToken?.("b") ?? undefined;
       }
+      if (!token && oldest?.eventId) {
+        token = (await openSpan(roomId, "token", matrixService.fetchTokenBefore(roomId, oldest.eventId))) ?? undefined;
+      }
     }
     if (!token) return undefined;
 
     perfCount("net:messages");
-    const page = await matrixService.fetchMessagesPage(roomId, token, HISTORY_PAGE_SIZE);
-    await ingestRawHistory(roomId, page.chunk);
+    return openSpan(roomId, "page", matrixService.fetchMessagesPage(roomId, token, limit), (p) => p.chunk.length);
+  };
+
+  /** The page the open chat misses first, until the code that stores it takes
+   *  it. `gap` is the token of the hole it belongs to. */
+  let firstPage: { visit: number; askedAt: number; gap?: string; page?: ReturnType<typeof requestOlderPage> } =
+    { visit: -1, askedAt: 0 };
+  /** Older ones are asked for again: a message may have been deleted since. */
+  const FIRST_PAGE_MAX_AGE_MS = 10_000;
+
+  // A chat with only the messages of sync cannot fill the screen, and after hours
+  // offline a hole follows the newest few. What is missing is asked for as soon as
+  // the stored rows are read, not after they are drawn, and the page is short: a
+  // slow line brings it in half the time.
+  watch(dexieMessages, (rows) => {
+    const roomId = activeRoomId.value;
+    const visit = roomVisitGeneration;
+    if (!roomId || firstPage.visit === visit) return;
+    if (dexieWindowMeta.get(rows)?.roomId !== roomId || restoredSnapshots.has(rows)) return;
+    const room = dexieRoomMap.get(roomId);
+    if (room?.membership !== "join") return;
+    const gap = room.gapToken ?? undefined;
+    // A chat opened again: its last visit, or its restored rows, may have asked.
+    const isMissingOnScreen = gap
+      ? isHoleOnScreen(rows, room.gapBeforeTs)
+      : rows.length < FIRST_PAGE_SIZE && !prefetchRuns.has(roomId);
+    // Before the server's first answer the newest messages are missing too.
+    const newest = rows.length > 0 && !hasServerAnswered()
+      ? loadNewestMessages(roomId, rows, isMissingOnScreen && !gap && room.hasMoreHistory !== false)
+        .catch(logCatch("[chat-store] Newest messages"))
+      : undefined;
+    if (!isMissingOnScreen && !newest) return;
+    const ask = async () => {
+      const older = await newest;
+      if (older || !isMissingOnScreen) return older || undefined;
+      if (!(await waitForSdkRoom(roomId)) || roomVisitGeneration !== visit) return undefined;
+      if (!newest && !firstPage.page) return undefined; // whoever needs it asks already
+      firstPage.askedAt = Date.now();
+      if (!gap) {
+        return requestOlderPage(roomId, FIRST_PAGE_SIZE, room, () => rows.find((m) => m.eventId?.startsWith("$")));
+      }
+      const hole = getMatrixClientService().fetchMessagesPage(roomId, gap, FIRST_PAGE_SIZE);
+      return openSpan(roomId, "hole", hole, (p) => p.chunk.length);
+    };
+    const page = loadMessagesFirst(roomId, ask());
+    firstPage = { visit, askedAt: newest ? Date.now() : 0, gap, page: isMissingOnScreen ? page : undefined };
+    // Failed before anyone waited for it: it is asked for again.
+    page.catch(() => { if (firstPage.page === page) firstPage.page = undefined; });
+  });
+
+  const takeFirstPage = (gap?: string) => {
+    const { visit, askedAt, page } = firstPage;
+    if (visit !== roomVisitGeneration || firstPage.gap !== gap) return undefined;
+    firstPage.page = undefined;
+    return Date.now() - askedAt < FIRST_PAGE_MAX_AGE_MS ? page : undefined;
+  };
+
+  /** Does the SDK have the key of this message to a group? The sender publishes
+   *  it as room state, a new one whenever the members change. */
+  const hasGroupKey = (roomId: string, raw: Record<string, unknown>): boolean => {
+    const room = getMatrixClientService().getRoom(roomId) as
+      | { currentState?: { getStateEvents?: (type: string, stateKey: string) => unknown } }
+      | null;
+    const { hash } = raw.content as { hash: string };
+    return !!room?.currentState?.getStateEvents?.("m.room.encryption", `pcrypto.${getmatrixid(raw.sender as string)}.${hash}`);
+  };
+
+  /**
+   * The newest messages of a chat opened before the server's first answer. After
+   * hours offline it computes that answer for 8 s for a large account, and until
+   * then the chat showed only what the phone had. If more is new than the page
+   * has, a hole lies behind it, as after a limited sync.
+   *
+   * `rows` are the newest stored ones. With `wantsOlder` they are all there are:
+   * what the page has of older messages is stored too, and the result is the rest,
+   * as from requestOlderPage().
+   */
+  const loadNewestMessages = async (roomId: string, rows: LocalMessage[], wantsOlder: boolean) => {
+    const dbKit = chatDbKitRef.value;
+    if (!dbKit || !(await waitForSdkRoom(roomId))) return undefined;
+    perfCount("net:messages");
+    const request = getMatrixClientService().fetchMessagesPage(roomId, null, FIRST_PAGE_SIZE);
+    const { chunk, end } = await openSpan(roomId, "newest", request, (p) => p.chunk.length);
+
+    const stored = new Set(rows.map((row) => row.eventId));
+    const known = chunk.findIndex((raw) => stored.has(raw.event_id as string));
+    const newest = readableBeforeSync(known < 0 ? chunk : chunk.slice(0, known), (raw) => hasGroupKey(roomId, raw));
+    const oldest = rows.find((row) => row.eventId?.startsWith("$"));
+    const hasOlder = wantsOlder && chunk.some((raw) => raw.event_id === oldest?.eventId);
+    const store = async () => {
+      const isHole = known < 0 && newest.length > 0 && !!end;
+      if (isHole) {
+        // Before the messages: a hole that nobody knows of would never be closed.
+        const beforeTs = newest[newest.length - 1].origin_server_ts as number;
+        const anchorTs = await newestStoredBefore(roomId, beforeTs);
+        if (!(await dbKit.rooms.markFirstGap(roomId, end, { beforeTs, anchorTs }))) return undefined;
+      }
+      // The same if the app is closed between two writes.
+      const inOneWrite = newest.length > FIRST_SCREEN_ROWS;
+      await ingestRawHistory(roomId, hasOlder ? [...newest, ...chunk.slice(known)] : newest, dbKit, { inOneWrite });
+      if (isHole) backfillRoom(roomId, { front: roomId === activeRoomId.value });
+      if (!hasOlder) return undefined;
+      await dbKit.rooms.setPaginationToken(roomId, end ?? undefined, !!end);
+      return { chunk: [], end };
+    };
+    const storing = store();
+    openChatFirst(storing);
+    return storing;
+  };
+
+  /**
+   * One page of older history for scroll-up, from the token stored in Dexie:
+   * the SDK's in-memory timeline no longer grows with pagination, and after a
+   * restart the page continues where the last one ended. The first token comes
+   * from the live timeline when that begins with the oldest stored message (or
+   * nothing is stored), else from `/context` of that message. Resolves true
+   * while more history exists, false at the start of the room; undefined when
+   * no token can be found (caller falls back to SDK scrollback). Throws on
+   * network errors.
+   */
+  const pageOlderFromServer = async (
+    roomId: string,
+    asked?: ReturnType<typeof requestOlderPage>,
+  ): Promise<boolean | undefined> => {
+    const dbKit = chatDbKitRef.value;
+    if (!dbKit) return undefined;
+    const page = await (asked ?? requestOlderPage(
+      roomId, HISTORY_PAGE_SIZE, await dbKit.rooms.getRoom(roomId),
+      () => dbKit.messages.getOldestServerMessage(roomId, dbKit.eventWriter.getClearedAtTs(roomId)),
+    ));
+    if (!page) return page;
+    const ingest = ingestRawHistory(roomId, page.chunk);
+    if (asked && roomId === activeRoomId.value) openChatFirst(ingest); // it fills the screen
+    await ingest;
     await dbKit.rooms.setPaginationToken(roomId, page.end ?? undefined, !!page.end);
+    // Replies on screen whose quoted message came with this page (or is older).
+    if (roomId === activeRoomId.value) {
+      enrichUnresolvedReplies(roomId).catch(logCatch("[chat-store] Reply preview enrichment"));
+    }
     return !!page.end;
   };
 
@@ -7015,10 +7206,12 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       // When called from MessageList (user opened a room), SDK may still be
       // processing the sync — wait briefly. Background preloads should NOT wait.
       if (!matrixRoom && waitForSdk) {
-        for (let attempt = 0; attempt < 5 && !matrixRoom; attempt++) {
-          await new Promise(r => setTimeout(r, 600));
-          matrixRoom = matrixService.getRoom(roomId) as any;
-        }
+        await Promise.race([
+          waitForSdkRoom(roomId),
+          new Promise((r) => setTimeout(r, SDK_ROOM_LOAD_WAIT_MS)),
+        ]);
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        matrixRoom = matrixService.getRoom(roomId) as any;
       }
       if (!matrixRoom) {
         console.warn("[chat-store] loadRoomMessages: room not found:", roomId);
@@ -7070,7 +7263,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
           const prevCount = timelineEvents.length;
           try {
             perfCount("net:scrollback");
-            await matrixService.scrollback(roomId, 50);
+            await openSpan(roomId, "scrollback", matrixService.scrollback(roomId, 50), () => getTimelineEvents(matrixRoom).length);
           } catch (e) {
             console.warn("[chat-store] scrollback failed:", e);
             break;
@@ -7160,7 +7353,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         const dexieWriteWork = async () => {
           if (parsedMessages.length > 0) {
             perfCount("dexie:rw:open");
-            await dbKit.eventWriter.writeMessages(parsedMessages);
+            await openSpan(roomId, "store", dbKit.eventWriter.writeMessages(parsedMessages), () => parsedMessages.length);
 
             // Patch Dexie records where parseTimelineEvents resolved a reply
             // but bulkInsert skipped the message (already existed with empty replyTo).
@@ -7233,7 +7426,9 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     }
   };
 
-  /** Load more (older) messages for a room. Returns false if no more available.
+  /** Load more (older) messages for a room. Returns false if no more available;
+   *  rejects when the server could not be asked, so that one failed request on
+   *  a bad line does not end the history until the chat is opened again.
    *  Pages `/messages` from the token stored in Dexie (stage 3); falls back to
    *  SDK scrollback only when no token can be found. */
   const loadMoreMessages = async (roomId: string): Promise<boolean> => {
@@ -7257,13 +7452,8 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
       const prevCount = getTimelineEvents(matrixRoom).length;
 
-      try {
-        perfCount("net:scrollback");
-        await matrixService.scrollback(roomId, 50);
-      } catch (e) {
-        console.warn("[chat-store] loadMoreMessages scrollback failed:", e);
-        return false;
-      }
+      perfCount("net:scrollback");
+      await matrixService.scrollback(roomId, 50);
 
       const newCount = getTimelineEvents(matrixRoom).length;
       if (newCount <= prevCount) return false; // no more messages
@@ -7292,27 +7482,48 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
       return true;
     } catch (e) {
-      console.error("[chat-store] loadMoreMessages error:", e);
-      return false;
+      console.warn("[chat-store] loadMoreMessages scrollback failed:", e);
+      throw e;
     }
   };
 
+  /** Running prefetches. Per room: with one flag for all, a chat opened while
+   *  the previous one was still loading got no page at all and stayed at the
+   *  few messages of the first sync — too short to scroll for more. */
+  const prefetchRuns = new Map<string, { visit: number; done: Promise<boolean> }>();
+
   /** Prefetch one batch of older messages into Dexie (background, no UI).
-   *  Calls Matrix scrollback once (25 messages), writes to IndexedDB only.
    *  Does NOT touch any reactive UI state — data sits silently in Dexie
    *  until expandMessageWindow() reads it on scroll-up.
-   *  Returns true if there are more messages to fetch. */
-  let prefetchInFlight = false;
-  const PREFETCH_LOOKAHEAD_ROWS = 50;
+   *  Returns true if there are more messages to fetch; rejects when the server
+   *  could not be asked, which says nothing about the history. */
   const prefetchNextBatch = async (roomId: string): Promise<boolean> => {
-    if (prefetchInFlight) return true;
-    prefetchInFlight = true;
+    const visit = roomVisitGeneration;
+    const running = prefetchRuns.get(roomId);
+    if (running?.visit === visit) return running.done;
+    const run = {
+      visit,
+      // Opened again while the last visit's page is still on its way: use that
+      // one instead of asking for it twice.
+      done: (running?.done.catch(() => true) ?? Promise.resolve(true)).then(() => prefetchOlderHistory(roomId)),
+    };
+    prefetchRuns.set(roomId, run);
+    try {
+      return await run.done;
+    } finally {
+      if (prefetchRuns.get(roomId) === run) prefetchRuns.delete(roomId);
+    }
+  };
+
+  const PREFETCH_LOOKAHEAD_ROWS = 50;
+  const prefetchOlderHistory = async (roomId: string): Promise<boolean> => {
     try {
       const matrixService = getMatrixClientService();
+      // Opened before the SDK has read it: that says nothing about its history.
+      if (!(await waitForSdkRoom(roomId))) return false;
+      if (activeRoomId.value !== roomId) return false;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const matrixRoom = matrixService.getRoom(roomId) as any;
-      if (!matrixRoom) return false;
-      if (activeRoomId.value !== roomId) return false;
       const visit = roomVisitGeneration;
       const isAborted = () => roomVisitGeneration !== visit;
 
@@ -7330,20 +7541,27 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         if (isAborted()) return false;
       }
 
+      // A short window (a chat with only the messages of the first sync) takes
+      // the first page itself: one more, or the first scroll-up has to wait.
+      const windowIsFull = dexieMessages.value.length >= messageWindowSize.value;
+      const asked = takeFirstPage();
+      if (!asked) {
+        // A hole nearer to the newest messages is being loaded.
+        await afterMessages();
+        if (isAborted()) return false;
+      }
       try {
-        const paged = await pageOlderFromServer(roomId);
+        let paged = await pageOlderFromServer(roomId, asked);
+        if (paged && !windowIsFull && !isAborted()) paged = (await pageOlderFromServer(roomId)) ?? paged;
         if (paged !== undefined) return paged;
       } catch (e) {
         console.warn("[chat-store] prefetch /messages failed, falling back to scrollback:", e);
       }
+      if (isAborted()) return false;
 
       const prevCount = getTimelineEvents(matrixRoom).length;
-      try {
-        perfCount("net:scrollback");
-        await matrixService.scrollback(roomId, 25);
-      } catch {
-        return false;
-      }
+      perfCount("net:scrollback");
+      await matrixService.scrollback(roomId, 25);
 
       const newCount = getTimelineEvents(matrixRoom).length;
       if (newCount <= prevCount) return false; // no more history
@@ -7366,9 +7584,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       return true;
     } catch (e) {
       console.warn("[chat-store] prefetchNextBatch error:", e);
-      return false;
-    } finally {
-      prefetchInFlight = false;
+      throw e;
     }
   };
 
@@ -7459,7 +7675,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   };
 
   /** Set the server-confirmed event ID for an own reaction */
-  const setReactionEventId = (roomId: string, messageId: string, emoji: string, eventId: string) => {
+  const setReactionEventId = async (roomId: string, messageId: string, emoji: string, eventId: string): Promise<void> => {
     // In-memory update (fallback path)
     const roomMessages = messages.value[roomId];
     if (roomMessages) {
@@ -7472,7 +7688,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
     // Dexie write: persist the server event ID so removal works
     if (chatDbKitRef.value) {
-      chatDbKitRef.value.messages.getByEventId(messageId).then(local => {
+      await chatDbKitRef.value.messages.getByEventId(messageId).then(local => {
         if (!local?.reactions?.[emoji]) return;
         local.reactions[emoji].myEventId = eventId;
         return chatDbKitRef.value!.messages.updateReactions(messageId, local.reactions);
@@ -7483,7 +7699,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   };
 
   /** Optimistic add: instantly show a reaction before server confirms */
-  const optimisticAddReaction = (roomId: string, messageId: string, emoji: string, userAddress: string) => {
+  const optimisticAddReaction = async (roomId: string, messageId: string, emoji: string, userAddress: string): Promise<void> => {
     // In-memory update (fallback path)
     const roomMessages = messages.value[roomId];
     if (roomMessages) {
@@ -7505,7 +7721,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
     // Dexie write: liveQuery will auto-update UI
     if (chatDbKitRef.value) {
-      chatDbKitRef.value.messages.getByEventId(messageId).then(local => {
+      await chatDbKitRef.value.messages.getByEventId(messageId).then(local => {
         if (!local) return;
         const reactions = local.reactions ?? {};
         if (!reactions[emoji]) {
@@ -7528,7 +7744,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   };
 
   /** Optimistic remove: instantly hide a reaction before server confirms */
-  const optimisticRemoveReaction = (roomId: string, messageId: string, emoji: string, userAddress: string) => {
+  const optimisticRemoveReaction = async (roomId: string, messageId: string, emoji: string, userAddress: string): Promise<void> => {
     // In-memory update (fallback path)
     const roomMessages = messages.value[roomId];
     if (roomMessages) {
@@ -7547,7 +7763,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
     // Dexie write: liveQuery will auto-update UI
     if (chatDbKitRef.value) {
-      chatDbKitRef.value.messages.getByEventId(messageId).then(local => {
+      await chatDbKitRef.value.messages.getByEventId(messageId).then(local => {
         if (!local?.reactions?.[emoji]) return;
         const reactions = local.reactions;
         const rd = reactions[emoji];
@@ -7581,12 +7797,18 @@ export const useChatStore = defineStore(NAMESPACE, () => {
   const notifyInboundMessageIfBackground = (msg: Message, roomId: string): void => {
     if (isNative) return;
     if (msg.type === MessageType.system) return;
-    if (roomId === activeRoomId.value) return;
+    if (roomId === activeRoomId.value && !isAppLocked()) return;
     if (mutedRoomIds.value.has(roomId)) return;
     const myAddr = useAuthStore().address ?? "";
     if (msg.senderId && myAddr && msg.senderId === myAddr) return;
     const room = getRoomById(roomId);
     const fallbackBody = tRaw("notifications.newMessage");
+    const privacy = chatPrivacy(roomId);
+    if (privacy === "none") return;
+    if (privacy === "hidden") {
+      notifyNewMessage({ roomId, body: fallbackBody, fallbackTitle: tRaw("titleBar.appName") });
+      return;
+    }
     const rawBody = msg.content && msg.content !== "[encrypted]" ? msg.content : fallbackBody;
     // Group chats: the room name is the title and the author moves into the
     // body, so the banner shows which group the message came from.
@@ -7655,6 +7877,33 @@ export const useChatStore = defineStore(NAMESPACE, () => {
         roomId,
         JSON.stringify(raw),
       ).catch(logCatch("[chat-store] Live decryption enqueue"));
+    }
+  };
+
+  /** The server's copy of a message sent from this device: the chat has it already,
+   *  and learns its event ID and when the server got it. */
+  const acceptOwnEcho = async (
+    raw: Record<string, unknown>, roomId: string, clientId: string, myUserId: string,
+  ): Promise<boolean> => {
+    const kit = chatDbKitRef.value;
+    const eventId = raw.event_id as string;
+    const accepted = !!kit && await kit.messages.rememberOwnEcho({
+      roomId, eventId, clientId, senderId: matrixIdToAddress(myUserId), senderMatrixId: myUserId,
+      serverTs: raw.origin_server_ts as number | undefined,
+    });
+    if (accepted) await kit.eventWriter.applyPendingEdit(eventId, roomId);
+    return accepted;
+  };
+
+  /** Such a copy that the SDK has merged with its own, without a timeline event. */
+  const handleOwnEcho = async (event: unknown, roomId: string) => {
+    try {
+      const raw = getRawEvent(event);
+      const myUserId = getMatrixClientService().getUserId();
+      const clientId = raw && ownEventTransaction(raw, raw.event_id as string, roomId, myUserId);
+      if (clientId && myUserId) await acceptOwnEcho(raw, roomId, clientId, myUserId);
+    } catch (e) {
+      console.warn("[chat-store] own echo not stored:", e);
     }
   };
 
@@ -7892,15 +8141,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
           // Check if this is an echo of a message sent from THIS device.
           // Match by the SDK transaction or the original outgoing UUID.
           const transactionId = ownEventTransaction(raw, eventId, roomId, myUserId);
-          if (transactionId) {
-            const kit = chatDbKitRef.value;
-            if (await kit.messages.rememberOwnEcho({
-              roomId, eventId, clientId: transactionId, senderId: matrixIdToAddress(myUserId), senderMatrixId: myUserId,
-            })) {
-              await kit.eventWriter.applyPendingEdit(eventId, roomId);
-              return;
-            }
-          }
+          if (transactionId && await acceptOwnEcho(raw, roomId, transactionId, myUserId)) return;
 
           // Also check: if the eventId already exists in Dexie, skip (duplicate sync)
           const existing = await chatDbKitRef.value.messages.getByEventId(eventId);
@@ -8012,6 +8253,14 @@ export const useChatStore = defineStore(NAMESPACE, () => {
           }
           return;
         } catch { /* not valid transfer JSON, continue as text */ }
+      }
+
+      const pairingLine = buildPairingLine(raw, roomId, body, matrixService.isMe(raw.sender as string));
+      if (pairingLine) {
+        addMessage(roomId, pairingLine);
+        dexieWriteMessage(pairingLine, roomId, raw);
+        if (roomId === activeRoomId.value) advanceInboundWatermark(roomId, pairingLine.timestamp);
+        return;
       }
 
       // Detect external call-link messages encoded as JSON (WEE-57)
@@ -8153,11 +8402,21 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     roomId: string,
     eventId: string,
     receiptTs: number,
+    room?: { findEventById?: (id: string) => { getSender?: () => string | undefined; getTs?: () => number } | undefined },
   ): Promise<number> => {
     // 1. In-memory (fast path — works for active room)
     const roomMessages = messages.value[roomId];
     const msg = roomMessages?.find(m => m.id === eventId);
     if (msg?.timestamp) return msg.timestamp;
+
+    // The SDK reports a receipt for every message that comes in, from its author:
+    // a read per message of a catch-up. My own messages may be stored with the
+    // time of this device, so for them the stored row decides.
+    const event = room?.findEventById?.(eventId);
+    if (event?.getSender?.() !== getMatrixClientService().getUserId()) {
+      const sentAt = event?.getTs?.();
+      if (sentAt) return sentAt;
+    }
 
     // 2. Dexie (background rooms where messages.value is empty)
     if (chatDbKitRef.value) {
@@ -8201,7 +8460,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
             _setUnreadCount(roomId, 0, "ownReceipt");
 
             // Async: resolve precise timestamp, then commit watermark to Dexie
-            resolveReceiptTimestamp(roomId, eventId, receiptTs).then(timestamp => {
+            resolveReceiptTimestamp(roomId, eventId, receiptTs, roomObj).then(timestamp => {
               if (timestamp > 0 && chatDbKitRef.value) {
                 chatDbKitRef.value.rooms.markAsRead(roomId, timestamp).catch(logCatch("[chat-store] Own read receipt write"));
               }
@@ -8211,7 +8470,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
 
           // Other user's receipt → advance outbound watermark (they read our messages)
           if (chatDbKitRef.value) {
-            resolveReceiptTimestamp(roomId, eventId, receiptTs).then(timestamp => {
+            resolveReceiptTimestamp(roomId, eventId, receiptTs, roomObj).then(timestamp => {
               if (timestamp > 0 && chatDbKitRef.value) {
                 chatDbKitRef.value.eventWriter.writeReceipt({
                   eventId,
@@ -8544,11 +8803,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
       // Open Dexie DB directly — ChatDatabase constructor is synchronous,
       // actual DB open happens on first query (fast for local IndexedDB).
       const db = new ChatDatabase(address);
-      const localRooms = await db.rooms
-        .where("membership")
-        .anyOf(["join", "invite"])
-        .and((r: LocalRoom) => !r.isDeleted)
-        .toArray();
+      const localRooms = await new RoomRepository(db).getAllRooms();
       db.close();
 
       if (localRooms.length === 0 || rooms.value.length > 0) return;
@@ -8776,6 +9031,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     rooms.value = [];
     roomsMap.clear();
     activeRoomId.value = null;
+    roomVisitGeneration++;
     messages.value = {};
     typing.value = {};
     replyingTo.value = null;
@@ -8785,6 +9041,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     syncState.value = null;
     // WEE-55: reset the initial-sync lifecycle for the next login/account.
     initialSyncStatus.value = "loading";
+    firstSyncProgress.value = null;
     clearInitialSyncTimer();
     roomListEmptyAccepted.value = false;
     clearEmptyEscapeTimers();
@@ -8796,8 +9053,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     aliasUpdatedAtCache.value = {};
     selectionMode.value = false;
     selectedMessageIds.value = new Set();
-    forwardingMessage.value = null;
-    forwardingMessages.value = [];
+    clearForwards();
     pinnedMessages.value = [];
     pinnedMessageIndex.value = 0;
     pinnedRoomIds.value = new Set();
@@ -8830,6 +9086,15 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     _sortedRoomsRef.value = [];
     messageWindowSize.value = 50;
     lastReadReceiptSentTs.clear();
+    readBeforeAnswer.clear();
+    // The next account's first sync must build its own list, whatever the
+    // rebuild of this one is doing (it stops at its next step).
+    lastSyncState = null;
+    lastFullRefresh = 0;
+    fullRefreshInFlight = false;
+    roomListBuilding.value = false;
+    _suppressDexieRecompute = false;
+    _deferredChanges = [];
 
     // Clear localStorage account data
     localStorage.removeItem(_pinnedKey);
@@ -8854,20 +9119,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     enterDetachedMode,
     enterSelectionMode,
     exitSelectionMode,
-    forwardingMessage,
-    forwardingMessages,
-    forwardPickerRequested,
-    bulkForwardWithSenderInfo,
-    initForward,
-    initBulkForward,
-    saveBulkForwardDraft,
-    restoreBulkForwardDraft,
-    cancelBulkForward,
-    initExternalShare,
-    initPostForward,
-    cancelForward,
-    saveForwardDraft,
-    restoreForwardDraft,
+    ...forwards,
     getDisplayName,
     getCanonicalDisplayName,
     /** Read-only: lets name caches track getDisplayName's Matrix-name source. */
@@ -8887,6 +9139,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     handleRoomAccountData,
     handleReceiptEvent,
     handleRedactionEvent,
+    handleOwnEcho,
     handleTimelineEvent,
     exitDetachedMode,
     inviteMember,
@@ -8939,6 +9192,10 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     removeRoom,
     roomsInitialized,
     initialSyncStatus,
+    firstSyncProgress,
+    addNewestChats,
+    setFirstSyncProgress,
+    retryFirstSync,
     isRoomListAuthoritativeEmpty,
     isRoomListLoading,
     isRoomListLoadingSlow,
@@ -8968,6 +9225,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     setRoomPublic,
     setRoomTopic,
     setTypingUsers,
+    hiddenRooms,
     sortedRooms,
     unbanMember,
     toggleMuteRoom,
@@ -8994,6 +9252,7 @@ export const useChatStore = defineStore(NAMESPACE, () => {
     checkHistoryContinuity,
     scheduleContinuityChecks,
     refreshOpenedRoom,
+    waitForSdkRoom,
     endRoomOpenQuiet,
     backfillRoom,
     backfillActiveRoomId,

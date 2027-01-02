@@ -37,7 +37,6 @@ interface MockStore {
   getRoomMemberCount: () => number;
   getLocalAlias: (id: string) => string | null;
   saveForwardDraft: ReturnType<typeof vi.fn>;
-  saveBulkForwardDraft: ReturnType<typeof vi.fn>;
   setActiveRoom: ReturnType<typeof vi.fn>;
   exitSelectionMode: ReturnType<typeof vi.fn>;
   cancelForward: ReturnType<typeof vi.fn>;
@@ -50,7 +49,6 @@ const store: MockStore = {
   getRoomMemberCount: () => 0,
   getLocalAlias: () => null,
   saveForwardDraft: vi.fn(),
-  saveBulkForwardDraft: vi.fn(),
   setActiveRoom: vi.fn(),
   exitSelectionMode: vi.fn(),
   cancelForward: vi.fn(),

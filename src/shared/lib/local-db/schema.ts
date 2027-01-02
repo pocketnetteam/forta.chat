@@ -63,6 +63,13 @@ export interface LocalRoom {
   lastMessageSenderId?: string;
   lastMessageType?: MessageType;
   lastMessageEventId?: string;   // eventId of last message (for reaction cascade)
+  /** clientId of the last message if it was sent from this device: the server
+   *  gives it an event ID and a time of its own only later, see room-preview.ts.
+   *  Not indexed — no schema version bump. */
+  lastMessageClientId?: string;
+  /** `timestamp` of its row, by which the open chat sorts it and knows whether it
+   *  was read. Missing on entries written by older builds. */
+  lastMessageRowTs?: number;
   lastMessageReaction?: {        // last reaction on the last message
     emoji: string;
     senderAddress: string;
@@ -148,6 +155,11 @@ export interface LocalMessage {
   lastEditTs?: number;           // origin_server_ts of last applied edit (out-of-order guard)
   softDeleted: boolean;          // true = marked for deletion, pending sync
   deletedAt?: number;            // When soft-delete happened
+  /** Deleted for everyone when it may already have reached the server:
+   *  SyncEngine deletes it there as soon as the event ID is known. */
+  redactWhenConfirmed?: boolean;
+  /** Edited in that state: SyncEngine sends the new text as an edit then. */
+  editWhenConfirmed?: boolean;
 
   /** Upload progress 0-100 (only during media upload) */
   uploadProgress?: number;
@@ -190,8 +202,15 @@ export interface PendingOperation {
   createdAt: number;
   lastAttemptAt?: number;
   errorMessage?: string;
+  /** When the op was first given up since the user sent or retried it. */
+  failedAt?: number;
   /** Time already spent waiting for keys or an in-flight SDK send, across retries and restarts. */
   softWaitMs?: number;
+  /** The part of softWaitMs spent on participant keys. */
+  keyWaitMs?: number;
+  /** The event was handed to the network at least once, see SyncEngine.handOver.
+   *  Missing on rows of older builds, see mayHaveArrived. */
+  attempted?: boolean;
   clientId: string;              // Links to LocalMessage.clientId for dedup
   /**
    * Epoch-ms at which this op becomes eligible for execution again.
@@ -199,6 +218,12 @@ export interface PendingOperation {
    * backoff scheduler so that a delayed op does not hold up the queue.
    */
   nextAttemptAt?: number;
+}
+
+/** Whether the server may already have the event of this op: a request can
+ *  arrive although its answer is lost. */
+export function mayHaveArrived(op: PendingOperation): boolean {
+  return op.attempted ?? (op.status === "syncing" || op.retries > 0 || !!op.softWaitMs);
 }
 
 /** Key-value store for sync metadata */
@@ -219,6 +244,7 @@ export interface LocalAttachment {
   encryptionSecrets?: Record<string, unknown>;
   status: "local" | "uploading" | "uploaded" | "failed";
   uploadProgress?: number;       // 0-100
+  mp3Starts?: number;            // Conversions of this recording that were started (outgoing-voice.ts)
 }
 
 /** Listened voice message marker (persisted locally) */

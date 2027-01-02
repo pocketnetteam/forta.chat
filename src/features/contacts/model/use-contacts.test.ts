@@ -1,9 +1,11 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { setActivePinia } from "pinia";
 import { createTestingPinia } from "@pinia/testing";
 import { useChatStore } from "@/entities/chat";
+import { bindHiddenChats } from "@/shared/lib/hidden-chats";
 import { hexEncode, tetatetid } from "@/shared/lib/matrix/functions";
+import { seedAccounts, seedUnderSeparatePin } from "@/test-utils/locked-app";
 
 // Mock auth store
 vi.mock("@/entities/auth", () => ({
@@ -33,6 +35,8 @@ vi.mock("@/app/providers/initializers/app-initializer", () => ({
 // Mock MatrixClientService
 const mockCreateRoom = vi.fn();
 const mockJoinRoom = vi.fn();
+const mockFetchRoomState = vi.fn();
+const mockInvite = vi.fn(async () => undefined);
 const mockGetRooms = vi.fn((): any[] => []);
 const mockGetRoom = vi.fn(() => ({ selfMembership: "join" }));
 const mockSetPowerLevel = vi.fn();
@@ -46,6 +50,9 @@ vi.mock("@/entities/matrix", () => ({
     getUserId: () => "@" + hexEncode("PMyAddress123456789012345678901234").toLowerCase() + ":matrix.pocketnet.app",
     createRoom: mockCreateRoom,
     joinRoom: mockJoinRoom,
+    fetchRoomState: mockFetchRoomState,
+    invite: mockInvite,
+    hasAllRooms: () => true,
     getRooms: mockGetRooms,
     getRoom: mockGetRoom,
     setPowerLevel: mockSetPowerLevel,
@@ -116,21 +123,74 @@ describe("useContacts", () => {
 
   // ─── getOrCreateRoom — finds existing ───────────────────────
 
+  /** A private chat as the SDK has it. */
+  const sdkRoom = (roomId: string, theirs: string, mine = "join") => ({
+    roomId, name: "#" + EXPECTED_ALIAS, selfMembership: mine, getJoinRule: () => "invite",
+    getMembers: () => [
+      { userId: `@${MY_HEX}:matrix.pocketnet.app`, membership: mine },
+      { userId: `@${TARGET_HEX}:matrix.pocketnet.app`, membership: theirs },
+    ],
+  });
+
   describe("getOrCreateRoom — existing room", () => {
-    it("finds existing local room by canonical alias", async () => {
-      mockGetRooms.mockReturnValue([
-        {
-          roomId: "!existing:matrix.pocketnet.app",
-          getCanonicalAlias: () => `#${EXPECTED_ALIAS}:matrix.pocketnet.app`,
-          name: "#" + EXPECTED_ALIAS,
-          selfMembership: "join",
-        },
-      ]);
+    it("opens the chat there is and leaves its place on the list alone", async () => {
+      mockGetRooms.mockReturnValue([sdkRoom("!existing:matrix.pocketnet.app", "join")]);
+      chatStore.addRoom({
+        id: "!existing:matrix.pocketnet.app", name: "Target", unreadCount: 3, members: [], isGroup: false, updatedAt: 5,
+      });
 
       const roomId = await contacts.getOrCreateRoom(TARGET_ADDR);
 
       expect(roomId).toBe("!existing:matrix.pocketnet.app");
+      expect(chatStore.activeRoomId).toBe("!existing:matrix.pocketnet.app");
+      expect(chatStore.rooms[0].updatedAt).toBe(5);
       expect(mockCreateRoom).not.toHaveBeenCalled();
+      expect(mockInvite).not.toHaveBeenCalled();
+    });
+
+    it("accepts their invitation instead of making a second chat", async () => {
+      mockGetRooms.mockReturnValue([sdkRoom("!theirs:matrix.pocketnet.app", "join", "invite")]);
+      expect(await contacts.getOrCreateRoom(TARGET_ADDR)).toBe("!theirs:matrix.pocketnet.app");
+      expect(mockJoinRoom).toHaveBeenCalledWith("!theirs:matrix.pocketnet.app");
+      expect(mockCreateRoom).not.toHaveBeenCalled();
+    });
+
+    it("invites them again into a chat they have left", async () => {
+      mockGetRooms.mockReturnValue([sdkRoom("!left:matrix.pocketnet.app", "leave")]);
+      expect(await contacts.getOrCreateRoom(TARGET_ADDR)).toBe("!left:matrix.pocketnet.app");
+      expect(mockInvite).toHaveBeenCalledWith("!left:matrix.pocketnet.app", `@${TARGET_HEX}:matrix.pocketnet.app`);
+    });
+  });
+
+  // ─── hidden chats ───────────────────────────────────────────
+
+  describe("hidden chats", () => {
+    afterEach(() => {
+      bindHiddenChats(null);
+      seedAccounts();
+    });
+
+    it("says nothing about a chat that must not be mentioned under this PIN, and makes no second one", async () => {
+      await seedUnderSeparatePin(["!existing:matrix.pocketnet.app"]);
+      mockGetRooms.mockReturnValue([sdkRoom("!existing:matrix.pocketnet.app", "join")]);
+      expect(await contacts.getOrCreateRoom(TARGET_ADDR)).toBeNull();
+      expect(mockCreateRoom).not.toHaveBeenCalled();
+      expect(chatStore.activeRoomId).toBeNull();
+    });
+
+    it("sends no letter of a secret code anywhere, and stops the search that ran before it", async () => {
+      let answer: (users: never[]) => void = () => undefined;
+      mockRpcSearchUsers.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+      const running = contacts.searchUsers("anna");
+      await vi.waitFor(() => expect(mockRpcSearchUsers).toHaveBeenCalledOnce());
+      vi.clearAllMocks();
+      for (const text of ["*", "*g", " *green7"]) await contacts.searchUsers(text);
+      expect([contacts.isSearching.value, contacts.searchResults.value]).toEqual([false, []]);
+      answer([]);
+      await running;
+      for (const asked of [mockRpcSearchUsers, mockSearchUserDirectory, mockCacheGet, mockCachePut]) {
+        expect(JSON.stringify(asked.mock.calls)).not.toContain("*");
+      }
     });
   });
 
@@ -169,6 +229,12 @@ describe("useContacts", () => {
       mockGetRooms.mockReturnValue([]);
       mockCreateRoom.mockRejectedValue({ errcode: "M_ROOM_IN_USE" });
       mockJoinRoom.mockResolvedValue({ room_id: "!rejoined:matrix.pocketnet.app" });
+      mockFetchRoomState.mockResolvedValue([
+        { type: "m.room.name", state_key: "", content: { name: "#" + EXPECTED_ALIAS } },
+        { type: "m.room.join_rules", state_key: "", content: { join_rule: "invite" } },
+        { type: "m.room.member", state_key: `@${MY_HEX}:matrix.pocketnet.app`, content: { membership: "join" } },
+        { type: "m.room.member", state_key: `@${TARGET_HEX}:matrix.pocketnet.app`, content: { membership: "join" } },
+      ]);
 
       const roomId = await contacts.getOrCreateRoom(TARGET_ADDR);
 

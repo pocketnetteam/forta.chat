@@ -25,6 +25,8 @@ export interface ConnectMatrixWithRetryOptions {
   onAttempt?: (attempt: number, maxAttempts: number) => void;
   /** Per-attempt failure hook with the captured error. */
   onAttemptFail?: (attempt: number, error: unknown) => void;
+  /** True once the account signed out or was switched: no further attempt, no hooks. */
+  isCancelled?: () => boolean;
 }
 
 export interface ConnectMatrixWithRetryResult {
@@ -73,6 +75,7 @@ export async function connectMatrixWithRetry(
   let lastError: unknown = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (options.isCancelled?.()) return { ready: false, attempts: attempt - 1, lastError };
     options.onAttempt?.(attempt, maxAttempts);
 
     try {
@@ -96,6 +99,7 @@ export async function connectMatrixWithRetry(
       lastError = e;
     }
 
+    if (options.isCancelled?.()) return { ready: false, attempts: attempt, lastError };
     options.onAttemptFail?.(attempt, lastError);
 
     if (attempt < maxAttempts) {

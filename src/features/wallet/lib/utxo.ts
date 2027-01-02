@@ -20,6 +20,9 @@ export interface UTXO {
   confirmations: number;
 }
 
+/** A coin as a payment keeps it: `txid:vout`. */
+export const coinId = (coin: Pick<UTXO, "txid" | "vout">): string => `${coin.txid}:${coin.vout}`;
+
 export const SATOSHI = 100_000_000;
 export const DUST_LIMIT = 700; // satoshis
 
@@ -49,15 +52,18 @@ export const ERR_TOO_MANY_INPUTS = "TOO_MANY_INPUTS";
 
 /**
  * Select UTXOs (largest first) to cover `targetSat`, capped at {@link MAX_INPUTS}.
- * Returns `[selected, totalSat]`.
+ * Returns `[selected, totalSat]`. `firstCoin` is always taken, and first, whether
+ * it is among them or not.
  *
  * Throws `"Insufficient balance"` when the UTXOs genuinely can't cover the
  * target, or {@link ERR_TOO_MANY_INPUTS} when only the per-tx input cap (not
  * the balance) is the limiting factor.
  */
-export function selectUtxos(utxos: UTXO[], targetSat: number): [UTXO[], number] {
+export function selectUtxos(utxos: UTXO[], targetSat: number, firstCoin?: UTXO): [UTXO[], number] {
+  const others = utxos.filter((u) => !firstCoin || coinId(u) !== coinId(firstCoin));
   // Sort by amount descending — prefer fewer, larger UTXOs
-  const sorted = [...utxos].sort((a, b) => b.amountSat - a.amountSat);
+  others.sort((a, b) => b.amountSat - a.amountSat);
+  const sorted = firstCoin ? [firstCoin, ...others] : others;
   const selected: UTXO[] = [];
   let sum = 0;
   for (const u of sorted) {

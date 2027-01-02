@@ -4,7 +4,7 @@ import { MessageType } from "@/entities/chat/model/types";
 import { MISSING_ATTACHMENT_ERROR } from "../upload-error";
 import {
   createOutboundHarness, DEFAULT_ROOM_ID, DEFAULT_SENDER, deferred,
-  disposeSyncEngineHarness, kickOpDue, networkFault, seedRoom, sendTextViaQueue,
+  disposeSyncEngineHarness, kickOpDue, networkFault, pass, seedRoom, sendTextViaQueue,
   waitUntilMessageStatus, waitUntilOpGone, waitUntilOpStatus, type OutboundHarness,
 } from "./sync-engine-test-helpers";
 
@@ -151,7 +151,7 @@ describe("SyncEngine — interrupted voice sends", () => {
     const first = await voice();
     const next = await sendTextViaQueue(h, "next");
     for (let i = 0; i < 300; i++) {
-      await vi.advanceTimersByTimeAsync(500);
+      await pass(500, 500);
       if ((await h.messages.getByClientId(next.clientId))?.status === "synced") break;
     }
     expect((await h.messages.getByClientId(first.clientId))?.status).toBe("failed");
@@ -196,7 +196,7 @@ describe("SyncEngine — interrupted voice sends", () => {
     expect(matrix.sendEncryptedText).not.toHaveBeenCalled();
   });
 
-  it("a stalled room lookup releases the next send and cannot start a late upload", async () => {
+  it("a stalled room lookup is tried again: voice and text leave in order, the late lookup starts nothing", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
     const stalled = deferred<void>();
     h.roomCrypto.ensureMembers.mockReturnValueOnce(stalled.promise);
@@ -206,11 +206,11 @@ describe("SyncEngine — interrupted voice sends", () => {
       await vi.advanceTimersByTimeAsync(500);
       if ((await h.messages.getByClientId(next.clientId))?.status === "synced") break;
     }
-    expect((await h.messages.getByClientId(first.clientId))?.status).toBe("failed");
+    expect((await h.messages.getByClientId(first.clientId))?.status).toBe("synced");
     expect((await h.messages.getByClientId(next.clientId))?.status).toBe("synced");
     stalled.resolve();
     await vi.advanceTimersByTimeAsync(5000);
-    expect(matrix.uploadContent).not.toHaveBeenCalled();
-    expect(matrix.sendEncryptedText.mock.calls.map(call => call[2])).toEqual([next.clientId]);
+    expect(matrix.uploadContent).toHaveBeenCalledTimes(1);
+    expect(matrix.sendEncryptedText.mock.calls.map(call => call[2])).toEqual([first.clientId, next.clientId]);
   });
 });

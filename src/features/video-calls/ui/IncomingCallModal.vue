@@ -2,6 +2,7 @@
 import { useCallStore, CallStatus } from "@/entities/call";
 import { UserAvatar } from "@/entities/user";
 import { useCallService } from "../model/call-service";
+import { useCallIdentity } from "../model/use-call-identity";
 import { isNative } from "@/shared/lib/platform";
 import { useAndroidBackHandler } from "@/shared/lib/composables/use-android-back-handler";
 
@@ -10,6 +11,7 @@ const INCOMING_TIMEOUT_SECONDS = 30;
 const callStore = useCallStore();
 const callService = useCallService();
 const { t } = useI18n();
+const { name, address } = useCallIdentity();
 
 const show = computed(
   // On native, incoming call UI is handled by IncomingCallActivity (ConnectionService)
@@ -94,6 +96,7 @@ onUnmounted(() => {
     <Transition name="fade">
       <div
         v-if="show"
+        data-lock-layer
         class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm safe-all"
       >
         <div class="flex flex-col items-center gap-6">
@@ -103,7 +106,7 @@ onUnmounted(() => {
             <div class="absolute -inset-2 animate-pulse rounded-full bg-color-good/20" style="animation-duration: 1.5s" />
             <UserAvatar
               v-if="callStore.activeCall"
-              :address="callStore.activeCall.peerAddress"
+              :address="address"
               size="xl"
             />
           </div>
@@ -111,7 +114,7 @@ onUnmounted(() => {
           <!-- Caller info -->
           <div class="text-center">
             <h3 class="text-xl font-bold text-white">
-              {{ callStore.activeCall?.peerName }}
+              {{ name }}
             </h3>
             <p class="mt-1 text-sm text-white/70">
               {{

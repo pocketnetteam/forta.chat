@@ -1,11 +1,12 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 const interruptVoicePlayback = vi.fn();
 vi.mock("./use-audio-playback", () => ({
   interruptVoicePlayback: () => interruptVoicePlayback(),
 }));
 
+import { stubRecording } from "./__tests__/recording-test-stubs";
 import { useVoiceRecorder } from "./use-voice-recorder";
 
 describe("useVoiceRecorder — getUserMedia constraints", () => {
@@ -72,33 +73,87 @@ describe("useVoiceRecorder — voice playback", () => {
   });
 });
 
+// Regression: the screen of a phone stood still for 1.5 s after each recording
+// longer than 5 s. A live AudioContext waits for the loudspeaker on the main
+// thread, and Android answers only once the microphone is closed.
+describe("useVoiceRecorder — length of the recording", () => {
+  let device: ReturnType<typeof stubRecording>;
+  const decode = vi.fn(() => new Promise(() => {}));
+  beforeEach(() => {
+    decode.mockClear();
+    device = stubRecording();
+    vi.stubGlobal("OfflineAudioContext", class { decodeAudioData = decode; });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("comes from the clock: neither the loudspeaker nor a decoder is asked", async () => {
+    const recorder = useVoiceRecorder();
+    await recorder.startRecording();
+    expect((await recorder.stopAndSend())?.duration).toBe(5);
+    expect(device.openAudioContext).toHaveBeenCalledOnce(); // the moving bars
+    // Decoding a long recording may bring the app down, and it is not saved yet.
+    expect(decode).not.toHaveBeenCalled();
+  });
+
+  it("is that of the recording, not of the time spent in the preview, which is sent once", async () => {
+    const recorder = useVoiceRecorder();
+    await recorder.startRecording();
+    await recorder.stopAndPreview();
+    device.pass(60); // the user listens to it
+    const [first, second] = await Promise.all([recorder.sendPreview(), recorder.sendPreview()]);
+    expect(first?.duration).toBe(5);
+    expect(second).toBeNull();
+    expect(recorder.state.value).toBe("idle");
+    expect(decode).not.toHaveBeenCalled();
+  });
+});
+
+// Regression: nothing was sent, and nothing was said about it.
+describe("useVoiceRecorder — a recording that the device ends (a headset is switched off)", () => {
+  let device: ReturnType<typeof stubRecording>;
+  let recorder: ReturnType<typeof useVoiceRecorder>;
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    device = stubRecording();
+    recorder = useVoiceRecorder();
+    await recorder.startRecording();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("waits in the preview", async () => {
+    recorder.lock();
+    device.loseMicrophone();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(recorder.state.value).toBe("preview");
+    expect(device.isMicrophoneOn()).toBe(false);
+    const voice = await recorder.sendPreview();
+    expect(voice?.duration).toBe(5);
+    expect(await voice?.file.text()).toBe("recorded");
+  });
+
+  it.each([["at the same moment", 0], ["later", 200]])("is sent when the finger is lifted %s", async (_when, ms) => {
+    device.loseMicrophone();
+    await vi.advanceTimersByTimeAsync(ms);
+    const sending = recorder.stopAndSend();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await (await sending)?.file.text()).toBe("recorded");
+    expect(recorder.state.value).toBe("idle");
+    expect(await recorder.sendPreview()).toBeNull();
+  });
+
+  it("a recording is sent once, even if its end is reported twice", async () => {
+    const sending = Promise.all([recorder.stopAndSend(), recorder.stopAndSend()]);
+    await vi.advanceTimersByTimeAsync(200);
+    expect((await sending).map(Boolean)).toEqual([true, false]);
+  });
+});
+
 // Regression: only the last 50 samples (2.5 s) were sent, so a voice ending in
 // silence got a waveform of zeros — a row of equal dots.
 describe("useVoiceRecorder — sent waveform", () => {
-  it("uses the recording counter only once if Android never finishes decoding a preview", async () => {
-    vi.useFakeTimers();
-    const close = vi.fn(async () => {});
-    vi.stubGlobal("AudioContext", class {
-      decodeAudioData() { return new Promise(() => {}); }
-      close = close;
-    });
-    try {
-      const recorder = useVoiceRecorder();
-      recorder.recordedBlob.value = new Blob(["voice"], { type: "audio/webm" });
-      recorder.duration.value = 15;
-      recorder.state.value = "preview";
-      const first = recorder.sendPreview();
-      await expect(recorder.sendPreview()).resolves.toBeNull();
-      await vi.advanceTimersByTimeAsync(3100);
-      expect((await first)?.duration).toBe(15);
-      expect(recorder.state.value).toBe("idle");
-      expect(close).toHaveBeenCalledOnce();
-    } finally {
-      vi.useRealTimers();
-      vi.unstubAllGlobals();
-    }
-  });
-
   it("covers the whole recording, not its last 2.5 seconds", async () => {
     vi.useFakeTimers();
     let level = 255;
@@ -107,7 +162,6 @@ describe("useVoiceRecorder — sent waveform", () => {
       createAnalyser() {
         return { fftSize: 0, frequencyBinCount: 4, getByteFrequencyData: (a: Uint8Array) => a.fill(level) };
       }
-      async decodeAudioData() { return { duration: 5 }; }
       close() {}
     }
     vi.stubGlobal("AudioContext", FakeAudioContext);

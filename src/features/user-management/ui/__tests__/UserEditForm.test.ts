@@ -62,6 +62,7 @@ function makeWrapper() {
       stubs: {
         Spinner: { template: "<span />" },
         ShowPrivateKeyDialog: { template: "<div class='show-pk-stub' />", props: ["show"] },
+        ShareProfileQrButton: true, // needs the store of the QR screens, tested there
       },
     },
   });

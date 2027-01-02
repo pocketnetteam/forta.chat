@@ -80,7 +80,9 @@ export function buildForwardSharePlan(fwd: ForwardingMessage, getAlias?: GetAlia
   if (fwd.roomId === POST_SHARE_ROOM_ID) {
     return { url: bastyonLinksToHttps(fwd.content.trim()), files: [] };
   }
-  return buildMessagesSharePlan([{ ...fwd, timestamp: fwd.sourceTimestamp ?? 0 }], getAlias);
+  // A file decrypts with the key of who sent it, not of its original author.
+  const source = { ...fwd, senderId: fwd.sourceSenderId ?? fwd.senderId, timestamp: fwd.sourceTimestamp ?? 0 };
+  return buildMessagesSharePlan([source], getAlias);
 }
 
 /** Whether the plan has anything to share. */

@@ -1,6 +1,7 @@
 import type { ChatDatabase, DecryptionJob, LocalMessage } from "./schema";
 import type { RoomRepository } from "./room-repository";
 import { MessageType } from "@/entities/chat/model/types";
+import { PAIRING_LINE_CONTENT, pairingSystemMeta } from "@/shared/lib/bastywin-pair";
 import { cryptoDebug } from "@/shared/lib/utils/crypto-debug";
 import { eventKeyAddresses } from "@/shared/lib/matrix/pcrypto-recipients";
 
@@ -94,6 +95,7 @@ export class DecryptionWorker {
     private roomRepo?: RoomRepository,
     private fetchRawEvent?: FetchRawEvent,
     private preloadKeys?: PreloadKeys,
+    private myAddress?: string,
   ) {}
 
   /** Enqueue a failed decryption for retry. Idempotent — skips if eventId already queued. */
@@ -157,16 +159,7 @@ export class DecryptionWorker {
       if (!roomCrypto) return false;
 
       const result = await roomCrypto.decryptEvent(raw);
-      await this.db.messages.update(msg.localId!, {
-        content: result.body,
-        decryptionStatus: "ok",
-        encryptedBody: undefined,
-      });
-      if (this.roomRepo) {
-        await this.updateRoomPreviewIfLatest(
-          msg.roomId, eventId, result.body, msg.senderId, msg.type, msg.timestamp,
-        );
-      }
+      await this.writeDecrypted(msg, eventId, result.body);
       const job = await this.db.decryptionQueue.where("eventId").equals(eventId).first();
       if (job && job.status !== "processing") await this.db.decryptionQueue.delete(job.id!);
       return true;
@@ -354,9 +347,13 @@ export class DecryptionWorker {
   }
 
   /** Retry ALL jobs for a room (called when new keys arrive). Resets attempts. */
-  async retryForRoom(roomId: string): Promise<void> {
+  retryForRoom(roomId: string): Promise<void> {
+    return this.retryForRooms([roomId]);
+  }
+
+  async retryForRooms(roomIds: readonly string[]): Promise<void> {
     await this.db.decryptionQueue
-      .where("roomId").equals(roomId)
+      .where("roomId").anyOf(roomIds)
       .filter(j => j.status !== "processing" && !isUndecryptableJob(j))
       .modify({
         status: "queued",
@@ -405,11 +402,11 @@ export class DecryptionWorker {
    * Re-queue ONLY the newest still-encrypted message per room — used for the
    * sidebar preview instead of decrypting the whole backlog.
    *
-   * `roomId` given: newest stuck (pending OR failed) message of that one room —
+   * `rooms` given: newest stuck (pending OR failed) message of each of them —
    * called when keys arrive / a room activates, so the preview recovers without
    * dragging the room's entire history through the crypto worker.
    *
-   * `roomId` omitted: newest `pending` message of EACH room — the boot sweep.
+   * `rooms` omitted: newest `pending` message of EACH room — the boot sweep.
    * "failed" is terminal (MAX_ATTEMPTS reached), so the boot sweep leaves it;
    * only a room-scoped call (key arrival / room open) resurrects it.
    *
@@ -420,15 +417,17 @@ export class DecryptionWorker {
    * Reads go through `[roomId+decryptionStatus+timestamp]`: one reverse seek
    * per room and status, never a scan of the table or of a room's history.
    */
-  async recoverLatestStuckMessages(roomId?: string): Promise<number> {
+  async recoverLatestStuckMessages(rooms?: string | readonly string[]): Promise<number> {
     const latest: LocalMessage[] = [];
-    if (roomId) {
-      const pending = await this.newestStuck(roomId, "pending");
-      const failed = await this.newestStuck(roomId, "failed");
-      const newest = pending && failed
-        ? (failed.timestamp > pending.timestamp ? failed : pending)
-        : pending ?? failed;
-      if (newest) latest.push(newest);
+    if (rooms) {
+      const roomIds = typeof rooms === "string" ? [rooms] : rooms;
+      await this.db.transaction("r", this.db.messages, () => Promise.all(roomIds.map(async (roomId) => {
+        const [pending, failed] = await Promise.all([this.newestStuck(roomId, "pending"), this.newestStuck(roomId, "failed")]);
+        const newest = pending && failed
+          ? (failed.timestamp > pending.timestamp ? failed : pending)
+          : pending ?? failed;
+        if (newest) latest.push(newest);
+      })));
     } else {
       for (const room of await this.roomsWithDecryptionStatus()) {
         const m = await this.newestStuck(room, "pending");
@@ -594,6 +593,26 @@ export class DecryptionWorker {
     }
   }
 
+  /** Put the plaintext on the row, and in the chat list if this is the room's
+   *  latest message. A Bastywin pairing message becomes a small system line. */
+  private async writeDecrypted(msg: LocalMessage, eventId: string, body: string): Promise<void> {
+    const systemMeta = pairingSystemMeta({
+      roomId: msg.roomId, senderId: msg.senderId, isOwn: msg.senderId === this.myAddress, body,
+    }) ?? undefined;
+    const line = systemMeta && { content: PAIRING_LINE_CONTENT, type: MessageType.system, systemMeta };
+    await this.db.messages.update(msg.localId!, {
+      content: body,
+      decryptionStatus: "ok",
+      encryptedBody: undefined,
+      ...line,
+    });
+    if (this.roomRepo) {
+      await this.db.transaction("rw", [this.db.messages, this.db.rooms], () => this.updateRoomPreviewIfLatest(
+        msg.roomId, eventId, line?.content ?? body, msg.senderId, line?.type ?? msg.type, msg.timestamp, systemMeta,
+      ));
+    }
+  }
+
   /** Commit a successful decrypt — runs inside the tick's commit transaction. */
   private async commitSuccess(job: DecryptionJob, body: string): Promise<void> {
     // Update message content in DB
@@ -608,16 +627,7 @@ export class DecryptionWorker {
       return;
     }
 
-    await this.db.messages.update(msg.localId!, {
-      content: body,
-      decryptionStatus: "ok",
-      encryptedBody: undefined,
-    });
-
-    // Update room preview if this is the latest message
-    if (this.roomRepo) {
-      await this.updateRoomPreviewIfLatest(msg.roomId, msg.eventId!, body, msg.senderId, msg.type, msg.timestamp);
-    }
+    await this.writeDecrypted(msg, msg.eventId!, body);
 
     // Clear room-level decryption status
     try {
@@ -698,6 +708,7 @@ export class DecryptionWorker {
     senderId: string,
     type: MessageType,
     timestamp: number,
+    systemMeta?: LocalMessage["systemMeta"],
   ): Promise<void> {
     if (!this.roomRepo) return;
     try {
@@ -718,7 +729,7 @@ export class DecryptionWorker {
         else if (type === MessageType.audio) preview = "[voice message]";
         else if (type === MessageType.file) preview = "[file]";
         else if (type === MessageType.poll) preview = "[poll]";
-        await this.roomRepo.updateLastMessage(roomId, preview, timestamp, senderId, type, eventId);
+        await this.roomRepo.updateLastMessage(roomId, preview, timestamp, senderId, type, eventId, undefined, systemMeta);
       }
     } catch {
       // Non-critical — preview will be stale but messages still visible

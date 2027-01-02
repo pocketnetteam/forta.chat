@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { mount, flushPromises } from "@vue/test-utils";
-import { reactive } from "vue";
+import { reactive, shallowRef } from "vue";
 
 /**
  * Regression: an image opened a second time showed a blank black screen.
@@ -55,11 +55,12 @@ const makeMessage = (id: string): MockMessage => ({
 const videoMessage = { ...makeMessage("v1"), type: "video", content: "v1.mp4" };
 videoMessage.fileInfo = { name: "v1.mp4", type: "video/mp4", size: 20, url: "mxc://server/v1" };
 
-const mediaMessages = [makeMessage("m1"), makeMessage("m2"), videoMessage];
+const firstWindow = [makeMessage("m1"), makeMessage("m2"), videoMessage];
+const mediaMessages = shallowRef(firstWindow);
 
 vi.mock("@/entities/chat", () => ({
   MessageType: { text: "text", image: "image", video: "video", audio: "audio", file: "file" },
-  useChatStore: () => ({ activeMediaMessages: mediaMessages }),
+  useChatStore: () => ({ get activeMediaMessages() { return mediaMessages.value; } }),
 }));
 
 // --- useFileDownload mock: per-instance reactive states + a minting download ---
@@ -118,8 +119,31 @@ const close = async (wrapper: ReturnType<typeof mountViewer>) => {
 beforeEach(() => {
   states.clear();
   mintCounter = 0;
+  mediaMessages.value = firstWindow;
   download.mockClear();
   invalidateDownloadCache.mockClear();
+});
+
+describe("MediaViewer — older history arrives", () => {
+  const olderPage = () => { mediaMessages.value = [makeMessage("old"), ...firstWindow]; };
+
+  it("downloads nothing while it is closed", async () => {
+    const wrapper = mountViewer();
+    olderPage();
+    await flushPromises();
+    expect(download).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("stays on the photo being looked at", async () => {
+    const wrapper = mountViewer();
+    await openWith(wrapper, "m2");
+    olderPage();
+    await flushPromises();
+    expect(wrapper.find("img").attributes("src")).toBe("blob:client_m2/1");
+    expect(download).toHaveBeenCalledTimes(1);
+    wrapper.unmount();
+  });
 });
 
 describe("MediaViewer — reopening the same image", () => {

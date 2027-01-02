@@ -280,7 +280,7 @@ class CallConnectionService : ConnectionService() {
         val hasVideo = extras.getBoolean("hasVideo", false)
         val roomId = extras.getString("roomId", "")
 
-        Log.d(TAG, "onCreateIncomingConnection: callId=$callId, caller=$callerName, roomId=$roomId")
+        Log.d(TAG, "onCreateIncomingConnection: callId=$callId, roomId=$roomId")
 
         // The caller's hangup can be handled between the invite push asking
         // Telecom for this connection and Telecom creating it: nothing was
@@ -410,7 +410,7 @@ class CallConnectionService : ConnectionService() {
         val callId = extras.getString("callId", "").ifEmpty { nested.getString("callId", "") }
         val callerName = extras.getString("callerName", "").ifEmpty { nested.getString("callerName", "") }
 
-        Log.d(TAG, "onCreateOutgoingConnection: callId=$callId, callee=$callerName")
+        Log.d(TAG, "onCreateOutgoingConnection: callId=$callId")
 
         val connection = CallConnection(applicationContext, callId)
         connection.setCallerDisplayName(callerName, TelecomManager.PRESENTATION_ALLOWED)

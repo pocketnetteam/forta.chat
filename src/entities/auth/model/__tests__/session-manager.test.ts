@@ -1,5 +1,8 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import { vaultDisk } from "@/shared/lib/vault";
+import { resetCurrentVaultForTests, setCurrentVault } from "@/shared/lib/vault/current-vault";
+import type { Vault } from "@/shared/lib/vault/vault";
 import { SessionManager } from "../session-manager";
 import type { StoredSession } from "../session-manager";
 
@@ -13,6 +16,19 @@ describe("SessionManager", () => {
   beforeEach(() => {
     localStorage.clear();
     sm = new SessionManager();
+  });
+
+  // --- saved ---
+
+  it("saved() waits for the vault, and without a PIN for the copy that was kept of one", async () => {
+    const followPlain = vi.spyOn(vaultDisk, "followPlain").mockResolvedValue();
+    const flush = vi.fn(async () => undefined);
+    setCurrentVault({ flush } as unknown as Vault);
+    await sm.saved();
+    expect([flush.mock.calls.length, followPlain.mock.calls.length]).toEqual([1, 0]);
+    resetCurrentVaultForTests();
+    await sm.saved();
+    expect([flush.mock.calls.length, followPlain.mock.calls.length]).toEqual([1, 1]);
   });
 
   // --- migrate ---

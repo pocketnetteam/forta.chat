@@ -476,6 +476,24 @@ describe("DecryptionWorker", () => {
       worker.dispose();
     });
 
+    it("a message that comes while the last one is decrypted takes its place", async () => {
+      const { worker, roomRepo } = makeWorkerWithRoomRepo(db);
+      for (let round = 0; round < 30; round++) {
+        await db.messages.clear();
+        await db.rooms.put({ id: "!r1", lastMessageEventId: "$old", lastMessagePreview: "[encrypted]", lastMessageTimestamp: 1000 } as any);
+        await db.messages.add({ eventId: "$old", roomId: "!r1", timestamp: 1000, content: "[encrypted]", encryptedBody: "{}", decryptionStatus: "pending" } as any);
+        const decrypted = worker.decryptMessageNow("$old");
+        for (let i = 0; i < round; i++) await new Promise((resolve) => setImmediate(resolve));
+        await db.transaction("rw", [db.messages, db.rooms], async () => {
+          await db.messages.add({ eventId: "$new", roomId: "!r1", timestamp: 2000, content: "new" } as any);
+          await roomRepo.updateLastMessage("!r1", "new", 2000, "peer", "text", "$new");
+        });
+        await decrypted;
+        expect((await db.rooms.get("!r1"))?.lastMessagePreview).toBe("new");
+      }
+      worker.dispose();
+    });
+
     it("decrypting a non-latest backlog message never touches the preview", async () => {
       const { worker, roomRepo } = makeWorkerWithRoomRepo(db);
       await db.rooms.add({
@@ -534,6 +552,21 @@ describe("DecryptionWorker", () => {
       expect(count).toBe(1);
       const queued = await db.decryptionQueue.toArray();
       expect(queued.map((j) => j.eventId)).toEqual(["$new"]);
+      worker.dispose();
+    });
+
+    it("takes many rooms in one read, each at its own newest message", async () => {
+      const { worker } = makeWorker(db);
+      await db.messages.bulkAdd([
+        { eventId: "$1old", roomId: "!r1", timestamp: 1, content: "[encrypted]", decryptionStatus: "failed", encryptedBody: '{}' },
+        { eventId: "$1new", roomId: "!r1", timestamp: 5, content: "[encrypted]", decryptionStatus: "pending", encryptedBody: '{}' },
+        { eventId: "$2", roomId: "!r2", timestamp: 2, content: "[encrypted]", decryptionStatus: "failed", encryptedBody: '{}' },
+        { eventId: "$3", roomId: "!r3", timestamp: 3, content: "[encrypted]", decryptionStatus: "pending", encryptedBody: '{}' },
+      ] as any);
+      const transaction = vi.spyOn(db, "transaction");
+      expect(await worker.recoverLatestStuckMessages(["!r1", "!r2", "!empty"])).toBe(2);
+      expect(transaction.mock.calls.filter(([mode]) => mode === "r")).toHaveLength(1);
+      expect((await db.decryptionQueue.toArray()).map((j) => j.eventId).sort()).toEqual(["$1new", "$2"]);
       worker.dispose();
     });
 

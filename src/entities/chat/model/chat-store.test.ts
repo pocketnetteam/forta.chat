@@ -563,6 +563,44 @@ describe("chat-store", () => {
     });
   });
 
+  describe("handleReceiptEvent for a chat that is not open", () => {
+    const roomId = "!r1:server";
+    const receipt = (id: string) => ({ getContent: () => ({ [id]: { "m.read": { "@other:server": { ts: 9_000 } } } }) });
+    /** What the SDK has of the room: a message of the other person and one of mine. */
+    const room = {
+      roomId,
+      findEventById: (id: string) => id === "$theirs" ? { getSender: () => "@other:server", getTs: () => 5_000 }
+        : id === "$mine" ? { getSender: () => "@me:server", getTs: () => 6_000 } : undefined,
+    };
+    const getByEventId = vi.fn(async () => ({ timestamp: 6_100 })); // written with the time of this device
+    const writeReceipt = vi.fn(async (_receipt: { timestamp: number }) => {});
+
+    beforeEach(() => {
+      mockGetUserIdFn.mockReturnValue("@me:server");
+      getByEventId.mockClear();
+      writeReceipt.mockClear();
+      store.setChatDbKit({
+        rooms: { getAllRooms: async () => [], observeRoomChanges: () => () => {}, bulkSyncRooms: async () => {} },
+        messages: { getByEventId },
+        eventWriter: { enableBatching: vi.fn(), writeReceipt },
+      } as never);
+      store.addRoom(makeRoom({ id: roomId }));
+    });
+
+    it("takes the time of a message of theirs from the SDK, not from the database", async () => {
+      store.handleReceiptEvent(receipt("$theirs"), room);
+      await vi.waitFor(() => expect(writeReceipt).toHaveBeenCalledOnce());
+      expect(writeReceipt.mock.calls[0][0].timestamp).toBe(5_000);
+      expect(getByEventId).not.toHaveBeenCalled();
+    });
+
+    it("takes the time of my own message as it is stored, or it would not show as read", async () => {
+      store.handleReceiptEvent(receipt("$mine"), room);
+      await vi.waitFor(() => expect(writeReceipt).toHaveBeenCalledOnce());
+      expect(writeReceipt.mock.calls[0][0].timestamp).toBe(6_100);
+    });
+  });
+
   // ─── Large room list sort baseline ─────────────────────────────
   describe("large room list sort baseline", () => {
     it("100 rooms sort correctly by updatedAt descending after bulk assignment", () => {

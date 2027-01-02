@@ -3,6 +3,7 @@ import { ref, computed, onMounted, onUnmounted, watch } from "vue";
 import type { Message } from "@/entities/chat";
 import { useFileDownload } from "../model/use-file-download";
 import { useVideoStatePreservation } from "@/shared/lib/composables/use-video-state-preservation";
+import { useLazyLoad } from "@/shared/lib/use-lazy-load";
 import { BLANK_VIDEO_POSTER } from "@/shared/lib/video-poster";
 
 interface Props {
@@ -17,7 +18,7 @@ const fileCacheKey = computed(() => props.message._key || props.message.id);
 const fileState = computed(() => getState(fileCacheKey.value));
 
 const videoEl = ref<HTMLVideoElement | null>(null);
-const containerEl = ref<HTMLDivElement | null>(null);
+const containerEl = ref<HTMLDivElement>();
 const isPlaying = ref(false);
 const isMuted = ref(true);
 const currentTime = ref(0);
@@ -58,7 +59,7 @@ const setupObserver = () => {
   if (!containerEl.value) return;
   observer = new IntersectionObserver(
     (entries) => {
-      const entry = entries[0];
+      const entry = entries[entries.length - 1];
       if (!entry || !videoEl.value || !isLoaded.value) return;
       if (entry.isIntersecting) {
         videoEl.value.play().then(() => { isPlaying.value = true; showPlayIcon.value = false; }).catch(() => {});
@@ -107,10 +108,13 @@ watch(videoSrc, (url) => {
   if (url && videoEl.value) { videoEl.value.src = url; videoEl.value.load(); }
 });
 
-onMounted(() => {
-  if (props.message.fileInfo?.url) download(props.message);
-  setupObserver();
+// Megabytes each: loaded near the screen, not for every circle of the window.
+const { isVisible: isNearScreen } = useLazyLoad(containerEl, "400px");
+watch(isNearScreen, () => {
+  if (props.message.fileInfo?.url) download(props.message, undefined, { automatic: true });
 });
+
+onMounted(setupObserver);
 
 onUnmounted(() => {
   if (observer) { observer.disconnect(); observer = null; }

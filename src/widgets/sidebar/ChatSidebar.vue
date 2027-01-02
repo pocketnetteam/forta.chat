@@ -6,17 +6,22 @@ import { useChannelStore } from "@/entities/channel";
 import { useAiChatStore } from "@/entities/ai-chat";
 import { useLocalAiStore } from "@/entities/local-ai";
 import { InviteModal } from "@/features/invite";
+import { QrCodeButton } from "@/features/qr-connect";
 import { useWalletStore } from "@/features/wallet";
 import { useChatStore, resolveCachedRoomsAddress } from "@/entities/chat";
 import { useAuthStore } from "@/entities/auth";
 import { isNativePlatform, isLocalAiFeatureEnabled, logPlatformGate, isPkoinWalletEnabled } from "@/shared/lib/platform";
 import { ConnectionStatusHeader } from "@/features/sync-status";
 import { RoomListSkeleton } from "@/shared/ui/skeleton";
-import { SelectionBar, useSelectionStore } from "@/features/selection";
+import { SelectionBar, useSelectionStore, type SelectionAction } from "@/features/selection";
+import { HiddenChatsRow, chatsToHide, openHiddenFolder, requestHide, showAgain } from "@/features/hidden-chats";
+import { hiddenFolderOpen, isFolderCode } from "@/shared/lib/hidden-chats";
 import SwipeableTabs from "@/features/contacts/ui/SwipeableTabs.vue";
 import { useAndroidBackHandler } from "@/shared/lib/composables/use-android-back-handler";
 import BottomTabBar from "./ui/BottomTabBar.vue";
 import ContactsPanel from "./ui/ContactsPanel.vue";
+import HiddenChatsPanel from "./ui/HiddenChatsPanel.vue";
+import HideChatsDialog from "./ui/HideChatsDialog.vue";
 import SettingsPanel from "./ui/SettingsPanel.vue";
 import TorShieldIndicator from "./ui/TorShieldIndicator.vue";
 import WalletHeaderButton from "./ui/WalletHeaderButton.vue";
@@ -116,7 +121,7 @@ useAndroidBackHandler("chat-filter-to-all", 54, () => {
 
 const bulkDeleteConfirm = ref(false);
 
-const handleSelectionAction = (type: "delete" | "read" | "pin" | "mute") => {
+const handleSelectionAction = (type: SelectionAction) => {
   const ids = [...selectionStore.selectedIds];
   switch (type) {
     case "read":
@@ -131,6 +136,14 @@ const handleSelectionAction = (type: "delete" | "read" | "pin" | "mute") => {
       ids.forEach((id) => chatStore.toggleMuteRoom(id));
       selectionStore.deactivate();
       break;
+    case "hide":
+      requestHide(ids);
+      selectionStore.deactivate();
+      break;
+    case "unhide":
+      showAgain(ids);
+      selectionStore.deactivate();
+      break;
     case "delete":
       bulkDeleteConfirm.value = true;
       break;
@@ -143,6 +156,22 @@ const confirmBulkDelete = () => {
   selectionStore.deactivate();
   bulkDeleteConfirm.value = false;
 };
+
+// The hidden chats take the place of the list, from wherever they were opened.
+const listArea = ref<HTMLElement>();
+const isListShown = computed(() => !hiddenFolderOpen.value);
+watch(hiddenFolderOpen, (open) => {
+  if (!open) return;
+  selectionStore.deactivate();
+  setTab("chats");
+}, { immediate: true });
+
+// The secret code does not stay in the search field, and what comes after it needs the PIN.
+watch(sidebarSearchQuery, (query) => {
+  if (!isFolderCode(query)) return;
+  sidebarSearchQuery.value = "";
+  void openHiddenFolder();
+});
 
 const visibleTabValues = computed(() => {
   const tabs: string[] = ["all", "personal", "groups"];
@@ -281,7 +310,7 @@ const handleSelectMessage = (payload: { roomId: string; messageId: string }) => 
 const showInviteModal = ref(false);
 
 const sidebarFabMode = computed(() =>
-  getSidebarFabMode({
+  hiddenFolderOpen.value ? "none" : getSidebarFabMode({
     activeTab: activeTab.value,
     searchQuery: sidebarSearchQuery.value,
     activeFilter: activeFilter.value,
@@ -309,6 +338,7 @@ const isWalletLoading = computed(
           v-if="activeTab === 'chats'"
           key="chats"
           class="flex h-full flex-col"
+          :class="{ invisible: !isListShown }"
         >
         <!-- Header -->
         <transition name="header-swap" mode="out-in">
@@ -322,7 +352,7 @@ const isWalletLoading = computed(
           <div
             v-else
             key="header"
-            class="flex h-14 shrink-0 items-center gap-3 border-b border-neutral-grad-0 px-3"
+            class="flex h-14 shrink-0 items-center gap-1 border-b border-neutral-grad-0 px-3"
           >
             <ConnectionStatusHeader />
 
@@ -336,6 +366,8 @@ const isWalletLoading = computed(
               :has-error="walletStore.status === 'error'"
               @refresh="walletStore.refresh()"
             />
+
+            <QrCodeButton />
 
             <!-- New AI chat — contextual header button, only on the AI tab
                  (roadmap 4.3). Starts a chat immediately, no modal, like
@@ -431,8 +463,15 @@ const isWalletLoading = computed(
         </template>
         <template v-else>
           <FolderTabs v-model="activeFilter" :scroll-progress="tabProgress" />
-          <div class="relative flex-1 overflow-hidden">
-            <RoomListSkeleton v-if="showRoomListSkeleton" :first-load="true" :slow="chatStore.isRoomListLoadingSlow" />
+          <HiddenChatsRow :area="listArea" />
+          <div ref="listArea" class="relative flex-1 overflow-hidden">
+            <RoomListSkeleton
+              v-if="showRoomListSkeleton"
+              :first-load="true"
+              :slow="chatStore.isRoomListLoadingSlow"
+              :progress="chatStore.firstSyncProgress"
+              @retry="chatStore.retryFirstSync()"
+            />
             <SwipeableTabs
               v-else
               v-model="activeFilter"
@@ -444,7 +483,7 @@ const isWalletLoading = computed(
               <template #all>
                 <ContactList
                   filter="all"
-                  :active="activeFilter === 'all'"
+                  :active="isListShown && activeFilter === 'all'"
                   class="h-full overflow-y-auto"
                   @select-room="handleSelectRoom"
                   @select-channel="handleSelectRoom"
@@ -453,7 +492,7 @@ const isWalletLoading = computed(
               <template #personal>
                 <ContactList
                   filter="personal"
-                  :active="activeFilter === 'personal'"
+                  :active="isListShown && activeFilter === 'personal'"
                   class="h-full overflow-y-auto"
                   @select-room="handleSelectRoom"
                 />
@@ -461,7 +500,7 @@ const isWalletLoading = computed(
               <template #groups>
                 <ContactList
                   filter="groups"
-                  :active="activeFilter === 'groups'"
+                  :active="isListShown && activeFilter === 'groups'"
                   class="h-full overflow-y-auto"
                   @select-room="handleSelectRoom"
                 />
@@ -469,7 +508,7 @@ const isWalletLoading = computed(
               <template #invites>
                 <ContactList
                   filter="invites"
-                  :active="activeFilter === 'invites'"
+                  :active="isListShown && activeFilter === 'invites'"
                   class="h-full overflow-y-auto"
                   @select-room="handleSelectRoom"
                 />
@@ -507,7 +546,16 @@ const isWalletLoading = computed(
           class="h-full"
         />
       </transition>
+      <transition name="hidden-chats">
+        <HiddenChatsPanel
+          v-if="hiddenFolderOpen && activeTab === 'chats'"
+          class="absolute inset-0 z-10"
+          @select-room="handleSelectRoom"
+          @action="handleSelectionAction"
+        />
+      </transition>
     </div>
+    <HideChatsDialog v-if="chatsToHide" :room-ids="chatsToHide" />
 
     <!-- New AI chat FAB — replaces the invite banner only on the AI tab
          (forta-bugs: AI tab had no way to start a chat besides the small
@@ -614,6 +662,17 @@ const isWalletLoading = computed(
   opacity: 0;
 }
 
+/* The folder of hidden chats comes over the list. */
+.hidden-chats-enter-active,
+.hidden-chats-leave-active {
+  transition: transform 0.2s ease, opacity 0.15s ease;
+}
+.hidden-chats-enter-from,
+.hidden-chats-leave-to {
+  transform: translateX(30%);
+  opacity: 0;
+}
+
 /* Invite FAB — gradient + static glow. No infinite animation: a pulsing
    box-shadow is not compositable and repainted the page every frame while
    idle. z-index ensures the search input stays clickable. */
@@ -625,6 +684,8 @@ const isWalletLoading = computed(
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .hidden-chats-enter-active,
+  .hidden-chats-leave-active,
   .header-swap-enter-active,
   .header-swap-leave-active,
   .sidebar-slide-left-enter-active,

@@ -26,16 +26,19 @@ import { RecycleScroller } from "vue-virtual-scroller";
 import "vue-virtual-scroller/dist/vue-virtual-scroller.css";
 import { getDraft } from "@/shared/lib/drafts";
 import { useSelectionStore } from "@/features/selection";
+import { requestHide, showAgain } from "@/features/hidden-chats";
 import RenameContactDialog from "@/features/chat-info/ui/RenameContactDialog.vue";
 import { hapticImpact } from "@/shared/lib/haptics";
 import { lastMessageRowKey } from "@/features/contacts/lib/last-message-row-key";
+import { showsMessageStatus } from "@/features/contacts/lib/shows-message-status";
 import { reuseIfSameKeys } from "@/features/contacts/lib/stable-scroller-items";
 import { sameSet } from "@/features/contacts/lib/room-name-index";
 import { mergeRoomsAndChannels } from "@/features/contacts/lib/merge-rooms-and-channels";
 import { useRoomNamesStore } from "@/features/contacts/model/room-names-store";
 
 interface Props {
-  filter?: "all" | "personal" | "groups" | "invites" | "channels";
+  /** "hidden": the folder of hidden chats, in place of the tabs. */
+  filter?: "all" | "personal" | "groups" | "invites" | "channels" | "hidden";
   /** This list's tab is the one on screen (SwipeableTabs keeps every tab
    *  mounted) — only the active list reports its rows for preview decrypt. */
   active?: boolean;
@@ -352,6 +355,7 @@ const _unifiedItemCache = new Map<string, { ts: number; unread: number; name: st
  *  thousands of rooms, and building a row per room on every list change cost
  *  each mounted tab tens of milliseconds for rows nobody sees. */
 const allFilteredRooms = computed<(ChatRoom | Channel)[]>(() => {
+  if (props.filter === "hidden") return filterRoomsForTab(chatStore.hiddenRooms, "all");
   const rooms = chatStore.sortedRooms;
   if (props.filter === "personal") return filterRoomsForTab(rooms, "personal");
   if (props.filter === "groups") return filterRoomsForTab(rooms, "groups");
@@ -639,6 +643,8 @@ const ICONS = {
   unmute: svg('<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>'),
   read:   svg('<polyline points="20 6 9 17 4 12"/>'),
   rename: svg('<path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>'),
+  hide:   svg('<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24M1 1l22 22"/>'),
+  unhide: svg('<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>'),
   delete: svg('<path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/>'),
 };
 
@@ -675,6 +681,9 @@ const ctxMenuItems = computed<ContextMenuItem[]>(() => {
       action: "rename",
     });
   }
+  items.push(props.filter === "hidden"
+    ? { label: t("hiddenChats.unhide"), icon: ICONS.unhide, action: "unhide" }
+    : { label: t("hiddenChats.hide"), icon: ICONS.hide, action: "hide" });
   items.push({ label: t("contactList.delete"), icon: ICONS.delete, action: "delete", danger: true });
   return items;
 });
@@ -709,6 +718,8 @@ const handleCtxAction = (action: string) => {
     case "mute": chatStore.toggleMuteRoom(roomId); break;
     case "read": chatStore.markRoomAsRead(roomId); break;
     case "rename": openRenameFromCtx(roomId); break;
+    case "hide": requestHide([roomId]); break;
+    case "unhide": showAgain([roomId]); break;
     case "delete":
       deleteConfirm.value = { show: true, roomId };
       break;
@@ -782,19 +793,21 @@ const onRoomContextMenu = (e: MouseEvent, room: ChatRoom) => {
          keyed off `chatStore.isRoomListLoading`. Showing another skeleton here based on
          isSyncing caused visible flicker on every WebSocket reconnect (isSyncing flips
          between RECONNECTING and idle).
-         The "no conversations" hint is authoritative only when the whole list is empty
-         after a real SYNCING sync (isRoomListAuthoritativeEmpty) OR when this specific
-         tab is empty while other tabs have rooms (sortedRooms.length > 0). -->
+         Anything that is not loading and has no rows says so: the account has no chats
+         (isRoomListAuthoritativeEmpty), or there are some, but not in this tab. -->
     <!-- First sync not landed and Dexie holds no rooms: ChatSidebar skips its own
          skeleton once channels are cached, so a room tab (personal, groups) would
-         render blank. Show the loader here until rooms arrive or empty is accepted. -->
+         render blank. Show the loader here until rooms arrive or empty is accepted.
+         The newest chats may come first and all be elsewhere: in another tab, or hidden. -->
     <RoomListSkeleton
-      v-if="filteredRooms.length === 0 && chatStore.isRoomListLoading"
+      v-if="filteredRooms.length === 0 && (chatStore.isRoomListLoading || chatStore.firstSyncProgress)"
       :first-load="true"
       :slow="chatStore.isRoomListLoadingSlow"
+      :progress="chatStore.firstSyncProgress"
+      @retry="chatStore.retryFirstSync()"
     />
     <div
-      v-else-if="filteredRooms.length === 0 && (chatStore.sortedRooms.length > 0 || chatStore.isRoomListAuthoritativeEmpty)"
+      v-else-if="filteredRooms.length === 0"
       class="flex flex-col items-center gap-3 px-6 py-12 text-center"
     >
       <div class="flex h-14 w-14 items-center justify-center rounded-full bg-neutral-grad-0">
@@ -802,7 +815,7 @@ const onRoomContextMenu = (e: MouseEvent, room: ChatRoom) => {
           <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
         </svg>
       </div>
-      <p class="text-sm text-text-on-main-bg-color">{{ t("contactList.noConversations") }}</p>
+      <p class="text-sm text-text-on-main-bg-color">{{ t(filter === "hidden" ? "hiddenChats.empty" : "contactList.noConversations") }}</p>
     </div>
 
     <!-- "all" with cached channels but no rooms yet: channels render, chats still
@@ -812,7 +825,20 @@ const onRoomContextMenu = (e: MouseEvent, room: ChatRoom) => {
       :first-load="true"
       :slow="chatStore.isRoomListLoadingSlow"
       :rows="0"
+      :progress="chatStore.firstSyncProgress"
       class="shrink-0"
+      @retry="chatStore.retryFirstSync()"
+    />
+    <!-- Only the newest chats are here, or those of an earlier start: the first
+         sync that brings the others is under way, or waits for the user. -->
+    <RoomListSkeleton
+      v-else-if="filteredRooms.length > 0 && chatStore.firstSyncProgress"
+      :first-load="true"
+      partial
+      :rows="0"
+      :progress="chatStore.firstSyncProgress"
+      class="shrink-0"
+      @retry="chatStore.retryFirstSync()"
     />
     <RecycleScroller
       v-if="filteredRooms.length > 0"
@@ -944,7 +970,7 @@ const onRoomContextMenu = (e: MouseEvent, room: ChatRoom) => {
                 :class="(item as ChatRoom).unreadCount > 0 ? 'text-color-bg-ac' : 'text-text-on-main-bg-color'"
               >
                 <MessageStatusIcon
-                  v-if="(item as ChatRoom).lastMessage?.senderId === authStore.address && (item as ChatRoom).lastMessage!.type !== MessageType.system && (item as ChatRoom).lastMessage!.content !== ''"
+                  v-if="showsMessageStatus(item as ChatRoom, authStore.address)"
                   :status="(item as ChatRoom).lastMessage!.status"
                 />
                 {{ formatRelativeTime(new Date(getRoomTimestamp(item as ChatRoom)!), locale) }}

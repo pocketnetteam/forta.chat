@@ -6,6 +6,7 @@ import { useFileDownload, invalidateDownloadCache } from "../model/use-file-down
 import { useAudioPlayback, playbackInfoFromMessage } from "../model/use-audio-playback";
 import { getChatDb } from "@/shared/lib/local-db";
 import { ensureVoiceWaveform, getVoiceWaveform, waveformBars } from "../model/voice-waveform";
+import { useLazyLoad } from "@/shared/lib/use-lazy-load";
 
 interface Props {
   message: Message;
@@ -36,19 +37,27 @@ const isPending = computed(() =>
   props.message.status === MessageStatus.sending || props.message.status === undefined,
 );
 
+const rootEl = ref<HTMLElement>();
+const { isVisible: isNearScreen } = useLazyLoad(rootEl, "400px");
+
 onMounted(async () => {
   const url = props.message.fileInfo?.url;
-  if (url) {
-    if (isPending.value && url.startsWith("blob:")) {
-      // Pending message — use the local blob URL directly, skip download pipeline
-      seedLocalUrl(fileCacheKey.value, url);
-    } else {
-      download(props.message);
-    }
+  if (url && isPending.value && url.startsWith("blob:")) {
+    // Pending message — use the local blob URL directly, skip download pipeline
+    seedLocalUrl(fileCacheKey.value, url);
   }
   try {
     listenedInDb.value = await getChatDb().listened.isListened(props.message.id);
   } catch { /* DB not ready — treat as not listened */ }
+});
+
+// The file loads when the bubble comes near the screen, as photos do: all voices
+// of the window at once kept a slow line busy long after the chat had opened.
+watch(isNearScreen, () => {
+  const url = props.message.fileInfo?.url;
+  if (url && !(isPending.value && url.startsWith("blob:"))) {
+    download(props.message, undefined, { automatic: true });
+  }
 });
 
 // When message transitions from pending to synced, the URL changes from blob: to http:.
@@ -114,8 +123,8 @@ const currentProgress = computed(() => {
 const playedBars = computed(() => Math.floor(currentProgress.value * BARS));
 
 // Toggle playback — MUST be synchronous from click to .play() to preserve
-// the user gesture chain on mobile WebViews. The file is preloaded on mount
-// (line 38-48), so objectUrl should be available by the time user taps play.
+// the user gesture chain on mobile WebViews. The file is preloaded near the
+// screen (see above), so objectUrl should be there by the time user taps play.
 // If not yet ready, we kick off the download and return — user taps again.
 const handleTogglePlay = async () => {
   const playbackFailed =
@@ -219,7 +228,7 @@ const handleCycleSpeed = () => {
 </script>
 
 <template>
-  <div class="flex items-center gap-2">
+  <div ref="rootEl" class="flex items-center gap-2">
     <!-- Play/Pause button -->
     <button
       class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-colors"

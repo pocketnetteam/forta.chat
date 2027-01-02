@@ -33,6 +33,7 @@ vi.mock("@/shared/lib/local-db", () => ({
     syncEngine: { enqueue: mocks.enqueueSpy },
     db: {
       attachments: { add: mocks.attachmentsAddSpy },
+      transaction: (_mode: string, _tables: unknown[], body: () => unknown) => body(),
       messages: { where: vi.fn(() => ({ equals: vi.fn(() => ({ modify: vi.fn() })) })) },
     },
     eventWriter: {},
@@ -247,9 +248,8 @@ describe("forwardMessages — order preservation (WEE-98)", () => {
   it("continues after a failed message and keeps the rest in order", async () => {
     const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const consoleWarnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    // Fail "second" at the enqueue level; it then takes the legacy fallback
-    // (mocked to succeed). What this test pins down is that the loop keeps
-    // going and the surrounding messages stay in order.
+    // "second" cannot be put into the outbox. The loop keeps going, and the
+    // surrounding messages stay in order.
     mocks.enqueueSpy.mockImplementation(async (...call: unknown[]) => {
       const payload = call[2] as { content?: string };
       if (payload.content === "second") throw new Error("enqueue down");
@@ -266,9 +266,9 @@ describe("forwardMessages — order preservation (WEE-98)", () => {
     const { forwardMessages } = useMessages();
     const result = await forwardMessages(["m1", "m2", "m3"], "!target:server");
 
-    // "second" still succeeds via the legacy direct-send fallback (mocked OK,
-    // no encryption gate in this setup) — the loop must not abort on its error.
-    expect(result).toEqual({ succeeded: 3, failed: 0 });
+    // Counted as failed, so the composer offers it again. It is not sent past the
+    // outbox: there it would overtake "first", which may still be waiting.
+    expect(result).toEqual({ succeeded: 2, failed: 1 });
     expect(mocks.callLog).toEqual([
       "createLocal:first",
       "enqueue:first",

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
 import { useChatStore } from "@/entities/chat";
+import { useAndroidBackHandler } from "@/shared/lib/composables/use-android-back-handler";
+import { useDialogFocus } from "@/shared/lib/composables/use-dialog-focus";
 
 interface PreviewData {
   name?: string;
@@ -27,6 +29,14 @@ const chatStore = useChatStore();
 const loading = ref(false);
 const preview = ref<PreviewData | null>(null);
 const peekFailed = ref(false);
+
+const dialog = ref<HTMLElement>();
+const { keepInside } = useDialogFocus(dialog, () => props.show);
+useAndroidBackHandler("join-room-preview", 100, () => {
+  if (!props.show) return false;
+  emit("cancel");
+  return true;
+});
 
 watch(
   () => [props.show, props.roomId],
@@ -61,8 +71,15 @@ watch(
     <transition name="fade">
       <div
         v-if="props.show"
-        class="fixed inset-0 z-[80] flex items-center justify-center bg-black/50 p-4"
+        ref="dialog"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="preview?.name || t('joinRoom.join')"
+        tabindex="-1"
+        class="fixed inset-0 z-[80] flex items-center justify-center bg-black/50 p-4 outline-none"
         @click="emit('cancel')"
+        @keydown.esc.stop="emit('cancel')"
+        @keydown="keepInside"
       >
         <div
           class="w-full max-w-sm rounded-2xl bg-background-total-theme p-6 shadow-xl"

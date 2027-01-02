@@ -77,8 +77,8 @@ function getVisibilityObserver() {
   return ioInstances.find((io) => io.options.threshold === 0.5);
 }
 
-function triggerIO(io: typeof ioInstances[0] | undefined, isIntersecting: boolean) {
-  io?.callback([{ isIntersecting } as IntersectionObserverEntry]);
+function triggerIO(io: typeof ioInstances[0] | undefined, ...states: boolean[]) {
+  io?.callback(states.map((isIntersecting) => ({ isIntersecting }) as IntersectionObserverEntry));
 }
 
 // ---------------------------------------------------------------------------
@@ -315,6 +315,16 @@ describe("useFeedVideoPlayer", () => {
   });
 
   describe("autoplay", () => {
+    it("goes by the last of several changes reported at once", () => {
+      const { state } = setup({ autoplay: true });
+      triggerIO(getPreloadObserver(), true, false);
+      expect(state.value).toBe("idle");
+      triggerIO(getPreloadObserver(), false, true);
+      videoEl._emit("loadedmetadata");
+      triggerIO(getVisibilityObserver(), false, true);
+      expect(videoEl.play).toHaveBeenCalled();
+    });
+
     it("auto-plays when visible and autoplay is true", () => {
       const { state } = setup({ autoplay: true });
 

@@ -3,6 +3,7 @@ import { computed, ref, watch } from "vue";
 import { useAuthStore } from "@/entities/auth";
 import { getPocketnetInstance } from "@/shared/api/sdk-bridge";
 import { fetchUnspents, type UTXO } from "../lib/utxo";
+import { usePaymentsStore } from "./payments-store";
 
 const STALE_MS = 60_000;
 
@@ -86,6 +87,7 @@ export const useWalletStore = defineStore("wallet", () => {
   // --- Actions ---
   async function refresh(): Promise<void> {
     if (!isAvailable.value) return;
+    void usePaymentsStore().checkAll();
 
     const gen = ++fetchGeneration;
     status.value = "loading";

@@ -42,6 +42,7 @@ vi.mock("@/shared/lib/local-db", () => ({
     syncEngine: { enqueue: mocks.enqueueSpy },
     db: {
       attachments: { add: mocks.attachmentsAddSpy },
+      transaction: (_mode: string, _tables: unknown[], body: () => unknown) => body(),
       messages: { where: vi.fn(() => ({ equals: vi.fn(() => ({ modify: vi.fn() })) })) },
     },
     eventWriter: {},

@@ -33,6 +33,13 @@ describe("MessageList — room open", () => {
     expect(source).not.toMatch(/waitForDexieReady/);
   });
 
+  it("shows what sync brought before it asks for history, and then fills the screen", () => {
+    expect(source).toMatch(/loadFromMemory: async \(\) => \{[^}]*await chatStore\.waitForSdkRoom\(roomId\);\s+return chatStore\.loadRoomMessages\(roomId, \{ scrollback: false \}\);/);
+    const open = source.slice(source.indexOf("const openRoom = async"));
+    const reveal = open.search(/settled\.value = true;\s+switching\.value = false;\s+checkScroll\(\);/);
+    expect(open.indexOf("startPrefetch(roomId, () => {")).toBeGreaterThan(reveal);
+  });
+
   it("starts the background refresh only after the reveal", () => {
     const openStart = source.indexOf("const openRoom = async");
     const loadCall = source.indexOf("await runRoomOpenLoad(", openStart);

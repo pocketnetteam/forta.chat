@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { bootStatus } from "@/app/model/boot-status";
+import { PAYMENT_DB_NAME, VAULT_DB_NAME } from "@/shared/config";
 import { tRaw, type TranslationKey } from "@/shared/lib/i18n";
+import { clearStorageButVault } from "@/shared/lib/vault";
 
 const t = tRaw;
 const state = computed(() => bootStatus.state.value);
@@ -31,7 +33,8 @@ const retry = () => location.reload();
 const clearAndRetry = async () => {
   clearing.value = true;
   try {
-    // Delete all IndexedDB databases owned by the app.
+    // Delete all IndexedDB databases owned by the app, except what is no cache:
+    // the open payments, and the keys behind a PIN (see below).
     // indexedDB.databases() is unavailable in older Firefox — fall back to known db names.
     const deleteDb = (name: string) =>
       new Promise<void>((resolve) => {
@@ -42,8 +45,9 @@ const clearAndRetry = async () => {
       });
 
     if (typeof indexedDB.databases === "function") {
+      const kept = [PAYMENT_DB_NAME, VAULT_DB_NAME];
       const dbs = await indexedDB.databases();
-      await Promise.all(dbs.map((db) => deleteDb(db.name!)));
+      await Promise.all(dbs.filter((db) => !kept.includes(db.name!)).map((db) => deleteDb(db.name!)));
     } else {
       // Best-effort: delete known database names
       const addr = localStorage.getItem("bastyon-chat-address") ?? "";
@@ -55,7 +59,9 @@ const clearAndRetry = async () => {
       ];
       await Promise.all(knownDbs.filter(Boolean).map(deleteDb));
     }
-    localStorage.clear();
+    // With a PIN this would delete the encrypted keys without having asked for
+    // it. Erasing everything is on the lock screen ("Forgot your PIN?").
+    clearStorageButVault();
   } catch (e) {
     console.warn("[BOOT] clearAndRetry cleanup error:", e);
   }

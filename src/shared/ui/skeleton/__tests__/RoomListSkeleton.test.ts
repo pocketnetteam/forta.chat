@@ -8,6 +8,8 @@ import { mount } from "@vue/test-utils";
 vi.mock("@/shared/lib/i18n", () => ({
   useI18n: () => ({ t: (k: string) => k, locale: { value: "en" } }),
 }));
+const isOnline = vi.hoisted(() => ({ value: true }));
+vi.mock("@/shared/lib/connectivity", () => ({ useConnectivity: () => ({ isOnline }) }));
 
 import RoomListSkeleton from "../RoomListSkeleton.vue";
 
@@ -41,5 +43,49 @@ describe("RoomListSkeleton", () => {
     const wrapper = mount(RoomListSkeleton, { props: { firstLoad: false } });
     expect(wrapper.text()).not.toContain("contactList.loadingChats");
     expect(wrapper.text()).not.toContain("contactList.loadingChatsSlow");
+  });
+
+  it.each([
+    ["waiting", "contactList.firstSyncWaiting", undefined],
+    ["downloading", "contactList.firstSyncDownloading", false],
+    ["downloading", "contactList.firstSyncSlow", true],
+    ["preparing", "contactList.firstSyncPreparing", undefined],
+  ] as const)("names the %s step of the first sync instead of the general hint: %s", (phase, key, slow) => {
+    const wrapper = mount(RoomListSkeleton, { props: { firstLoad: true, progress: { phase, bytes: 2_500_000, slow } } });
+    expect(wrapper.text()).toContain(key);
+    expect(wrapper.text()).not.toContain("contactList.loadingChatsHint");
+  });
+
+  it("says above the newest chats that only the others are missing", () => {
+    const wrapper = mount(RoomListSkeleton, {
+      props: { firstLoad: true, partial: true, rows: 0, slow: true, progress: { phase: "waiting", bytes: 0 } },
+    });
+    expect(wrapper.text()).toContain("contactList.loadingOtherChats");
+    expect(wrapper.text()).toContain("contactList.firstSyncWaiting");
+    expect(wrapper.text()).not.toContain("contactList.loadingChats");
+  });
+
+  it("says that the connection is missing, except for the step that needs none", () => {
+    isOnline.value = false;
+    try {
+      const text = (phase: "waiting" | "downloading" | "preparing" | null) => mount(RoomListSkeleton, {
+        props: { firstLoad: true, progress: phase && { phase, bytes: 1 } },
+      }).text();
+      for (const phase of [null, "waiting", "downloading"] as const) {
+        expect(text(phase)).toContain("contactList.firstSyncOffline");
+      }
+      expect(text("preparing")).toContain("contactList.firstSyncPreparing");
+    } finally {
+      isOnline.value = true;
+    }
+  });
+
+  it("asks the user when the device did not get through the first sync", async () => {
+    const wrapper = mount(RoomListSkeleton, { props: { firstLoad: true, progress: { phase: "failed", bytes: 1 } } });
+    expect(wrapper.get("[role=alert]").text()).toContain("contactList.firstSyncFailed");
+    expect(wrapper.text()).not.toContain("contactList.loadingChats");
+    expect(wrapper.findAll(".animate-spin, .animate-pulse")).toHaveLength(0);
+    await wrapper.get("button").trigger("click");
+    expect(wrapper.emitted("retry")).toHaveLength(1);
   });
 });

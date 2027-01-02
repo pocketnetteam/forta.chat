@@ -12,6 +12,7 @@ import { useBugReport } from "@/features/bug-report";
 import { tRaw } from "@/shared/lib/i18n";
 import { useToast } from "@/shared/lib/use-toast";
 import { useVideoStatePreservation } from "@/shared/lib/composables/use-video-state-preservation";
+import { useViewportSize } from "@/shared/lib/composables/use-viewport-size";
 import { formatVideoDuration, extractVideoFrameThumbnail } from "../model/video-thumbnail";
 import {
   videoPlaybackErrorFromMediaError,
@@ -33,7 +34,7 @@ import ReactionRow from "./ReactionRow.vue";
 import VoiceMessage from "./VoiceMessage.vue";
 import VideoCirclePlayer from "./VideoCirclePlayer.vue";
 import MediaDownloadProgress from "./MediaDownloadProgress.vue";
-import { ref, shallowRef, inject, onMounted, onBeforeUnmount } from "vue";
+import { ref, shallowRef, inject, onBeforeUnmount } from "vue";
 import { getMediaCache } from "@/shared/lib/media-cache";
 import { useLongPress, useSwipeGesture } from "@/shared/lib/gestures";
 import { useThemeStore } from "@/entities/theme";
@@ -43,11 +44,8 @@ import { getUserDisplayNameForUI } from "@/entities/chat";
 import { BLANK_VIDEO_POSTER } from "@/shared/lib/video-poster";
 
 // Responsive max image width: clamp to ~78% of viewport on small screens
-const viewportW = ref(typeof window !== "undefined" ? window.innerWidth : 800);
-const onResizeBubble = () => { viewportW.value = window.innerWidth; };
-onMounted(() => window.addEventListener("resize", onResizeBubble));
-onBeforeUnmount(() => window.removeEventListener("resize", onResizeBubble));
-const imageMaxW = computed(() => Math.min(420, Math.round(viewportW.value * 0.78)));
+const viewport = useViewportSize();
+const imageMaxW = computed(() => Math.min(420, Math.round(viewport.width * 0.78)));
 
 const { t } = useI18n();
 const openUserProfile = inject<((address: string) => void) | null>("openUserProfile", null);
@@ -324,7 +322,7 @@ const isVideoCardDark = computed(() =>
   !props.message.fileInfo?.caption && !props.message.replyTo && !props.message.forwardedFrom,
 );
 const videoBubbleStyle = computed(() => ({
-  width: computeVideoBubbleWidth(videoDimensions.value, viewportW.value >= MD_BREAKPOINT_PX),
+  width: computeVideoBubbleWidth(videoDimensions.value, viewport.width >= MD_BREAKPOINT_PX),
 }));
 // Tracks whether this component instance is still alive: the virtual scroller
 // recycles bubbles aggressively, so an in-flight `extractVideoFrameThumbnail`
@@ -643,7 +641,7 @@ const triggerImageDownload = () => {
     props.message.fileInfo &&
     !feedThumbnailSrc.value
   ) {
-    download(props.message);
+    download(props.message, undefined, { automatic: true });
   }
 };
 
@@ -724,6 +722,9 @@ const isLikelyHeic = computed(() => {
 // and ChatVirtualScroller mounts every row eagerly. Arming on mount instead of
 // on visibility would falsely time out off-screen images before they ever
 // started downloading — so we only measure download time, not mount time.
+//
+// It counts from the last sign of life. On a slow line a photo takes longer, and
+// the bubble called it failed, with "tap to retry", while it was still loading.
 const IMAGE_LOAD_TIMEOUT_MS = 20_000;
 const imageLoadTimedOut = ref(false);
 let imageLoadTimer: ReturnType<typeof setTimeout> | null = null;
@@ -744,7 +745,9 @@ const imageSpinnerActive = computed(
     hasFileInfo.value &&
     imageInViewport.value &&
     !feedImageSrc.value &&
-    !fileState.value.error,
+    !fileState.value.error &&
+    // Behind other downloads: those have deadlines of their own.
+    !(fileState.value.loading && fileState.value.phase === null),
 );
 
 /** Arm the deadline when the spinner is genuinely in-flight, clear it
@@ -766,6 +769,10 @@ const syncImageLoadWatchdog = () => {
 };
 
 watch(imageSpinnerActive, syncImageLoadWatchdog, { immediate: true });
+watch(() => [fileState.value.phase, fileState.value.loadedBytes], () => {
+  clearImageLoadTimer();
+  syncImageLoadWatchdog();
+});
 
 // Reset the watchdog when the bubble is recycled for a different message
 // (virtual scroller reuse) so a fresh image isn't born already timed-out, and
@@ -1755,6 +1762,11 @@ const replyPreviewSender = computed(() => {
           class="select-text whitespace-pre-wrap break-words text-chat-base"
           data-testid="transfer-note"
         >{{ message.transferInfo.message }}</p>
+        <!-- The payment itself is done: only the message about it is repeated. -->
+        <div v-if="isFailed && props.isOwn" class="mt-1 flex flex-wrap gap-x-3 text-[11px] font-medium">
+          <button type="button" data-testid="retry-transfer-notice" class="text-left underline" @click.stop="emit('retryMessage', message)">{{ t('message.retryTransferNotice') }}</button>
+          <button type="button" class="underline" @click.stop="emit('cancelMessage', message)">{{ t('message.deleteFailedSend') }}</button>
+        </div>
         <div v-if="themeStore.showTimestamps" class="mt-1 flex items-center justify-end gap-1" :class="props.isOwn ? 'text-white/60' : 'text-text-on-main-bg-color'">
           <span class="text-[10px]">{{ time }}</span>
           <MessageStatusIcon v-if="props.isOwn" :status="msgStatus" clickable-error @failed-click="toggleSendError" />

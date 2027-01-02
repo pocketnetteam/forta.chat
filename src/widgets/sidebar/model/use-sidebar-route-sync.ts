@@ -14,7 +14,7 @@ import { useSidebarTab, type SettingsSubView, type SidebarTab } from "./use-side
 
 const TABS: readonly SidebarTab[] = ["contacts", "chats", "settings"];
 const SECTIONS: readonly Exclude<SettingsSubView, null>[] = [
-  "profile", "appearance", "callMethods", "notifications", "storage",
+  "profile", "appearance", "callMethods", "notifications", "pin", "storage",
   "networking", "desktop", "about", "localAi",
 ];
 

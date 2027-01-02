@@ -1,7 +1,9 @@
 import { setupProviders } from "@/app/providers";
 import { AppLoading } from "@/app/ui/app-loading";
 import { bootStatus } from "@/app/model/boot-status";
+import { noPinWasLost, passLock } from "@/app/model/lock-gate";
 import { revealApp } from "@/app/model/reveal-app";
+import { setupChatScripts } from "@/app/providers/chat-scripts";
 import { createApp, type App } from "vue";
 
 import AppComponent from "./App.vue";
@@ -13,6 +15,16 @@ let loadingApp: App | null = null;
 async function setupApp(): Promise<App | null> {
   loadingApp = createApp(AppLoading);
   loadingApp.mount("#appLoading");
+
+  try {
+    // Failed scripts are reported by setupProviders, which waits for the same ones.
+    await passLock(() => void setupChatScripts().catch(() => undefined));
+  } catch (e) {
+    console.error("[BOOT] the lock failed:", e instanceof Error ? e.name : "error");
+    bootStatus.setError("App lock");
+    return null;
+  }
+
   const app = createApp(AppComponent);
 
   app.config.errorHandler = (err, _instance, info) => {
@@ -37,6 +49,7 @@ async function setupApp(): Promise<App | null> {
 
   try {
     await setupProviders(app);
+    await noPinWasLost();
     clearTimeout(bootTimer);
     bootStatus.setReady();
     return app;

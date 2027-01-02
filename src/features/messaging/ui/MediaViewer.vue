@@ -68,6 +68,13 @@ const currentKey = computed(() => {
   const msg = currentMessage.value;
   return msg ? msg._key || msg.id : null;
 });
+// Older history that arrives while the viewer is open moves the items: stay on
+// the one being looked at.
+watch(mediaMessages, (items, before) => {
+  const shown = before[currentIndex.value];
+  const idx = shown ? items.findIndex(m => (m._key || m.id) === (shown._key || shown.id)) : -1;
+  if (idx >= 0) currentIndex.value = idx;
+}, { flush: "sync" });
 const currentUrl = computed(() => {
   const key = currentKey.value;
   return key ? getState(key).objectUrl : null;
@@ -91,8 +98,12 @@ const resetTransform = () => {
 /** Fetch the full-size bytes for the current item when this instance has no
  *  live object URL for it yet. Covers video as well as images: the gallery can
  *  open a video the feed never downloaded, and a video whose URL was revoked
- *  would otherwise sit on a permanently black player. */
+ *  would otherwise sit on a permanently black player.
+ *  Only while the viewer is open: it is mounted with every chat, and its
+ *  current item is then the oldest photo or video of the window, another one
+ *  with each page of history — all downloaded in full for nobody. */
 const ensureCurrentMedia = () => {
+  if (!props.show) return;
   const msg = currentMessage.value;
   const key = currentKey.value;
   if (!msg || !key || !msg.fileInfo) return;

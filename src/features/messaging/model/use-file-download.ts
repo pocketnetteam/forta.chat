@@ -31,6 +31,7 @@ import {
   fetchBlobWithProgress,
   type TransferProgress,
 } from "@/shared/lib/file-transfer/fetch-blob-with-progress";
+import { afterMessages, claimLineForMedia } from "@/shared/lib/network/open-chat-line";
 
 /** Classify a message into the Settings → Storage tab buckets.
  *  - `media` = photos + videos + video circles
@@ -96,6 +97,9 @@ export interface DownloadOpts {
    *  failure only log and record the state — no toast, no bug-report modal
    *  popping up on whatever screen is open. */
   silent?: boolean;
+  /** The bubble loads it by itself: after the messages of the open chat, and
+   *  stopped when another chat needs the line (open-chat-line.ts). */
+  automatic?: boolean;
 }
 
 /** Errors that mean "this ciphertext cannot be decrypted with the keys we
@@ -356,6 +360,34 @@ const mediaDownloadGate = createSemaphore(MEDIA_FETCH_CONCURRENCY);
 /** TEST-ONLY: expose in-flight count for the concurrency-pool regression. */
 export function _mediaGateActiveForTests(): number {
   return mediaDownloadGate.active;
+}
+
+/** Files that bubbles load by themselves. A chat that is left and opened again
+ *  joins the download that still runs, instead of starting it once more. */
+const automaticLoads = new Map<string, { file: Promise<Blob>; reports: Set<DownloadProgressHandler> }>();
+
+function loadAutomatically(
+  key: string,
+  roomId: string,
+  load: (report: DownloadProgressHandler, stop: AbortSignal) => Promise<Blob>,
+  report: DownloadProgressHandler,
+): Promise<Blob> {
+  const running = automaticLoads.get(key);
+  if (running) {
+    running.reports.add(report);
+    return running.file;
+  }
+  // Another chat was opened while this bubble looked into the media cache.
+  if (openRoomId !== null && openRoomId !== roomId) {
+    return Promise.reject(new DOMException("Another chat is open", "AbortError"));
+  }
+  const reports = new Set([report]);
+  const stop = claimLineForMedia(roomId);
+  const file = afterMessages()
+    .then(() => load((phase, progress) => { for (const tell of reports) tell(phase, progress); }, stop))
+    .finally(() => { if (automaticLoads.get(key)?.file === file) automaticLoads.delete(key); });
+  automaticLoads.set(key, { file, reports });
+  return file;
 }
 
 /** Cache of already-decrypted file object URLs: eventId → objectUrl */
@@ -834,6 +866,10 @@ export async function getDecryptedBlobForMessage(
     }
   }
 
+  // Opened on this device before: the decrypted bytes are in the media cache.
+  const cached = fileInfo.url ? await getMediaCache()?.get(fileInfo.url).catch(() => null) : null;
+  if (cached) return cached;
+
   // Server-side mxc URL — reuse the full retry + decrypt pipeline.
   return await downloadAndDecrypt(
     fileInfo,
@@ -1181,20 +1217,28 @@ export function useFileDownload() {
       // permit covers only fetch + decrypt — released before the cache-write
       // and objectUrl plumbing so the pool turns over as fast as possible.
       // Cache hits returned above never reach here, so they bypass the gate.
-      await mediaDownloadGate.acquire();
-      let blob: Blob;
-      try {
-        blob = await downloadAndDecrypt(
-          effectiveFileInfo,
-          message.roomId,
-          message.senderId,
-          message.timestamp,
-          signal,
-          (phase, progress) => applyProgress(state, phase, progress),
-        );
-      } finally {
-        mediaDownloadGate.release();
-      }
+      const load = async (report: DownloadProgressHandler, stop?: AbortSignal): Promise<Blob> => {
+        await mediaDownloadGate.acquire();
+        try {
+          return await downloadAndDecrypt(
+            effectiveFileInfo,
+            message.roomId,
+            message.senderId,
+            message.timestamp,
+            stop,
+            report,
+          );
+        } finally {
+          mediaDownloadGate.release();
+        }
+      };
+      const report: DownloadProgressHandler = (phase, progress) => applyProgress(state, phase, progress);
+      const blob = opts.automatic
+        ? await loadAutomatically(cacheKey, message.roomId, load, report)
+        : await load(report, signal);
+      // The bubble of an earlier visit was waiting for the same file.
+      const known = opts.automatic ? cache.get(cacheKey) : undefined;
+      if (known) return (state.objectUrl = known);
       const mimeType = effectiveFileInfo.type || "application/octet-stream";
       const typedBlob = new Blob([blob], { type: mimeType });
       const url = URL.createObjectURL(typedBlob);

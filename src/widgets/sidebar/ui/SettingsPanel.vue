@@ -29,6 +29,7 @@ import {
 } from "@/features/bug-report";
 import { getLocalIssueCache } from "@/shared/lib/bug-report";
 import { BastyonInteropBanner } from "@/features/bastyon-interop";
+import { QrCodeButton } from "@/features/qr-connect";
 import { useSidebarTab } from "../model/use-sidebar-tab";
 
 // App updater Capacitor plugin (Android sideload only; absent on Play builds)
@@ -176,7 +177,8 @@ const handleLogout = () => {
     <div
       class="flex h-14 shrink-0 items-center border-b border-neutral-grad-0 px-4"
     >
-      <span class="text-base font-semibold text-text-color">{{ t("settings.title") }}</span>
+      <span class="flex-1 text-base font-semibold text-text-color">{{ t("settings.title") }}</span>
+      <QrCodeButton />
     </div>
 
     <!-- Scrollable content -->
@@ -345,6 +347,40 @@ const handleLogout = () => {
             <path d="M13.73 21a2 2 0 0 1-3.46 0" />
           </svg>
           <span class="flex-1 text-left text-sm text-text-color">{{ t("settings.notifications") }}</span>
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            class="shrink-0 text-text-on-main-bg-color"
+          >
+            <polyline points="9 18 15 12 9 6" />
+          </svg>
+        </button>
+
+        <!-- PIN lock -->
+        <button
+          class="flex w-full items-center gap-3 rounded-lg px-3 py-3 transition-colors hover:bg-neutral-grad-0"
+          data-testid="settings-pin"
+          @click="openSettingsContent('pin')"
+        >
+          <svg
+            width="20"
+            height="20"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            class="shrink-0 text-text-on-main-bg-color"
+          >
+            <rect x="3" y="11" width="18" height="11" rx="2" />
+            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+          </svg>
+          <span class="flex-1 text-left text-sm text-text-color">{{ t("settings.pin") }}</span>
           <svg
             width="16"
             height="16"

@@ -4,6 +4,7 @@ import { useChatStore, MessageType } from "@/entities/chat";
 import { useAuthStore } from "@/entities/auth";
 import { useThemeStore } from "@/entities/theme";
 import { isConsecutiveMessage } from "@/entities/chat/lib/message-utils";
+import { isPairingTemplate } from "@/shared/lib/bastywin-pair";
 import { cleanMatrixIds, resolveSystemText } from "@/entities/chat/lib/chat-helpers";
 import { formatDate } from "@/shared/lib/format";
 import { formatMessageForCopy } from "@/shared/lib/message-format";
@@ -13,8 +14,9 @@ import { dedupeCallEvents, isGhostMessage, planCallRecordDeletion, timelineAncho
 import { useFileDownload } from "../model/use-file-download";
 import { useScrollToMessage, toMessage } from "../model/use-scroll-to-message";
 import { useHistoryPagination } from "../model/use-history-pagination";
+import { useFirstPicture } from "../model/use-first-picture";
 import { isCacheLikelyStale, type RoomOpenBranch } from "../model/room-open-plan";
-import { runRoomOpenLoad, type RoomOpenLoadResult } from "../model/room-open-load";
+import { runRoomOpenLoad, ROOM_OPEN_BANNER_BUDGET_MS, type RoomOpenLoadResult } from "../model/room-open-load";
 import { createRoomOpenTrace } from "../model/room-open-trace";
 import { getChatDb, isChatDbReady } from "@/shared/lib/local-db";
 import { useToast } from "@/shared/lib/use-toast";
@@ -459,6 +461,8 @@ const reversedItems = computed<VirtualItem[]>(() => virtualItems.value.slice().r
  *  Cached so per-frame scroll handlers don't repeat the linear scan. */
 const bannerIdx = computed(() => reversedItems.value.findIndex(item => item.type === "unread-banner"));
 
+const { drawnRows, isFirstPicture, startFirstPicture } = useFirstPicture(reversedItems, bannerIdx);
+
 /** Get the actual scroll container element from the scroller component. */
 const getScrollContainer = (): HTMLElement | null => {
   return scrollerRef.value?.getContainerEl?.() ?? listRef.value ?? null;
@@ -511,17 +515,19 @@ const { scrollToMessage, scrollTarget } = useScrollToMessage(
 );
 
 // A jump requested from outside the chat (voice mini-player): run it once the
-// target chat is open and its first page has settled.
+// target chat is open and its first page has settled. "post": the scroller can
+// only go to a row it has.
 watch(
-  [pendingScroll, settled, switching, () => chatStore.activeRoomId],
+  [pendingScroll, settled, switching, isFirstPicture, () => chatStore.activeRoomId],
   () => {
-    // `settled` may still describe the previous room right after a switch.
-    if (!settled.value || switching.value) return;
+    // `settled` may still describe the previous room right after a switch, and
+    // the first picture lacks the older rows.
+    if (!settled.value || switching.value || isFirstPicture.value) return;
     if (chatStore.activeMessages[0]?.roomId !== chatStore.activeRoomId) return;
     const messageId = takePendingScroll(chatStore.activeRoomId);
     if (messageId) void scrollToMessage(messageId);
   },
-  { immediate: true },
+  { immediate: true, flush: "post" },
 );
 
 const handleReturnToLatest = async () => {
@@ -673,10 +679,10 @@ const waitForFirstEmission = (roomId: string, timeoutMs: number): Promise<boolea
     );
   });
 
-/** Resolve when the room shows any message, when the user switches away, or after `timeoutMs`. */
-const waitForAnyMessages = (roomId: string, timeoutMs: number): Promise<void> =>
+/** Resolve when `ready()` turns true, when the user switches away, or after `timeoutMs`. */
+const waitInRoom = (roomId: string, ready: () => boolean, timeoutMs: number): Promise<void> =>
   new Promise<void>((resolve) => {
-    if (chatStore.activeMessages.length > 0) {
+    if (ready()) {
       resolve();
       return;
     }
@@ -688,10 +694,8 @@ const waitForAnyMessages = (roomId: string, timeoutMs: number): Promise<void> =>
     };
     const timer = setTimeout(finish, timeoutMs);
     stop = watch(
-      () => [chatStore.activeMessages.length, chatStore.activeRoomId] as const,
-      ([len, activeId]) => {
-        if (activeId !== roomId || len > 0) finish();
-      },
+      () => chatStore.activeRoomId !== roomId || ready(),
+      (done) => { if (done) finish(); },
     );
   });
 
@@ -701,7 +705,7 @@ const openRoom = async (roomId: string | null) => {
   const isStale = () => watchVersion !== myVersion;
 
   if (!roomId) return;
-  const trace = createRoomOpenTrace(roomId);
+  const trace = createRoomOpenTrace(roomId, () => chatStore.activeMessages.length);
 
   // ═══ PHASE 1: FREEZE STATE ═══
   switching.value = true;
@@ -739,6 +743,7 @@ const openRoom = async (roomId: string | null) => {
   if (roomId !== lastRoomIdSeen) {
     roomOpenedAt = performance.now();
     lastRoomIdSeen = roomId;
+    startFirstPicture();
   }
   readTracker.stopTracking();
 
@@ -795,6 +800,10 @@ const openRoom = async (roomId: string | null) => {
     }
   }
 
+  /** The unread banner goes above the first unread message, which may be
+   *  older than the messages shown so far. */
+  const isBannerMissing = () => scrollToBanner && !virtualItems.value.some((item) => item.type === "unread-banner");
+
   // If no anchor was set, do normal load.
   // Guard: verify messages belong to the TARGET room, not stale liveQuery data
   // from the previous room (useLiveQuery intentionally keeps stale data during re-subscription).
@@ -831,8 +840,18 @@ const openRoom = async (roomId: string | null) => {
       // on login / after logout).
       hasClearedHistory: () => isChatDbReady() && !!getChatDb().eventWriter.getClearedAtTs(roomId),
       waitForFirstEmission: (ms) => waitForFirstEmission(roomId, ms),
+      loadFromMemory: async () => {
+        // Just after a start the SDK may not have read this chat yet.
+        await chatStore.waitForSdkRoom(roomId);
+        return chatStore.loadRoomMessages(roomId, { scrollback: false });
+      },
+      needsOlder: () => isBannerMissing(),
+      loadOlder: () => Promise.race([
+        chatStore.prefetchNextBatch(roomId),
+        waitInRoom(roomId, () => !isBannerMissing(), ROOM_OPEN_BANNER_BUDGET_MS),
+      ]),
       loadFromNetwork: () => loadMessages(roomId),
-      waitForMessages: (ms) => waitForAnyMessages(roomId, ms),
+      waitForMessages: (ms) => waitInRoom(roomId, () => chatStore.activeMessages.length > 0, ms),
       hasMessages: () => chatStore.activeMessages.length > 0,
       setLoading: (value) => { loading.value = value; },
       trace: trace.mark,
@@ -861,7 +880,8 @@ const openRoom = async (roomId: string | null) => {
     void refreshInBackground();
   };
   const refreshInBackground = async () => {
-    if (!openResult || openResult.branch === "network" || isStale()) return;
+    // "memory" / "network": what the SDK holds was written a moment ago.
+    if (!openResult || openResult.branch === "network" || openResult.branch === "memory" || isStale()) return;
     if (usingDexie) {
       // Dexie knows its holes (plan 2026-09-28, stage 3): a continuous room
       // needs nothing — no parse, no network, no writes. Events the SDK holds
@@ -952,7 +972,11 @@ const openRoom = async (roomId: string | null) => {
 
     // Prefetch first batch of older messages into Dexie so they're
     // ready when user scrolls up — zero network latency on scroll path.
-    startPrefetch(roomId);
+    // A chat that shows only what sync brought gets the rest of its screen here.
+    startPrefetch(roomId, () => {
+      const list = getScrollContainer();
+      return !!list && list.scrollHeight > list.clientHeight + 1;
+    });
 
     // Grace period is now handled inside useUnreadBanner (dismiss lock).
 
@@ -1430,7 +1454,7 @@ defineExpose({ scrollToMessage, setSearchQuery });
     <!-- Virtualized Messages (custom inverted scroller — column-reverse eliminates prepend scroll jumps) -->
     <ChatVirtualScroller
       ref="scrollerRef"
-      :items="reversedItems"
+      :items="drawnRows"
       class="h-full overscroll-contain px-4 py-3"
       :style="{ opacity: settled ? 1 : 0, transition: settled ? 'opacity 0.1s ease-out' : 'none' }"
       @scroll="onScrollerScroll"
@@ -1482,11 +1506,14 @@ defineExpose({ scrollToMessage, setSearchQuery });
           </div>
         </div>
 
-        <!-- System message (join/leave/kick/name change) — not tracked for read watermark -->
+        <!-- System message (join/leave/kick/name change) — not tracked for read watermark,
+             except the lines that stand for a real message the server counts as unread -->
         <div
           v-else-if="item.type === 'message' && item.message && item.message.type === MessageType.system"
+          v-track-read
           class="mx-auto flex max-w-6xl justify-center py-2"
           :data-message-id="item.message.id"
+          :data-message-ts="isPairingTemplate(item.message.systemMeta?.template) && item.message.senderId !== authStore.address ? item.message.timestamp : undefined"
         >
           <span class="rounded-full bg-neutral-grad-0/60 px-3 py-1 text-center text-[11px] text-text-on-main-bg-color">
             {{ resolveSystemMsg(item.message) }}

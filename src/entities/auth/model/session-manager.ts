@@ -1,3 +1,6 @@
+import { currentVault, isVaultOn, vaultDisk } from "@/shared/lib/vault";
+import { sessionStore } from "./session-store";
+
 export interface StoredSession {
   address: string;
   privateKey: string;
@@ -18,6 +21,9 @@ export class SessionManager {
    * Idempotent: skips if sessions already exist, or if old auth is missing/has null address.
    */
   migrate(): void {
+    // With a PIN the old entry goes into the vault instead (absorbLeftovers).
+    if (isVaultOn()) return;
+
     // Skip if already migrated
     const existingSessions = localStorage.getItem(SESSIONS_KEY);
     if (existingSessions) return;
@@ -45,24 +51,13 @@ export class SessionManager {
     localStorage.removeItem(OLD_AUTH_KEY);
   }
 
+  /** With a PIN: the accounts it opens. `privateKey` is empty while the app is locked. */
   getSessions(): StoredSession[] {
-    const raw = localStorage.getItem(SESSIONS_KEY);
-    if (!raw) return [];
-    try {
-      return JSON.parse(raw);
-    } catch {
-      return [];
-    }
+    return sessionStore().read();
   }
 
   getActiveAddress(): string | null {
-    const raw = localStorage.getItem(ACTIVE_KEY);
-    if (!raw) return null;
-    try {
-      return JSON.parse(raw);
-    } catch {
-      return null;
-    }
+    return sessionStore().readActive();
   }
 
   getSession(address: string): StoredSession | null {
@@ -88,29 +83,20 @@ export class SessionManager {
       );
     }
 
-    const session: StoredSession = {
-      address,
-      privateKey,
-      addedAt: Date.now(),
-    };
+    sessionStore().add({ address, privateKey, addedAt: Date.now() });
+  }
 
-    sessions.push(session);
-    localStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions));
+  /** After a change of the accounts. With a PIN they are encrypted and written in the
+   *  background: resolves when they are on disk, rejects when they could not be written. */
+  async saved(): Promise<void> {
+    await (currentVault()?.flush() ?? vaultDisk.followPlain());
   }
 
   removeSession(address: string): void {
-    let sessions = this.getSessions();
-    sessions = sessions.filter((s) => s.address !== address);
-    localStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions));
-
-    const active = this.getActiveAddress();
-    if (active === address) {
-      if (sessions.length > 0) {
-        this.setActive(sessions[0].address);
-      } else {
-        localStorage.removeItem(ACTIVE_KEY);
-      }
-    }
+    const store = sessionStore();
+    const active = store.readActive();
+    store.remove(address);
+    if (active === address) store.writeActive(store.read()[0]?.address ?? null);
   }
 
   setActive(address: string): void {
@@ -118,15 +104,11 @@ export class SessionManager {
     if (!sessions.some((s) => s.address === address)) {
       throw new Error(`Unknown session address: ${address}`);
     }
-    localStorage.setItem(ACTIVE_KEY, JSON.stringify(address));
+    sessionStore().writeActive(address);
   }
 
   updateSyncToken(address: string, token: string): void {
-    const sessions = this.getSessions();
-    const session = sessions.find((s) => s.address === address);
-    if (!session) return;
-    session.syncToken = token;
-    localStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions));
+    sessionStore().update(address, { syncToken: token });
   }
 
   updateConnectionInfo(
@@ -134,11 +116,6 @@ export class SessionManager {
     accessToken: string,
     homeserverUrl: string,
   ): void {
-    const sessions = this.getSessions();
-    const session = sessions.find((s) => s.address === address);
-    if (!session) return;
-    session.accessToken = accessToken;
-    session.homeserverUrl = homeserverUrl;
-    localStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions));
+    sessionStore().update(address, { accessToken, homeserverUrl });
   }
 }

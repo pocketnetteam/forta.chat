@@ -1,4 +1,5 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
+import { OldChromiumUrl } from "@/test-utils/old-chromium-url";
 import { parseInviteUrl, parseJoinUrl, parseDeepLink } from "./parse-invite-url";
 
 const VALID_ADDR = "PMyAddress1234567890ABCDEFGHIJKLMN";
@@ -159,5 +160,58 @@ describe("parseDeepLink", () => {
 
   it("returns null for completely foreign URL", () => {
     expect(parseDeepLink("https://example.com/anything")).toBeNull();
+  });
+
+  it("keeps a Bastywin pairing link apart from an invite", () => {
+    const url = `https://forta.chat/invite?ref=${VALID_ADDR}&bw=1&pair=Ab3_-fGh1jKlMnOpQrStUw`;
+    expect(parseDeepLink(url)).toEqual({ kind: "pairing", address: VALID_ADDR, code: "Ab3_-fGh1jKlMnOpQrStUw" });
+    expect(parseInviteUrl(url)).toBeNull();
+    for (const broken of [url.slice(0, -1), url.replace("bw=1", "bw=2"), url.replace("&bw=1", ""), url.replace(/&pair=.*/, "")]) {
+      expect(parseDeepLink(broken), broken).toBeNull();
+    }
+  });
+
+  it("takes only https and forta: with nothing around the host", () => {
+    for (const url of [
+      `http://forta.chat/invite?ref=${VALID_ADDR}`, `https://forta.chat:8443/invite?ref=${VALID_ADDR}`,
+      `https://user@forta.chat/invite?ref=${VALID_ADDR}`, `https://forta.chat@evil.com/invite?ref=${VALID_ADDR}`,
+      `https://forta.chat.evil.com/invite?ref=${VALID_ADDR}`, `ftp://forta.chat/invite?ref=${VALID_ADDR}`,
+      `https://forta.chat/invite?ref=${VALID_ADDR}&x=${"a".repeat(1100)}`,
+    ]) expect(parseDeepLink(url), url.slice(0, 80)).toBeNull();
+  });
+});
+
+// Every forta:// link was "Invalid invite link" on phones with an older WebView.
+describe.each([["the standard", URL], ["Chromium before 130", OldChromiumUrl]])("with the URL class of %s", (_, engine) => {
+  beforeEach(() => { vi.stubGlobal("URL", engine); });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  const CODE = "Ab3_-fGh1jKlMnOpQrStUw";
+  const INVITE = { kind: "invite", address: VALID_ADDR };
+  const JOIN = { kind: "join", roomId: ROOM_ID };
+
+  it.each([
+    [`forta://invite?ref=${VALID_ADDR}`, INVITE],
+    [`forta://invite/?ref=${VALID_ADDR}`, INVITE],
+    [`forta:///invite?ref=${VALID_ADDR}`, INVITE],
+    [`FORTA://invite?ref=${VALID_ADDR}`, INVITE],
+    [`forta://chat/#/invite?ref=${VALID_ADDR}`, INVITE],
+    [`https://forta.chat/invite?ref=${VALID_ADDR}`, INVITE],
+    [`forta://invite?ref=${VALID_ADDR}&bw=1&pair=${CODE}`, { kind: "pairing", address: VALID_ADDR, code: CODE }],
+    [`https://forta.chat/invite?ref=${VALID_ADDR}&bw=1&pair=${CODE}`, { kind: "pairing", address: VALID_ADDR, code: CODE }],
+    [`forta://join?room=${encodeURIComponent(ROOM_ID)}`, JOIN],
+    [`forta://room/${ROOM_ID}`, JOIN],
+    [`forta://room/${encodeURIComponent(ROOM_ID)}`, JOIN],
+    [`forta://room?id=${ROOM_ID}`, JOIN],
+  ])("reads %s", (url, target) => {
+    expect(parseDeepLink(url)).toEqual(target);
+  });
+
+  it.each([
+    "forta://", "forta://share", "forta://invite", `forta://post?ref=${VALID_ADDR}`,
+    `forta://evil.com/invite?ref=${VALID_ADDR}`, `forta://user@invite?ref=${VALID_ADDR}`, `forta://invite:80?ref=${VALID_ADDR}`,
+    `fortax://invite?ref=${VALID_ADDR}`, `other://invite?ref=${VALID_ADDR}`, `https:forta://invite?ref=${VALID_ADDR}`,
+  ])("finds nothing in %s", (url) => {
+    expect(parseDeepLink(url)).toBeNull();
   });
 });

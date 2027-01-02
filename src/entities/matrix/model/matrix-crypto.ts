@@ -31,6 +31,7 @@ import {
   resolveDecryptedMime,
 } from "@/shared/lib/crypto-worker/file-cipher";
 
+import { hidePairingCode } from "@/shared/lib/bastywin-pair";
 import {
   sha224,
   md5,
@@ -1172,7 +1173,7 @@ export class Pcrypto {
         const decrypted = await room._decrypt(keyindex!, body[bodyindex], time, block, usersList, eventVersion);
 
         const data = {
-          body: decrypted,
+          body: hidePairingCode(decrypted),
           msgtype: "m.text",
         };
 
@@ -1359,6 +1360,7 @@ export class Pcrypto {
           try {
             // All heavy crypto (ECDH + pbkdf2 + AES-SIV) runs in Worker thread
             return await workerDecrypt({
+              room: roomId,
               users: workerUsers,
               myId,
               privateKeys,

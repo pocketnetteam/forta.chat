@@ -16,6 +16,7 @@ import { useBugReport } from "@/features/bug-report";
 import { tRaw } from "@/shared/lib/i18n";
 import { useToast } from "@/shared/lib/use-toast";
 import { nativeCallBridge } from "@/shared/lib/native-calls";
+import { nameToShow } from "@/shared/lib/notifications/chat-privacy";
 import { PermissionDeniedError, callPermissionError, ensureCallPermissions } from "./permissions";
 import { FINALIZE_SETTLE_WAIT_MS, finalizeCall, waitForFinalizeSettled } from "./finalize-call";
 import { waitUntil } from "@/shared/lib/wait-until";
@@ -289,12 +290,12 @@ async function startCallInner(roomId: string, type: CallType) {
     import('@/shared/lib/native-calls').then(({ nativeCallBridge }) => {
       nativeCallBridge.reportOutgoingCall({
         callId: call.callId,
-        callerName: peerName,
+        callerName: nameToShow(roomId, peerName),
         hasVideo: type === 'video',
       });
     }).catch(() => {});
     launchNativeCallScreen({
-      callerName: peerName,
+      callerName: nameToShow(roomId, peerName),
       callType: type,
       callId: call.callId,
       direction: "outgoing",

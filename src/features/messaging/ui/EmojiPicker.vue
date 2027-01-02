@@ -85,10 +85,12 @@ let panelObserver: ResizeObserver | null = null;
 
 const publishPickerHeight = (h: number) => {
   if (typeof document === "undefined") return;
-  document.documentElement.style.setProperty(
-    "--emoji-picker-height",
-    `${Math.max(0, Math.round(h))}px`,
-  );
+  const root = document.documentElement.style;
+  const height = `${Math.max(0, Math.round(h))}px`;
+  // Not set is 0px for MessageList; setting it restyles the whole page, and a
+  // closed picker comes with every opened chat.
+  if (height === (root.getPropertyValue("--emoji-picker-height") || "0px")) return;
+  root.setProperty("--emoji-picker-height", height);
 };
 
 watch(

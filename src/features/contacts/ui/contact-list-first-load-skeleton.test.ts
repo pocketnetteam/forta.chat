@@ -16,13 +16,13 @@ const template = source.slice(source.indexOf("<template>"));
 describe("ContactList first-load skeleton", () => {
   it("shows the first-load skeleton while the room list is loading and the tab is empty", () => {
     expect(template).toMatch(
-      /<RoomListSkeleton\s+v-if="filteredRooms\.length === 0 && chatStore\.isRoomListLoading"\s+:first-load="true"\s+:slow="chatStore\.isRoomListLoadingSlow"/,
+      /<RoomListSkeleton\s+v-if="filteredRooms\.length === 0 && \(chatStore\.isRoomListLoading \|\| chatStore\.firstSyncProgress\)"\s+:first-load="true"\s+:slow="chatStore\.isRoomListLoadingSlow"/,
     );
   });
 
   it("the empty-state hint is the else branch of the skeleton", () => {
     const skeletonIdx = template.indexOf("<RoomListSkeleton");
-    const hintIdx = template.indexOf('v-else-if="filteredRooms.length === 0 && (chatStore.sortedRooms.length > 0 || chatStore.isRoomListAuthoritativeEmpty)"');
+    const hintIdx = template.indexOf('v-else-if="filteredRooms.length === 0"');
     expect(skeletonIdx).toBeGreaterThan(-1);
     expect(hintIdx).toBeGreaterThan(skeletonIdx);
   });
@@ -33,6 +33,19 @@ describe("ContactList first-load skeleton", () => {
     );
     // The scroller shares the column with that header instead of taking 100%.
     expect(template).toMatch(/key-field="_key"\s+class="min-h-0 flex-1"/);
+  });
+
+  it("tells above the newest chats that the others are being loaded, and asks when the first sync needs the user", () => {
+    expect(template).toMatch(
+      /<RoomListSkeleton\s+v-else-if="filteredRooms\.length > 0 && chatStore\.firstSyncProgress"\s+:first-load="true"\s+partial\s+:rows="0"/,
+    );
+  });
+
+  it("every skeleton passes \"Try again\" on", () => {
+    const sidebar = readFileSync(resolve(__dirname, "../../../widgets/sidebar/ChatSidebar.vue"), "utf-8");
+    for (const skeleton of [...template.split("<RoomListSkeleton").slice(1), sidebar.split("<RoomListSkeleton")[1]]) {
+      expect(skeleton.slice(0, skeleton.indexOf("/>"))).toContain('@retry="chatStore.retryFirstSync()"');
+    }
   });
 
   it("the sidebar skeleton still yields to cached channels (so the list must cover room tabs)", () => {

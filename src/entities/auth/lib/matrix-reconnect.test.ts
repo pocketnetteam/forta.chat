@@ -22,7 +22,7 @@ vi.mock("@capacitor/app", () => ({
   },
 }));
 
-import { armMatrixReconnect, onForeground } from "./matrix-reconnect";
+import { armMatrixReconnect, matrixReconnectDelayMs, onForeground } from "./matrix-reconnect";
 
 function sources() {
   const net = new Set<(change: { connected: boolean }) => void>();
@@ -125,6 +125,12 @@ describe("armMatrixReconnect", () => {
     expect(retry).not.toHaveBeenCalled();
     expect(s.net.size).toBe(0);
     expect(s.foreground.size).toBe(0);
+  });
+});
+
+describe("matrixReconnectDelayMs", () => {
+  it("grows from 10 seconds and stops at two minutes", () => {
+    expect([1, 2, 3, 4, 5, 50].map(matrixReconnectDelayMs)).toEqual([10_000, 20_000, 40_000, 80_000, 120_000, 120_000]);
   });
 });
 

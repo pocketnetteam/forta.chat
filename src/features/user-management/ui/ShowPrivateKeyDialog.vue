@@ -48,6 +48,9 @@ function handleClose(): void {
   emit("close");
 }
 
+// The app was locked over the open dialog: it must not come back with the key.
+watch(privateKey, (key) => { if (!key && props.show) handleClose(); });
+
 function handleConfirmYes(): void {
   if (!privateKey.value) {
     handleClose();

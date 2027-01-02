@@ -144,11 +144,38 @@ describe('PushService.syncRoomNamesToNative — group flags', () => {
 
   it('survives a native build without cacheGroupRooms', async () => {
     const svc = await getService();
-    svc.setAllRoomNamesGetter(() => ({ '!g:server': 'Forta Team' }));
-    svc.setAllGroupRoomsGetter(() => ({ '!g:server': true }));
+    svc.setAllRoomNamesGetter(() => ({ '!old:server': 'Forta Team' }));
+    svc.setAllGroupRoomsGetter(() => ({ '!old:server': true }));
     cacheGroupRooms.mockRejectedValueOnce(new Error('not implemented'));
 
     await expect(svc.syncRoomNamesToNative()).resolves.toBeUndefined();
     expect(cacheRoomNames).toHaveBeenCalled();
+    expect(cacheGroupRooms).toHaveBeenCalled();
+  });
+
+  it('sends a name or flag once, and again when it changed or native did not take it', async () => {
+    const svc = await getService();
+    const names: Record<string, string> = { '!a:server': 'Team A', '!b:server': 'Team B' };
+    const groups: Record<string, boolean> = { '!a:server': true, '!b:server': false };
+    svc.setAllRoomNamesGetter(() => names);
+    svc.setAllGroupRoomsGetter(() => groups);
+    cacheGroupRooms.mockRejectedValueOnce(new Error('bridge'));
+
+    await svc.syncRoomNamesToNative();
+    await Promise.all([svc.syncRoomNamesToNative(), svc.syncRoomNamesToNative()]);
+    names['!b:server'] = 'Team Blue';
+    groups['!a:server'] = false;
+    await svc.syncRoomNamesToNative();
+    await svc.syncRoomNamesToNative();
+
+    expect(cacheRoomNames.mock.calls.map(([o]) => o.rooms)).toEqual([
+      { '!a:server': 'Team A', '!b:server': 'Team B' },
+      { '!b:server': 'Team Blue' },
+    ]);
+    expect(cacheGroupRooms.mock.calls.map(([o]) => o.rooms)).toEqual([
+      { '!a:server': true, '!b:server': false },
+      { '!a:server': true, '!b:server': false },
+      { '!a:server': false },
+    ]);
   });
 });

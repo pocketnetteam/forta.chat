@@ -81,6 +81,9 @@ export interface ForwardingMessage {
   type: MessageType;
   fileInfo?: FileInfo;
   forwardedFrom?: { senderId: string; senderName?: string };
+  /** Who sent the message that is forwarded. Not `senderId` when it was itself
+   *  a forward; its attachment decrypts only with the real sender's key. */
+  sourceSenderId?: string;
   /** Show original sender attribution (default true) */
   withSenderInfo: boolean;
   /** True when message originates from Android Share Sheet (not internal forward) */

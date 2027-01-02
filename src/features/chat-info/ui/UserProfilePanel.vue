@@ -64,13 +64,18 @@ const copyAddress = async () => {
   setTimeout(() => (copiedAddress.value = false), 2000);
 };
 
-const navigateToChat = () => {
+/** Also a hidden one: opening it asks for the PIN. */
+const findDirectChat = () => {
   const hexAddr = hexEncode(props.address).toLowerCase();
-  const existingRoom = chatStore.sortedRooms.find(
+  return [...chatStore.sortedRooms, ...chatStore.hiddenRooms].find(
     (r) =>
       !r.isGroup &&
       (r.members.includes(hexAddr) || (r.invitedMembers ?? []).includes(hexAddr)),
   );
+};
+
+const navigateToChat = () => {
+  const existingRoom = findDirectChat();
   if (existingRoom) {
     chatStore.setActiveRoom(existingRoom.id);
   }
@@ -78,12 +83,7 @@ const navigateToChat = () => {
 };
 
 const startCall = (type: "voice" | "video", event?: MouseEvent) => {
-  const hexAddr = hexEncode(props.address).toLowerCase();
-  const existingRoom = chatStore.sortedRooms.find(
-    (r) =>
-      !r.isGroup &&
-      (r.members.includes(hexAddr) || (r.invitedMembers ?? []).includes(hexAddr)),
-  );
+  const existingRoom = findDirectChat();
   if (existingRoom) {
     // 1:1 profile → DM, native Forta stays available in the picker (WEE-57)
     const anchor = event ? { x: event.clientX, y: event.clientY } : undefined;

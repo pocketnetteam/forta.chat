@@ -10,6 +10,7 @@
  *   - Audio beep via WebAudio (no asset, works offline, decode-free).
  *   - Visible-tab + active-room gates so the user never hears their own
  *     conversation pinging at them.
+ *   - Behind the PIN lock the window counts as not looked at.
  *   - Notification API: best-effort permission request, banner only when
  *     permission was already granted (we don't prompt on every message).
  *   - Throttled to one beep per ~1.5s so a burst of arrivals from a noisy
@@ -17,6 +18,8 @@
  *   - Tab title unread badge is owned by useUnreadDocumentTitle (totalUnread),
  *     not by this module.
  */
+
+import { isAppLocked } from "@/shared/lib/app-lock";
 
 const BEEP_THROTTLE_MS = 1500;
 const BEEP_FREQ_HZ = 880;
@@ -87,6 +90,18 @@ const playBeep = (): void => {
   }
 };
 
+/** Those that may still be in the notification centre, one a chat like their tag. */
+const shown = new Map<string, Notification>();
+
+/** Names and text must not outlast the moment they may be seen: the app is
+ *  locked, or the chat is hidden. All of them if no chats are named. */
+export const closeNotifications = (roomIds: string[] = [...shown.keys()]): void => {
+  for (const roomId of roomIds) {
+    shown.get(roomId)?.close();
+    shown.delete(roomId);
+  }
+};
+
 const fireBanner = (opts: NotifyOptions): void => {
   if (!isBrowser() || !("Notification" in window)) return;
   if (Notification.permission !== "granted") return;
@@ -98,6 +113,7 @@ const fireBanner = (opts: NotifyOptions): void => {
       tag: opts.roomId,
       silent: true, // beep is ours; OS sound would double up
     });
+    shown.set(opts.roomId, notification);
     notification.onclick = () => {
       try {
         notification.close();
@@ -141,7 +157,7 @@ export const setNotificationClickHandler = (
  */
 export const notifyNewMessage = (opts: NotifyOptions): void => {
   if (!isBrowser()) return;
-  if (isTabVisible()) return; // active tab — user already sees the room
+  if (isTabVisible() && !isAppLocked()) return; // active tab — user already sees the room
   playBeep();
   fireBanner(opts);
 };
@@ -166,4 +182,5 @@ export const __resetWebNotifierForTests = (): void => {
   audioCtx = null;
   lastBeepAt = 0;
   notificationClickHandler = null;
+  shown.clear();
 };

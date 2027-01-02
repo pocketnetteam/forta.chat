@@ -1,4 +1,5 @@
 import { APP_NAME } from "@/shared/config";
+import { secretStorage } from "@/shared/lib/vault";
 
 interface UseLocalStorage<T> {
   setLSValue: (value: T) => void;
@@ -19,4 +20,15 @@ export function useLocalStorage<T>(
   }
 
   return { setLSValue, value };
+}
+
+/** The same for values that say something about an account: with a PIN they are
+ *  kept in the vault, apart for each PIN (see secret-storage.ts). */
+export function useSecretStorage<T>(key: string, initialValue: T): UseLocalStorage<T> {
+  const keyLS = `${APP_NAME}:${key}`;
+  const stored = secretStorage.getItem(keyLS);
+  return {
+    value: stored ? (JSON.parse(stored) as T) : initialValue,
+    setLSValue: (value) => secretStorage.setItem(keyLS, JSON.stringify(value)),
+  };
 }

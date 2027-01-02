@@ -5,62 +5,39 @@ import type { FileInfo, Message, LinkPreview } from "@/entities/chat";
 import { useAuthStore } from "@/entities/auth";
 import { getMatrixClientService } from "@/entities/matrix";
 import { ENCRYPTION_REQUIRED_NO_KEYS, type PcryptoRoomInstance } from "@/entities/matrix/model/matrix-crypto";
-import { buildTransferMessageBody } from "@/shared/lib/bastyon-link";
 import { hexEncode } from "@/shared/lib/matrix/functions";
 import { truncateMessage } from "@/shared/lib/message-format";
 import { useConnectivity } from "@/shared/lib/connectivity";
 import { enqueue, dequeue, getQueue } from "@/shared/lib/offline-queue";
 import type { QueuedMessage } from "@/shared/lib/offline-queue";
-import { isChatDbReady, getChatDb, describeSendError, isFileTooLargeError } from "@/shared/lib/local-db";
+import { isChatDbReady, getChatDb, isFileTooLargeError } from "@/shared/lib/local-db";
 import { detectUrl, fetchPreview } from "./use-link-preview";
-import { invalidateDownloadCache, getDecryptedBlobForMessage } from "./use-file-download";
-import { registerUploadAbort, unregisterUploadAbort, abortUpload } from "./upload-abort-registry";
-import { withTimeout } from "@/shared/lib/with-timeout";
-import type { LocalMessageStatus } from "@/shared/lib/local-db/schema";
+import { getDecryptedBlobForMessage } from "./use-file-download";
+import { withDeadline, withTimeout } from "@/shared/lib/with-timeout";
 import { useBugReport } from "@/features/bug-report";
 import { tRaw } from "@/shared/lib/i18n";
 import { useToast } from "@/shared/lib/use-toast";
 import { isServerEventId } from "./redact-target";
+import { createSourceLimit, FORWARD_SOURCE_LIMIT_MS } from "./forward-source-limit";
 import { SendError, sendDiag } from "./send-errors";
 import { reportSendError } from "./send-error-bus";
 import { optimizeChatImage } from "@/shared/lib/upload-image";
 import { isOverUploadLimit } from "@/shared/lib/media-upload-limit";
 
-/** Per-phase media pipeline timeouts. Splitting the old single 5-minute cap
- *  lets us surface phase-specific failures (e.g. crypto hang vs upload stall)
- *  instead of a generic "timed out" after the user has already waited 5 min. */
-const ENCRYPT_TIMEOUT_MS = 30_000;
-const UPLOAD_TIMEOUT_MS = 4 * 60 * 1000;
-const SEND_EVENT_TIMEOUT_MS = 20_000;
+/** A GIF or a sticker comes from its own host. Longer than this, the user taps again. */
+const REMOTE_IMAGE_TIMEOUT_MS = 30_000;
 
-/** Bulk forward is sequential (WEE-98) — cap each item so one hung media
- *  download/upload can't block every later message. Covers the worst-case
- *  media chain: download+decrypt source blob, encrypt, upload, send. */
-const FORWARD_ITEM_TIMEOUT_MS = 5 * 60 * 1000;
+/** What forwarding needs of a message. */
+type ForwardSource = Pick<
+  Message,
+  "id" | "content" | "senderId" | "timestamp" | "type" | "fileInfo" | "forwardedFrom" | "roomId"
+>;
 
-/** Minimum interval between Dexie writes of upload progress. A large file
- *  (~20MB) over a slow link produces hundreds of progress callbacks per second;
- *  writing each one was observed to saturate the IndexedDB write lock on
- *  older Android WebViews and freeze the chat UI mid-send. */
-const UPLOAD_PROGRESS_WRITE_INTERVAL_MS = 500;
-
-/** Build a progress callback that throttles its effective Dexie writes. */
-function makeThrottledProgress(
-  write: (percent: number) => void,
-): (progress: { loaded: number; total: number }) => void {
-  let lastWriteAt = 0;
-  let lastPercent = -1;
-  return (progress) => {
-    const percent = progress.total > 0 ? Math.round((progress.loaded / progress.total) * 100) : 0;
-    const now = Date.now();
-    // Always flush the terminal "100%" so the UI never sticks at 97%.
-    const isFinal = percent === 100 && lastPercent !== 100;
-    if (!isFinal && now - lastWriteAt < UPLOAD_PROGRESS_WRITE_INTERVAL_MS) return;
-    if (percent === lastPercent) return;
-    lastWriteAt = now;
-    lastPercent = percent;
-    write(percent);
-  };
+interface ForwardLimits {
+  /** Cancels the forward as long as nothing is saved. */
+  signal?: AbortSignal;
+  /** How long the download of the original may take. */
+  downloadMs?: number;
 }
 
 const MIME_EXT_FALLBACK: Record<string, string> = {
@@ -116,7 +93,7 @@ export async function convertHeicToJpeg(file: File): Promise<File> {
   }
 }
 
-/** Track which clientIds are already being cancelled (prevent double invocation) */
+/** Uploads that are being cancelled: a second tap must not start again. */
 const cancellingSet = new Set<string>();
 
 /** Clean up a cancelled upload: mark message, revoke blob, remove pending ops */
@@ -125,16 +102,11 @@ async function handleUploadCancelled(
   clientId: string,
   localBlobUrl?: string,
 ): Promise<void> {
-  // Guard: prevent double invocation from both abort catch and cancelMediaUpload
   if (cancellingSet.has(clientId)) return;
   cancellingSet.add(clientId);
 
   try {
-    await dbKit.db.messages.where("clientId").equals(clientId).modify({
-      status: "cancelled" as LocalMessageStatus,
-      uploadProgress: undefined,
-      uploadPhase: undefined,
-    });
+    await dbKit.messages.updateStatus({ clientId }, "cancelled");
 
     if (localBlobUrl) URL.revokeObjectURL(localBlobUrl);
 
@@ -143,7 +115,7 @@ async function handleUploadCancelled(
     // Remove the cancelled message after user sees the feedback
     setTimeout(async () => {
       try {
-        await dbKit.db.messages.where("clientId").equals(clientId).delete();
+        await dbKit.eventWriter.deleteUnsentMessage(clientId, true);
       } catch { /* already deleted */ }
       cancellingSet.delete(clientId);
     }, 3000);
@@ -185,14 +157,14 @@ export function useMessages() {
    * (message is visible in UI), false if the message was silently dropped
    * before any UI update (caller should restore input text).
    */
-  const sendMessage = async (content: string, previewDismissed?: boolean): Promise<boolean> => {
+  const sendMessage = async (content: string, previewDismissed?: boolean, targetRoomId?: string): Promise<boolean> => {
     const MAX_MESSAGE_LENGTH = 65536;
     if (content.length > MAX_MESSAGE_LENGTH) {
       console.warn('[sendMessage] Message exceeds max length, truncating');
       content = content.slice(0, MAX_MESSAGE_LENGTH);
     }
 
-    const roomId = chatStore.activeRoomId;
+    const roomId = targetRoomId ?? chatStore.activeRoomId;
     if (!roomId || !content.trim()) return false;
 
     const trimmed = truncateMessage(content.trim());
@@ -203,6 +175,10 @@ export function useMessages() {
       try {
         const dbKit = getChatDb();
         const { db } = dbKit;
+        if (await dbKit.syncEngine.resumeWaitingText(roomId, trimmed)) {
+          useToast().toast(tRaw("message.alreadyWaiting"), "info");
+          return true;
+        }
         const localMsg = await db.transaction("rw", [db.messages, db.rooms, db.pendingOps], async () => {
           const local = await dbKit.messages.createLocal({
             roomId, senderId: authStore.address ?? "", content: trimmed, type: MessageType.text,
@@ -293,12 +269,11 @@ export function useMessages() {
   const drainOfflineQueue = async () => {
     const queue = getQueue();
     if (queue.length === 0) return;
-    // Process one at a time
+    const matrixService = getMatrixClientService();
+    // Process one at a time. What is taken out must be sent: check first.
     let msg: QueuedMessage | undefined;
-    while ((msg = dequeue())) {
+    while (matrixService.isReady() && (msg = dequeue())) {
       try {
-        const matrixService = getMatrixClientService();
-        if (!matrixService.isReady()) break;
         const roomCrypto = await getSendCrypto(msg.roomId);
         let serverEventId: string;
         if (roomCrypto?.canBeEncrypt()) {
@@ -340,17 +315,22 @@ export function useMessages() {
    *  preserve the share/forward intent or restore the input). */
   const sendFile = async (
     file: File,
-    options: { forwardedFrom?: { senderId: string; senderName?: string } } = {},
+    options: {
+      forwardedFrom?: { senderId: string; senderName?: string };
+      roomId?: string;
+      /** Cancels the send as long as nothing is saved. */
+      signal?: AbortSignal;
+    } = {},
   ): Promise<boolean> => {
-    sendDiag("file:start", { name: file?.name, size: file?.size });
-    const roomId = chatStore.activeRoomId;
+    sendDiag("file:start", { type: file?.type, size: file?.size });
+    const roomId = options.roomId ?? chatStore.activeRoomId;
     if (!roomId || !file) {
       sendDiag("file:no-room-or-file", { hasRoom: !!roomId, hasFile: !!file });
       return false;
     }
 
     if (isOverUploadLimit(file.size)) {
-      console.warn(`[use-messages] File too large: ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
+      console.warn(`[use-messages] File too large: ${file.type} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
       reportSendError(new SendError("fileTooLarge", `File too large: ${file.name}`, { fileName: file.name, kind: "file" }, false));
       return false;
     }
@@ -359,13 +339,7 @@ export function useMessages() {
     // for non-HEIC inputs, so calling it unconditionally is safe and keeps
     // the two send paths symmetric.
     const processedFile = await convertHeicToJpeg(file);
-
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) {
-      sendDiag("file:matrix-not-ready");
-      reportSendError(new SendError("matrixNotReady", "Matrix client not ready", { fileName: file.name, kind: "file" }));
-      return false;
-    }
+    if (options.signal?.aborted) return false;
 
     // Determine message type from MIME (with fallback for HEIC/extension-only files).
     // Audio MIME deliberately routes to MessageType.file: voice recordings have
@@ -389,45 +363,59 @@ export function useMessages() {
     }
 
     const dbKit = getChatDb();
-    const localMsg = await dbKit.messages.createLocal({
-      roomId,
-      senderId: authStore.address ?? "",
-      content: processedFile.name,
-      type: msgType,
-      fileInfo: {
-        name: processedFile.name,
-        type: mime,
-        size: processedFile.size,
-        url: localBlobUrl,
-      },
-      forwardedFrom: options.forwardedFrom,
-      localBlobUrl,
-      uploadProgress: 0,
-    });
+    // Bubble, file and job are saved together: Android can kill the WebView
+    // between separate commits, and a bubble without a job never leaves.
+    const { db } = dbKit;
+    let clientId: string;
+    try {
+      clientId = await db.transaction("rw", [db.messages, db.rooms, db.attachments, db.pendingOps], async () => {
+        const localMsg = await dbKit.messages.createLocal({
+          roomId,
+          senderId: authStore.address ?? "",
+          content: processedFile.name,
+          type: msgType,
+          fileInfo: {
+            name: processedFile.name,
+            type: mime,
+            size: processedFile.size,
+            url: localBlobUrl,
+          },
+          forwardedFrom: options.forwardedFrom,
+          localBlobUrl,
+          uploadProgress: 0,
+        });
 
-    // Persist blob so SyncEngine.syncSendFile can resume after a crash.
-    const attachmentId = await dbKit.db.attachments.add({
-      messageLocalId: localMsg.localId!,
-      fileName: processedFile.name,
-      mimeType: mime,
-      size: processedFile.size,
-      localBlob: processedFile,
-      status: "local",
-    });
+        // Persist blob so SyncEngine.syncSendFile can resume after a crash.
+        const attachmentId = await dbKit.db.attachments.add({
+          messageLocalId: localMsg.localId!,
+          fileName: processedFile.name,
+          mimeType: mime,
+          size: processedFile.size,
+          localBlob: processedFile,
+          status: "local",
+        });
 
-    await dbKit.syncEngine.enqueue(
-      "send_file",
-      roomId,
-      {
-        fileName: processedFile.name,
-        mimeType: mime,
-        msgtype: "m.file",
-        attachmentId,
-        ...(options.forwardedFrom ? { forwardedFrom: options.forwardedFrom } : {}),
-      },
-      localMsg.clientId,
-    );
-    sendDiag("file:enqueued", { clientId: localMsg.clientId });
+        await dbKit.syncEngine.enqueue(
+          "send_file",
+          roomId,
+          {
+            fileName: processedFile.name,
+            mimeType: mime,
+            msgtype: "m.file",
+            attachmentId,
+            ...(options.forwardedFrom ? { forwardedFrom: options.forwardedFrom } : {}),
+          },
+          localMsg.clientId,
+        );
+        return localMsg.clientId;
+      });
+    } catch (cause) {
+      URL.revokeObjectURL(localBlobUrl);
+      console.error("[sendFile] Could not persist outgoing file:", cause);
+      reportSendError(new SendError("dbNotReady", "Could not save the file", { fileName: file.name, kind: "file", cause }));
+      return false;
+    }
+    sendDiag("file:enqueued", { clientId });
     return true;
   };
 
@@ -438,18 +426,26 @@ export function useMessages() {
     options: {
       caption?: string;
       captionAbove?: boolean;
+      /** Destination captured at the tap; the open chat may change meanwhile. */
+      roomId?: string;
       forwardedFrom?: { senderId: string; senderName?: string };
+      /** Event body without a caption: the title of a GIF. */
+      body?: string;
+      /** Measured from the file when omitted. */
+      dimensions?: { w: number; h: number };
+      /** Cancels the send as long as nothing is saved. */
+      signal?: AbortSignal;
     } = {},
   ): Promise<boolean> => {
-    sendDiag("image:start", { name: file?.name, size: file?.size });
-    const roomId = chatStore.activeRoomId;
+    sendDiag("image:start", { type: file?.type, size: file?.size });
+    const roomId = options.roomId ?? chatStore.activeRoomId;
     if (!roomId || !file) {
       sendDiag("image:no-room-or-file", { hasRoom: !!roomId, hasFile: !!file });
       return false;
     }
 
     if (isOverUploadLimit(file.size)) {
-      console.warn(`[use-messages] Image too large: ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
+      console.warn(`[use-messages] Image too large: ${file.type} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
       reportSendError(new SendError("fileTooLarge", `Image too large: ${file.name}`, { fileName: file.name, kind: "image" }, false));
       return false;
     }
@@ -462,14 +458,8 @@ export function useMessages() {
     // skipped: the sender already optimized it and a second encode only loses quality.
     const processedFile = options.forwardedFrom ? converted : await optimizeChatImage(converted);
 
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) {
-      sendDiag("image:matrix-not-ready");
-      reportSendError(new SendError("matrixNotReady", "Matrix client not ready", { fileName: file.name, kind: "image" }));
-      return false;
-    }
-
-    const dimensions = await getImageDimensions(processedFile);
+    const dimensions = options.dimensions ?? await getImageDimensions(processedFile);
+    if (options.signal?.aborted) return false;
     const imageMime = resolveMime(processedFile);
     const localBlobUrl = URL.createObjectURL(processedFile);
 
@@ -481,57 +471,71 @@ export function useMessages() {
     }
 
     const dbKit = getChatDb();
-    const localMsg = await dbKit.messages.createLocal({
-      roomId,
-      senderId: authStore.address ?? "",
-      content: options.caption || processedFile.name,
-      type: MessageType.image,
-      fileInfo: {
-        name: processedFile.name,
-        type: imageMime,
-        size: processedFile.size,
-        url: localBlobUrl,
-        w: dimensions.w,
-        h: dimensions.h,
-        caption: options.caption,
-        captionAbove: options.captionAbove,
-      },
-      forwardedFrom: options.forwardedFrom,
-      localBlobUrl,
-      uploadProgress: 0,
-    });
+    // Bubble, file and job are saved together: Android can kill the WebView
+    // between separate commits, and a bubble without a job never leaves.
+    const { db } = dbKit;
+    let clientId: string;
+    try {
+      clientId = await db.transaction("rw", [db.messages, db.rooms, db.attachments, db.pendingOps], async () => {
+        const localMsg = await dbKit.messages.createLocal({
+          roomId,
+          senderId: authStore.address ?? "",
+          content: options.caption || options.body || processedFile.name,
+          type: MessageType.image,
+          fileInfo: {
+            name: processedFile.name,
+            type: imageMime,
+            size: processedFile.size,
+            url: localBlobUrl,
+            w: dimensions.w,
+            h: dimensions.h,
+            caption: options.caption,
+            captionAbove: options.captionAbove,
+          },
+          forwardedFrom: options.forwardedFrom,
+          localBlobUrl,
+          uploadProgress: 0,
+        });
 
-    const attachmentId = await dbKit.db.attachments.add({
-      messageLocalId: localMsg.localId!,
-      fileName: processedFile.name,
-      mimeType: imageMime,
-      size: processedFile.size,
-      localBlob: processedFile,
-      status: "local",
-    });
-
-    await dbKit.syncEngine.enqueue(
-      "send_file",
-      roomId,
-      {
-        fileName: processedFile.name,
-        mimeType: imageMime,
-        msgtype: "m.image",
-        attachmentId,
-        body: options.caption || "Image",
-        eventInfo: {
-          w: dimensions.w,
-          h: dimensions.h,
-          mimetype: imageMime,
+        const attachmentId = await dbKit.db.attachments.add({
+          messageLocalId: localMsg.localId!,
+          fileName: processedFile.name,
+          mimeType: imageMime,
           size: processedFile.size,
-          ...(options.caption ? { caption: options.caption } : {}),
-          ...(options.captionAbove != null ? { captionAbove: options.captionAbove } : {}),
-        },
-        ...(options.forwardedFrom ? { forwardedFrom: options.forwardedFrom } : {}),
-      },
-      localMsg.clientId,
-    );
-    sendDiag("image:enqueued", { clientId: localMsg.clientId });
+          localBlob: processedFile,
+          status: "local",
+        });
+
+        await dbKit.syncEngine.enqueue(
+          "send_file",
+          roomId,
+          {
+            fileName: processedFile.name,
+            mimeType: imageMime,
+            msgtype: "m.image",
+            attachmentId,
+            body: options.caption || options.body || "Image",
+            eventInfo: {
+              w: dimensions.w,
+              h: dimensions.h,
+              mimetype: imageMime,
+              size: processedFile.size,
+              ...(options.caption ? { caption: options.caption } : {}),
+              ...(options.captionAbove != null ? { captionAbove: options.captionAbove } : {}),
+            },
+            ...(options.forwardedFrom ? { forwardedFrom: options.forwardedFrom } : {}),
+          },
+          localMsg.clientId,
+        );
+        return localMsg.clientId;
+      });
+    } catch (cause) {
+      URL.revokeObjectURL(localBlobUrl);
+      console.error("[sendImage] Could not persist outgoing file:", cause);
+      reportSendError(new SendError("dbNotReady", "Could not save the file", { fileName: file.name, kind: "image", cause }));
+      return false;
+    }
+    sendDiag("image:enqueued", { clientId });
     return true;
   };
 
@@ -542,18 +546,20 @@ export function useMessages() {
     options: {
       duration?: number;
       waveform?: number[];
+      /** Destination captured at the tap; the open chat may change meanwhile. */
+      roomId?: string;
       forwardedFrom?: { senderId: string; senderName?: string };
     } = {},
   ): Promise<boolean> => {
-    sendDiag("audio:start", { name: file?.name, size: file?.size });
-    const roomId = chatStore.activeRoomId;
+    sendDiag("audio:start", { type: file?.type, size: file?.size });
+    const roomId = options.roomId ?? chatStore.activeRoomId;
     if (!roomId || !file) {
       sendDiag("audio:no-room-or-file", { hasRoom: !!roomId, hasFile: !!file });
       return false;
     }
 
     if (isOverUploadLimit(file.size)) {
-      console.warn(`[use-messages] Audio too large: ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
+      console.warn(`[use-messages] Audio too large: ${file.type} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
       reportSendError(new SendError("fileTooLarge", `Audio too large: ${file.name}`, { fileName: file.name, kind: "audio" }, false));
       return false;
     }
@@ -663,22 +669,18 @@ export function useMessages() {
     file: File,
     options: {
       duration?: number;
+      /** Destination captured at the tap; the open chat may change meanwhile. */
+      roomId?: string;
       forwardedFrom?: { senderId: string; senderName?: string };
     } = {},
   ): Promise<boolean> => {
-    sendDiag("videoCircle:start", { name: file?.name, size: file?.size });
-    const roomId = chatStore.activeRoomId;
+    sendDiag("videoCircle:start", { type: file?.type, size: file?.size });
+    const roomId = options.roomId ?? chatStore.activeRoomId;
     if (!roomId || !file) return false;
 
     if (isOverUploadLimit(file.size)) {
-      console.warn(`[use-messages] Video circle too large: ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
+      console.warn(`[use-messages] Video circle too large: ${file.type} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
       reportSendError(new SendError("fileTooLarge", `Video too large: ${file.name}`, { fileName: file.name, kind: "file" }, false));
-      return false;
-    }
-
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) {
-      reportSendError(new SendError("matrixNotReady", "Matrix client not ready", { fileName: file.name, kind: "file" }));
       return false;
     }
 
@@ -695,63 +697,77 @@ export function useMessages() {
     }
 
     const dbKit = getChatDb();
-    const localMsg = await dbKit.messages.createLocal({
-      roomId,
-      senderId: authStore.address ?? "",
-      content: "Video message",
-      type: MessageType.videoCircle,
-      fileInfo: {
-        name: file.name,
-        type: videoMime,
-        size: file.size,
-        url: localBlobUrl,
-        w: 480,
-        h: 480,
-        duration: options.duration,
-        videoNote: true,
-      },
-      forwardedFrom: options.forwardedFrom,
-      localBlobUrl,
-      uploadProgress: 0,
-    });
+    // Bubble, file and job are saved together: Android can kill the WebView
+    // between separate commits, and a bubble without a job never leaves.
+    const { db } = dbKit;
+    let clientId: string;
+    try {
+      clientId = await db.transaction("rw", [db.messages, db.rooms, db.attachments, db.pendingOps], async () => {
+        const localMsg = await dbKit.messages.createLocal({
+          roomId,
+          senderId: authStore.address ?? "",
+          content: "Video message",
+          type: MessageType.videoCircle,
+          fileInfo: {
+            name: file.name,
+            type: videoMime,
+            size: file.size,
+            url: localBlobUrl,
+            w: 480,
+            h: 480,
+            duration: options.duration,
+            videoNote: true,
+          },
+          forwardedFrom: options.forwardedFrom,
+          localBlobUrl,
+          uploadProgress: 0,
+        });
 
-    // Persist the blob so SyncEngine.syncSendFile can resume after a crash.
-    const attachmentId = await dbKit.db.attachments.add({
-      messageLocalId: localMsg.localId!,
-      fileName: file.name,
-      mimeType: videoMime,
-      size: file.size,
-      localBlob: file,
-      status: "local",
-    });
+        // Persist the blob so SyncEngine.syncSendFile can resume after a crash.
+        const attachmentId = await dbKit.db.attachments.add({
+          messageLocalId: localMsg.localId!,
+          fileName: file.name,
+          mimeType: videoMime,
+          size: file.size,
+          localBlob: file,
+          status: "local",
+        });
 
-    await dbKit.syncEngine.enqueue(
-      "send_file",
-      roomId,
-      {
-        fileName: file.name,
-        mimeType: videoMime,
-        msgtype: "m.video",
-        attachmentId,
-        body: "Video message",
-        eventInfo: {
-          w: 480,
-          h: 480,
-          mimetype: videoMime,
-          size: Math.round(file.size),
-          duration: options.duration ? Math.round(options.duration * 1000) : undefined,
-          // Video-note markers MUST live inside content.info so the receiver's
-          // isVideoNoteInfo() heuristic classifies this as a circle — the
-          // legacy `videoNote` flag plus the canonical MSC3245 key for
-          // cross-client interop.
-          videoNote: true,
-          [MSC3245_VIDEO_NOTE_KEY]: true,
-        },
-        ...(options.forwardedFrom ? { forwardedFrom: options.forwardedFrom } : {}),
-      },
-      localMsg.clientId,
-    );
-    sendDiag("videoCircle:enqueued", { clientId: localMsg.clientId });
+        await dbKit.syncEngine.enqueue(
+          "send_file",
+          roomId,
+          {
+            fileName: file.name,
+            mimeType: videoMime,
+            msgtype: "m.video",
+            attachmentId,
+            body: "Video message",
+            eventInfo: {
+              w: 480,
+              h: 480,
+              mimetype: videoMime,
+              size: Math.round(file.size),
+              duration: options.duration ? Math.round(options.duration * 1000) : undefined,
+              // Video-note markers MUST live inside content.info so the receiver's
+              // isVideoNoteInfo() heuristic classifies this as a circle — the
+              // legacy `videoNote` flag plus the canonical MSC3245 key for
+              // cross-client interop.
+              videoNote: true,
+              [MSC3245_VIDEO_NOTE_KEY]: true,
+            },
+            ...(options.forwardedFrom ? { forwardedFrom: options.forwardedFrom } : {}),
+          },
+          localMsg.clientId,
+        );
+        return localMsg.clientId;
+      });
+    } catch (cause) {
+      URL.revokeObjectURL(localBlobUrl);
+      console.error("[sendVideoCircle] Could not persist outgoing file:", cause);
+      reportSendError(new SendError("dbNotReady", "Could not save the file", { fileName: file.name, kind: "file", cause }));
+      return false;
+    }
+    sendDiag("videoCircle:enqueued", { clientId });
     return true;
   };
 
@@ -773,18 +789,22 @@ export function useMessages() {
   /** Toggle a reaction on a message.
    *  - One reaction per user: choosing a different emoji replaces the old one.
    *  - Clicking the same emoji removes it (toggle off).
-   *  - Includes optimistic local update for instant feedback.
-   *  - Uses SyncEngine queue for reliable delivery with retry. */
+   *  - Shown at once. Sent directly, not through the outbox: if the server does
+   *    not take it, the user is told and the message looks as before. */
   const toggleReaction = async (messageId: string, emoji: string) => {
     const roomId = chatStore.activeRoomId;
     if (!roomId) return;
 
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) return;
-
     const roomMessages = chatStore.activeMessages;
     const msg = roomMessages.find(m => m.id === messageId);
     if (!msg) return;
+
+    const matrixService = getMatrixClientService();
+    const isUnsent = msg.status === MessageStatus.sending || msg.status === MessageStatus.failed;
+    if (!matrixService.isReady() || isUnsent) {
+      useToast().toast(tRaw("reaction.failed"), "error");
+      return;
+    }
 
     const myAddress = authStore.address ?? "";
     const existingSameEmoji = msg.reactions?.[emoji];
@@ -802,29 +822,40 @@ export function useMessages() {
       }
     }
 
-    const isServerEventId = (id?: string) => id?.startsWith("$");
+    let undo: (() => Promise<void>) | undefined;
+    const remove = async (key: string, eventId: string) => {
+      const hidden = chatStore.optimisticRemoveReaction(roomId, messageId, key, myAddress);
+      undo = async () => {
+        await hidden;
+        await chatStore.optimisticAddReaction(roomId, messageId, key, myAddress);
+        await chatStore.setReactionEventId(roomId, messageId, key, eventId);
+      };
+      await matrixService.redactEvent(roomId, eventId);
+      await hidden; // the next change starts from what is saved
+    };
 
     try {
       if (existingSameEmoji?.myEventId) {
         // Toggle off: user clicked the same emoji they already reacted with
-        const reactionEventId = existingSameEmoji.myEventId;
-        if (!isServerEventId(reactionEventId)) return; // still in-flight, ignore
-        chatStore.optimisticRemoveReaction(roomId, messageId, emoji, myAddress);
-        await matrixService.redactEvent(roomId, reactionEventId);
+        if (!isServerEventId(existingSameEmoji.myEventId)) return; // still in-flight, ignore
+        await remove(emoji, existingSameEmoji.myEventId);
       } else {
         // Remove previous different-emoji reaction first (one reaction per user)
-        if (existingOtherEmoji && isServerEventId(existingOtherEventId)) {
-          const prevEventId = existingOtherEventId!;
-          chatStore.optimisticRemoveReaction(roomId, messageId, existingOtherEmoji, myAddress);
-          await matrixService.redactEvent(roomId, prevEventId);
+        if (existingOtherEmoji && existingOtherEventId && isServerEventId(existingOtherEventId)) {
+          await remove(existingOtherEmoji, existingOtherEventId);
         }
         // Send new reaction — optimistic update + direct API call
-        chatStore.optimisticAddReaction(roomId, messageId, emoji, myAddress);
+        const shown = chatStore.optimisticAddReaction(roomId, messageId, emoji, myAddress);
+        undo = async () => {
+          await shown;
+          await chatStore.optimisticRemoveReaction(roomId, messageId, emoji, myAddress);
+        };
         const realEventId = await matrixService.sendReaction(roomId, messageId, emoji);
-        chatStore.setReactionEventId(roomId, messageId, emoji, realEventId);
+        await chatStore.setReactionEventId(roomId, messageId, emoji, realEventId);
       }
     } catch (e) {
       console.error("[Reaction] Failed to toggle reaction:", e);
+      await undo?.();
       useToast().toast(tRaw("reaction.failed"), "error");
       useBugReport().open({ context: tRaw("bugReport.ctx.toggleReaction"), error: e });
       await chatStore.loadRoomMessages(roomId, { waitForSdk: true });
@@ -845,34 +876,31 @@ export function useMessages() {
       type: replyTo.type,
     };
 
-    // ── Dexie path: optimistic insert FIRST ──
+    // Like sendMessage: the bubble and its work are saved together, or neither.
     if (isChatDbReady()) {
-      let localClientId: string | undefined;
+      // The user may have opened another chat and begun a reply there.
+      const closeReply = () => { if (chatStore.replyingTo === replyTo) chatStore.replyingTo = null; };
       try {
         const dbKit = getChatDb();
-
-        // 1. Optimistic insert
-        const localMsg = await dbKit.messages.createLocal({
-          roomId,
-          senderId: authStore.address ?? "",
-          content: trimmed,
-          type: MessageType.text,
-          replyTo: replyToData,
+        const { db } = dbKit;
+        if (await dbKit.syncEngine.resumeWaitingText(roomId, trimmed, replyTo.id)) {
+          closeReply();
+          useToast().toast(tRaw("message.alreadyWaiting"), "info");
+          return true;
+        }
+        // Not-ready Matrix client (boot/re-init) → SyncEngine queues the op until
+        // ready instead of instant-fail (WEE-85).
+        const localMsg = await db.transaction("rw", [db.messages, db.rooms, db.pendingOps], async () => {
+          const local = await dbKit.messages.createLocal({
+            roomId, senderId: authStore.address ?? "", content: trimmed, type: MessageType.text, replyTo: replyToData,
+          });
+          await dbKit.syncEngine.enqueue("send_message", roomId,
+            { content: trimmed, replyToEventId: replyTo.id, ...(previewDismissed ? { noPreview: true } : {}) }, local.clientId);
+          return local;
         });
-        localClientId = localMsg.clientId;
-        chatStore.replyingTo = null;
+        closeReply();
 
-        // 2. Enqueue for background sync. Not-ready Matrix client (boot/re-init)
-        //    → SyncEngine queues the op until ready instead of instant-fail
-        //    (WEE-85). (no linkPreview — always async)
-        await dbKit.syncEngine.enqueue(
-          "send_message",
-          roomId,
-          { content: trimmed, replyToEventId: replyTo.id, ...(previewDismissed ? { noPreview: true } : {}) },
-          localMsg.clientId,
-        );
-
-        // 4. Async preview fetch — fire-and-forget, skip if user dismissed preview
+        // Async preview fetch — fire-and-forget, skip if user dismissed preview
         if (!previewDismissed) {
           const url = detectUrl(trimmed);
           if (url) {
@@ -889,17 +917,8 @@ export function useMessages() {
 
         return true;
       } catch (e) {
-        console.error("[sendReply] Dexie path failed:", {
-          roomId, clientId: localClientId, error: (e as Error).message, stack: (e as Error).stack,
-        });
-        if (localClientId) {
-          try {
-            const dbKit = getChatDb();
-            await dbKit.messages.markFailed(localClientId, describeSendError(e));
-          } catch { /* already logging above */ }
-          return true;
-        }
-        console.warn("[sendReply] Falling back to legacy path");
+        console.error("[sendReply] Could not persist outgoing reply:", e);
+        return false; // Transaction rolled back. The text and the reply stay in the input.
       }
     }
 
@@ -946,6 +965,10 @@ export function useMessages() {
         const encContent: Record<string, unknown> = { ...encrypted, "m.relates_to": msgContent["m.relates_to"] };
         serverEventId = await matrixService.sendEncryptedText(roomId, encContent);
       } else {
+        // Defense in depth, as in sendMessage.
+        if (roomCrypto?.requiresEncryption()) {
+          throw new Error(`${ENCRYPTION_REQUIRED_NO_KEYS} — sendReply legacy path`);
+        }
         serverEventId = await matrixService.sendEncryptedText(roomId, msgContent);
       }
 
@@ -991,13 +1014,15 @@ export function useMessages() {
        *  Date.now()) keeps decrypt correct for older messages. */
       sourceTimestamp: number;
     },
+    targetRoomId?: string,
+    limits: ForwardLimits = {},
   ): Promise<boolean> => {
-    const roomId = chatStore.activeRoomId;
-    if (!roomId) return false;
+    const roomId = targetRoomId ?? chatStore.activeRoomId;
+    if (!roomId || limits.signal?.aborted) return false;
 
     // Media branch — re-upload the original bytes through the per-type pipeline.
     if (source && source.type !== MessageType.text && source.fileInfo) {
-      return await forwardMediaMessage(content, forwardMeta, source);
+      return await forwardMediaMessage(forwardMeta, source, roomId, limits);
     }
 
     if (!content.trim()) return false;
@@ -1005,41 +1030,35 @@ export function useMessages() {
 
     // ── Dexie path: optimistic insert FIRST ──
     if (isChatDbReady()) {
-      let localClientId: string | undefined;
       try {
         const dbKit = getChatDb();
 
-        // 1. Optimistic insert — message appears instantly
-        const localMsg = await dbKit.messages.createLocal({
-          roomId,
-          senderId: authStore.address ?? "",
-          content: trimmed,
-          type: MessageType.text,
-          forwardedFrom: forwardMeta,
+        const { db } = dbKit;
+        await db.transaction("rw", [db.messages, db.rooms, db.pendingOps], async () => {
+          const localMsg = await dbKit.messages.createLocal({
+            roomId,
+            senderId: authStore.address ?? "",
+            content: trimmed,
+            type: MessageType.text,
+            forwardedFrom: forwardMeta,
+          });
+          // Not-ready Matrix client (boot/re-init) → SyncEngine queues the op
+          // until ready instead of instant-fail (WEE-85).
+          await dbKit.syncEngine.enqueue(
+            "send_message",
+            roomId,
+            { content: trimmed, ...(forwardMeta ? { forwardedFrom: forwardMeta } : {}) },
+            localMsg.clientId,
+          );
         });
-        localClientId = localMsg.clientId;
-
-        // 2. Enqueue for sync. Not-ready Matrix client (boot/re-init) →
-        //    SyncEngine queues the op until ready instead of instant-fail (WEE-85).
-        await dbKit.syncEngine.enqueue(
-          "send_message",
-          roomId,
-          { content: trimmed, ...(forwardMeta ? { forwardedFrom: forwardMeta } : {}) },
-          localMsg.clientId,
-        );
-
         return true;
       } catch (e) {
-        console.error("[sendForward] Dexie path failed:", {
-          roomId, clientId: localClientId, error: (e as Error).message, stack: (e as Error).stack,
+        // The transaction rolled back: no bubble is left behind. Sending it past
+        // the outbox would overtake what waits there.
+        console.error("[sendForward] Could not persist the forward:", {
+          roomId, error: (e as Error).message, stack: (e as Error).stack,
         });
-        if (localClientId) {
-          try {
-            await getChatDb().messages.markFailed(localClientId, describeSendError(e));
-          } catch { /* already logging above */ }
-          return true;
-        }
-        console.warn("[sendForward] Falling back to legacy path");
+        return false;
       }
     }
 
@@ -1074,14 +1093,13 @@ export function useMessages() {
     }
   };
 
-  /** Re-upload a media message into the active room as part of a forward.
+  /** Re-upload a media message into a room as part of a forward.
    *  Downloads the original blob (or reuses a local blob URL when the source
    *  was sent from this device and is still cached), wraps it in a File, and
    *  dispatches through the per-type send pipeline so the recipient gets a
    *  real m.image / m.file / m.audio event with the attachment — not a text
    *  body «Image» without payload (the pre-fix bug behind #311, #702). */
   const forwardMediaMessage = async (
-    caption: string,
     forwardMeta: { senderId: string; senderName?: string } | undefined,
     source: {
       type: MessageType;
@@ -1091,11 +1109,16 @@ export function useMessages() {
       sourceSenderId: string;
       sourceTimestamp: number;
     },
+    /** Required: downloading the source takes time, and the user may open
+     *  another chat before it is done. */
+    targetRoomId: string,
+    { signal, downloadMs = FORWARD_SOURCE_LIMIT_MS }: ForwardLimits,
   ): Promise<boolean> => {
+    const { fileInfo } = source;
     let blob: Blob | null;
     try {
-      blob = await getDecryptedBlobForMessage({
-        fileInfo: source.fileInfo,
+      blob = await withDeadline((stop) => getDecryptedBlobForMessage({
+        fileInfo,
         roomId: source.roomId,
         // Pass the *source* sender + timestamp so downloadAndDecrypt builds
         // the same event shape pcrypto used when the original was sent.
@@ -1103,46 +1126,40 @@ export function useMessages() {
         // sensitive key resolution.
         senderId: source.sourceSenderId,
         timestamp: source.sourceTimestamp,
-      });
+      }, stop), downloadMs, "Forward download", signal);
     } catch (e) {
-      console.error("[sendForward] Failed to fetch source blob:", e);
+      console.error(`[sendForward] Failed to fetch the source of ${source.sourceMessageId}:`, e);
       return false;
     }
     if (!blob) {
-      console.error("[sendForward] forwardMedia: source blob unavailable");
+      console.error(`[sendForward] No source blob for ${source.sourceMessageId}`);
       return false;
     }
 
-    const fileName = source.fileInfo.name || "forwarded";
-    const fileType = source.fileInfo.type || blob.type || "application/octet-stream";
+    const fileName = fileInfo.name || "forwarded";
+    const fileType = fileInfo.type || blob.type || "application/octet-stream";
     const file = new File([blob], fileName, { type: fileType });
-    const trimmedCaption = caption.trim();
+    const target = { forwardedFrom: forwardMeta, roomId: targetRoomId };
 
     switch (source.type) {
-      case MessageType.image:
+      case MessageType.image: {
+        // The caption belongs to the picture; a comment of the user is a message of its own.
+        const caption = fileInfo.caption?.trim();
         return await sendImage(file, {
-          caption: trimmedCaption || undefined,
-          forwardedFrom: forwardMeta,
+          ...target,
+          ...(caption ? { caption, captionAbove: fileInfo.captionAbove } : {}),
+          signal,
         });
+      }
       case MessageType.audio:
-        return await sendAudio(file, {
-          duration: source.fileInfo.duration,
-          waveform: source.fileInfo.waveform,
-          forwardedFrom: forwardMeta,
-        });
+        return await sendAudio(file, { ...target, duration: fileInfo.duration, waveform: fileInfo.waveform });
       case MessageType.videoCircle:
-        return await sendVideoCircle(file, {
-          duration: source.fileInfo.duration,
-          forwardedFrom: forwardMeta,
-        });
+        return await sendVideoCircle(file, { ...target, duration: fileInfo.duration });
       case MessageType.video:
       case MessageType.file:
-        return await sendFile(file, { forwardedFrom: forwardMeta });
+        return await sendFile(file, { ...target, signal });
       default:
-        console.warn(
-          "[sendForward] forwardMedia: unsupported source type, falling back to text:",
-          source.type,
-        );
+        console.warn("[sendForward] forwardMedia: unsupported source type:", source.type);
         return false;
     }
   };
@@ -1152,28 +1169,33 @@ export function useMessages() {
     const roomId = chatStore.activeRoomId;
     if (!roomId || !newContent.trim()) return;
 
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) return;
-
     const trimmed = newContent.trim();
 
-    // New path: Dexie local edit → SyncEngine sends to server
+    // New path: Dexie local edit → SyncEngine sends to server, as soon as it can
     if (isChatDbReady()) {
       try {
         const dbKit = getChatDb();
-        await dbKit.messages.editLocal(messageId, trimmed);
-        await dbKit.syncEngine.enqueue(
-          "edit_message",
-          roomId,
-          { eventId: messageId, newContent: trimmed },
-        );
+        const { db } = dbKit;
+        let eventId: string | null | undefined = messageId;
+        if (!isServerEventId(messageId)) {
+          if (await dbKit.eventWriter.editUnsentMessage(messageId, trimmed)) return;
+          // Confirmed while the user was typing, or deleted.
+          eventId = (await dbKit.messages.getByClientId(messageId))?.eventId;
+          if (!eventId) return;
+        }
+        await db.transaction("rw", [db.messages, db.rooms, db.pendingOps], async () => {
+          await dbKit.messages.editLocal(eventId, trimmed);
+          await dbKit.syncEngine.enqueue("edit_message", roomId, { eventId, newContent: trimmed });
+        });
         return;
       } catch (e) {
         console.warn("[use-messages] Dexie editMessage failed, falling back:", e);
       }
     }
 
+    const matrixService = getMatrixClientService();
     try {
+      if (!matrixService.isReady() || !isServerEventId(messageId)) throw new Error("Message is not on the server or client not ready");
       const roomCrypto = await getSendCrypto(roomId);
 
       if (roomCrypto?.canBeEncrypt()) {
@@ -1200,35 +1222,49 @@ export function useMessages() {
     }
   };
 
+  /** Hide a message here and, for everyone, queue its deletion on the server.
+   *  Queued first: if the app is killed in between, the echo hides it here too. */
+  const deleteByEventId = async (roomId: string, eventId: string, forEveryone: boolean): Promise<void> => {
+    const { eventWriter, syncEngine } = getChatDb();
+    if (forEveryone) await syncEngine.enqueue("delete_message", roomId, { eventId });
+    await eventWriter.writeRedaction({ redactedEventId: eventId, roomId });
+  };
+
+  /** Delete an own message that has no server ID yet. Returns true when that
+   *  settled it (removed from the outbox, or marked for deletion on arrival). */
+  const deleteUnsent = async (messageId: string, forEveryone: boolean): Promise<boolean> => {
+    if (isServerEventId(messageId) || !isChatDbReady()) return false;
+    const dbKit = getChatDb();
+    if (await dbKit.eventWriter.deleteUnsentMessage(messageId, forEveryone)) {
+      await dbKit.syncEngine.cancelMediaUpload(messageId);
+      return true;
+    }
+    // Confirmed between the tap and now: delete it by its server ID.
+    const msg = await dbKit.messages.getByClientId(messageId);
+    if (!msg?.eventId) return false;
+    await deleteByEventId(msg.roomId, msg.eventId, forEveryone);
+    return true;
+  };
+
   /** Delete a message */
   const deleteMessage = async (messageId: string, forEveryone: boolean) => {
     const roomId = chatStore.activeRoomId;
     if (!roomId) return;
 
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) return;
+    // Not on the server yet: take it out of the outbox. Works without a
+    // connection, which is exactly when a user wants to recall it.
+    if (await deleteUnsent(messageId, forEveryone)) return;
 
     // Dexie path: writeRedaction soft-deletes + cascades to reply refs + updates
     // the room preview so the sidebar doesn't keep stale text. When forEveryone,
-    // additionally queue a redact op so peers see it gone.
+    // the queued redact makes peers see it gone, as soon as there is a connection.
     if (isChatDbReady()) {
       try {
-        const dbKit = getChatDb();
-        await dbKit.eventWriter.writeRedaction({
-          redactedEventId: messageId,
-          roomId,
-        });
         // Only redact on the server when the message actually has a server
         // identity. A pending message is identified by its clientId, which the
         // server has never seen — queuing a redact for it silently fails
         // (WEE-66 / #773). Such messages are deleted locally only.
-        if (forEveryone && isServerEventId(messageId)) {
-          await dbKit.syncEngine.enqueue(
-            "delete_message",
-            roomId,
-            { eventId: messageId },
-          );
-        }
+        await deleteByEventId(roomId, messageId, forEveryone && isServerEventId(messageId));
         return;
       } catch (e) {
         console.warn("[use-messages] Dexie deleteMessage failed, falling back:", e);
@@ -1237,7 +1273,7 @@ export function useMessages() {
 
     try {
       if (forEveryone) {
-        await matrixService.redactEvent(roomId, messageId, "deleted");
+        await getMatrixClientService().redactEvent(roomId, messageId, "deleted");
       }
       chatStore.removeMessage(roomId, messageId);
     } catch (e) {
@@ -1246,10 +1282,10 @@ export function useMessages() {
     }
   };
 
-  /** Forward multiple messages to a target room in one batch. Additive
-   *  counterpart to singular sendForward — keeps the legacy flow intact.
-   *  Messages are replayed in source-timestamp order, each as its own
-   *  `m.room.message` event with a `forwarded_from` attribution field. */
+  /** Forward several messages to one room, each as its own event, in the order
+   *  they were written. Strictly one after another: the outbox sends in the order
+   *  of enqueueing, and a parallel map scrambled the recipient's order (WEE-98).
+   *  A message that fails does not stop the others. */
   const forwardMessages = async (
     sourceMessageIds: string[],
     targetRoomId: string,
@@ -1262,66 +1298,31 @@ export function useMessages() {
        * `chatStore.messages[source]` is often empty — looking up by id alone
        * silently forwarded nothing.
        */
-      sources?: Array<Pick<Message, "id" | "content" | "senderId" | "timestamp" | "type" | "fileInfo" | "roomId">>;
+      sources?: ForwardSource[];
+      /** Stops before the next message. */
+      signal?: AbortSignal;
+      /** Called for each message as soon as it is in the outbox. */
+      onQueued?: (messageId: string) => void;
     },
   ): Promise<{ succeeded: number; failed: number }> => {
     if (sourceMessageIds.length === 0) return { succeeded: 0, failed: 0 };
     const withSenderInfo = opts?.withSenderInfo ?? true;
 
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) {
-      return { succeeded: 0, failed: sourceMessageIds.length };
-    }
-
-    // Collect source messages across all rooms (selection may span rooms in theory,
-    // though the current UI path feeds us only the active room's selection).
-    // We need type + fileInfo + roomId so media forwards can re-upload through
-    // the per-type pipeline instead of collapsing into a text body «Image»
-    // without attachment (the pre-fix bug behind #311, #702).
-    const idSet = new Set(sourceMessageIds);
-    const collected: Array<{
-      id: string;
-      content: string;
-      senderId: string;
-      timestamp: number;
-      type: MessageType;
-      fileInfo?: FileInfo;
-      roomId: string;
-    }> = [];
-    // Prefer the explicit multi-select snapshot (and the in-flight
-    // forwardingMessages draft) over live room lists. ForwardPicker switches
-    // activeRoom to the target BEFORE Send, so activeMessages no longer holds
-    // the source selection; Dexie also keeps most rooms out of
-    // chatStore.messages until they are opened.
-    const seen = new Set<string>();
-    const pools: Array<Iterable<{
-      id: string;
-      content: string;
-      senderId: string;
-      timestamp: number;
-      type: MessageType;
-      fileInfo?: FileInfo;
-      roomId: string;
-    }>> = [
+    // Prefer the explicit multi-select snapshot over live room lists:
+    // ForwardPicker switches activeRoom to the target BEFORE Send, so
+    // activeMessages no longer holds the source selection; Dexie also keeps most
+    // rooms out of chatStore.messages until they are opened.
+    const missing = new Set(sourceMessageIds);
+    const collected: ForwardSource[] = [];
+    const pools: Iterable<ForwardSource>[] = [
       opts?.sources ?? [],
       chatStore.forwardingMessages ?? [],
       chatStore.activeMessages ?? [],
       ...Object.values(chatStore.messages),
     ];
-    for (const roomMessages of pools) {
-      for (const m of roomMessages) {
-        if (idSet.has(m.id) && !seen.has(m.id)) {
-          seen.add(m.id);
-          collected.push({
-            id: m.id,
-            content: m.content,
-            senderId: m.senderId,
-            timestamp: m.timestamp,
-            type: m.type,
-            fileInfo: m.fileInfo,
-            roomId: m.roomId,
-          });
-        }
+    for (const pool of pools) {
+      for (const m of pool) {
+        if (missing.delete(m.id)) collected.push(m);
       }
     }
     if (collected.length === 0) {
@@ -1331,116 +1332,35 @@ export function useMessages() {
       );
       return { succeeded: 0, failed: sourceMessageIds.length };
     }
-    // Ship in original chronological order so recipients see the conversation flow.
     collected.sort((a, b) => a.timestamp - b.timestamp);
 
-    // Sends ONE forwarded message; throws on failure. Invoked strictly
-    // sequentially below — SyncEngine is FIFO, so enqueue order is send order,
-    // and a parallel map would race the enqueues and scramble the recipient's
-    // order (WEE-98).
-    const sendOne = async (src: (typeof collected)[number]): Promise<void> => {
-      const senderName = chatStore.getDisplayName(src.senderId);
-      const fwdMeta = withSenderInfo ? { senderId: src.senderId, senderName } : undefined;
-
-      // Media branch — reuse the singular forwardMediaMessage path. It
-      // re-uploads the original blob via sendImage/sendFile/sendAudio so
-      // the recipient receives a real attachment, not a text body.
-      if (src.type !== MessageType.text && src.fileInfo) {
-        // forwardMediaMessage dispatches through sendImage/sendFile, which
-        // read chatStore.activeRoomId. The current UI guarantees
-        // targetRoomId === activeRoomId (ForwardPicker switches the active
-        // room before invoking forwardMessages). Surface that invariant
-        // here so a future caller that forwards into a non-active room
-        // gets a clear error instead of silently posting into the wrong
-        // chat.
-        if (targetRoomId !== chatStore.activeRoomId) {
-          throw new Error(
-            "Bulk media forward requires targetRoomId === activeRoomId " +
-              "(sendImage/sendFile read activeRoomId). Switch the active " +
-              "room before calling forwardMessages, or thread a room " +
-              "override through the per-type send functions.",
-          );
-        }
-        const ok = await forwardMediaMessage(src.content, fwdMeta, {
+    let succeeded = 0;
+    const sourceLimit = createSourceLimit();
+    for (const src of collected) {
+      if (opts?.signal?.aborted) break;
+      // As for a single forward: a message that was itself forwarded keeps its author.
+      const authorId = src.forwardedFrom?.senderId ?? src.senderId;
+      const author = withSenderInfo
+        ? { senderId: authorId, senderName: src.forwardedFrom?.senderName ?? chatStore.getDisplayName(authorId) }
+        : undefined;
+      try {
+        const isQueued = await sendForward(src.content, author, src.fileInfo && {
           type: src.type,
           fileInfo: src.fileInfo,
           sourceMessageId: src.id,
           roomId: src.roomId,
           sourceSenderId: src.senderId,
           sourceTimestamp: src.timestamp,
-        });
-        if (!ok) throw new Error(`forwardMedia failed for ${src.id}`);
-        return;
-      }
-
-      if (isChatDbReady()) {
-        try {
-          const dbKit = getChatDb();
-          const localMsg = await dbKit.messages.createLocal({
-            roomId: targetRoomId,
-            senderId: authStore.address ?? "",
-            content: src.content,
-            type: MessageType.text,
-            forwardedFrom: fwdMeta,
-          });
-          await dbKit.syncEngine.enqueue(
-            "send_message",
-            targetRoomId,
-            fwdMeta
-              ? { content: src.content, forwardedFrom: fwdMeta }
-              : { content: src.content },
-            localMsg.clientId,
-          );
-          return;
-        } catch (e) {
-          console.warn("[use-messages] Dexie bulk forward failed, falling back:", e);
-        }
-      }
-
-      // Legacy fallback — direct encrypted/plaintext send to target room.
-      const roomCrypto = await getSendCrypto(targetRoomId);
-      if (roomCrypto?.canBeEncrypt()) {
-        const encrypted = await roomCrypto.encryptEvent(src.content);
-        if (withSenderInfo) {
-          (encrypted as Record<string, unknown>).forwarded_from = {
-            sender_id: src.senderId,
-            sender_name: senderName,
-          };
-        }
-        await matrixService.sendEncryptedText(targetRoomId, encrypted);
-      } else {
-        // Defense in depth: bulk forward multiplies the leak across N
-        // target rooms — the per-item try/catch in the sequential loop
-        // keeps going so one locked room does not block the others.
-        if (roomCrypto?.requiresEncryption()) {
-          throw new Error(`${ENCRYPTION_REQUIRED_NO_KEYS} — bulk forward to ${targetRoomId}`);
-        }
-        const payload: Record<string, unknown> = {
-          body: src.content,
-          msgtype: "m.text",
-        };
-        if (withSenderInfo) {
-          payload.forwarded_from = { sender_id: src.senderId, sender_name: senderName };
-        }
-        await matrixService.sendEncryptedText(targetRoomId, payload);
-      }
-    };
-
-    // Strictly sequential — one failure logs and moves on (same continue-on-error
-    // semantics the previous Promise.allSettled gave), but order is preserved.
-    // Per-item timeout: a hung send would otherwise block every later message.
-    let succeeded = 0;
-    let failed = 0;
-    for (const src of collected) {
-      try {
-        await withTimeout(sendOne(src), FORWARD_ITEM_TIMEOUT_MS, `bulk forward ${src.id}`);
+        }, targetRoomId, { signal: opts?.signal, downloadMs: sourceLimit.remainingMs() });
+        if (!isQueued) throw new Error("not queued");
+        if (src.fileInfo) sourceLimit.renew();
         succeeded++;
+        opts?.onQueued?.(src.id);
       } catch (e) {
-        failed++;
         console.error("[use-messages] bulk forward failed for", src.id, e);
       }
     }
-    return { succeeded, failed };
+    return { succeeded, failed: collected.length - succeeded };
   };
 
   /** Delete multiple messages in one batch. Continues on individual failures —
@@ -1457,36 +1377,24 @@ export function useMessages() {
     if (!roomId) return { succeeded: 0, failed: messageIds.length };
 
     const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) {
-      return { succeeded: 0, failed: messageIds.length };
-    }
 
     const results = await Promise.allSettled(
       messageIds.map(async (id) => {
+        if (await deleteUnsent(id, forEveryone)) return;
         // Dexie path: writeRedaction soft-deletes + updates room preview.
         // forEveryone adds a redact op so peers see the delete too.
         if (isChatDbReady()) {
           try {
-            const dbKit = getChatDb();
-            await dbKit.eventWriter.writeRedaction({
-              redactedEventId: id,
-              roomId,
-            });
             // Pending messages (clientId, no server identity) delete locally
             // only — a server redact for a clientId silently fails (WEE-66).
-            if (forEveryone && isServerEventId(id)) {
-              await dbKit.syncEngine.enqueue(
-                "delete_message",
-                roomId,
-                { eventId: id },
-              );
-            }
+            await deleteByEventId(roomId, id, forEveryone && isServerEventId(id));
             return;
           } catch (e) {
             console.warn("[use-messages] Dexie bulk delete failed, falling back:", e);
           }
         }
         // Legacy fallback
+        if (!matrixService.isReady()) throw new Error("Matrix client not ready");
         if (forEveryone) {
           await matrixService.redactEvent(roomId, id, "deleted");
         }
@@ -1499,16 +1407,8 @@ export function useMessages() {
     return { succeeded, failed };
   };
 
-  /** Announce a PKOIN transfer in the active chat the way Bastyon does: a plain
-   *  message with the `bastyon://i?stx=<txid>` link (plus the sender's note).
-   *  The receiving side renders it from the chain, see buildTransferMessageBody. */
-  const sendTransferMessage = async (txId: string, message?: string): Promise<boolean> =>
-    sendMessage(buildTransferMessageBody(txId, message), true);
-
   /** Send a poll (MSC3381 org.matrix.msc3381.poll.start) */
-  const sendPoll = async (question: string, options: string[]) => {
-    const chatStore = useChatStore();
-    const roomId = chatStore.activeRoomId;
+  const sendPoll = async (question: string, options: string[], roomId = chatStore.activeRoomId) => {
     if (!roomId) return;
     const matrixService = getMatrixClientService();
 
@@ -1636,398 +1536,56 @@ export function useMessages() {
     }
   };
 
-  /** Send a GIF message (fetches GIF from URL, uploads to Matrix as image) */
-  const sendGif = async (gifUrl: string, info?: { w?: number; h?: number; title?: string }) => {
+  /** Send a picture that another host holds: a sticker, a GIF. It is fetched
+   *  here and then goes through the outbox like a photo. */
+  const sendRemoteImage = async (
+    url: string,
+    file: { name: string; type: string },
+    options: { body?: string; dimensions?: { w: number; h: number } } = {},
+  ): Promise<boolean> => {
     const roomId = chatStore.activeRoomId;
-    if (!roomId || !gifUrl) return;
-
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) return;
-
-    const w = info?.w ?? 300;
-    const h = info?.h ?? 300;
-
-    // Fetch the GIF as blob (before Dexie insert — we need the file)
-    const response = await fetch(gifUrl);
-    if (!response.ok) {
-      console.error("Failed to fetch GIF:", response.status);
-      return;
-    }
-    const blob = await response.blob();
-    const file = new File([blob], "animation.gif", { type: "image/gif" });
-    const localBlobUrl = URL.createObjectURL(file);
-
-    // Dexie-first path
-    if (isChatDbReady()) {
-      try {
-        const dbKit = getChatDb();
-        const localMsg = await dbKit.messages.createLocal({
-          roomId,
-          senderId: authStore.address ?? "",
-          content: info?.title || "GIF",
-          type: MessageType.image,
-          fileInfo: {
-            name: file.name,
-            type: file.type,
-            size: file.size,
-            url: localBlobUrl,
-            w,
-            h,
-          },
-          localBlobUrl,
-          uploadProgress: 0,
-        });
-
-        // Async upload pipeline (with per-phase timeouts)
-        (async () => {
-          try {
-            const gifMime = resolveMime(file);
-            const roomCrypto = await getSendCrypto(roomId);
-
-            let fileToUpload: Blob = file;
-            let secrets: Record<string, unknown> | undefined;
-
-            if (roomCrypto?.canBeEncrypt()) {
-              const encrypted = await withTimeout(
-                roomCrypto.encryptFile(file),
-                ENCRYPT_TIMEOUT_MS,
-                "GIF encrypt",
-              );
-              secrets = encrypted.secrets;
-              fileToUpload = encrypted.file;
-            }
-
-            const onProgress = makeThrottledProgress((percent) => {
-              dbKit.messages.updateUploadProgress(localMsg.clientId, percent);
-            });
-            const gifUpload = new AbortController();
-            const url = await withTimeout(
-              matrixService.uploadContent(fileToUpload, onProgress, gifUpload.signal),
-              UPLOAD_TIMEOUT_MS,
-              "GIF upload",
-            ).catch((e: unknown) => {
-              // The timeout does not stop the upload: abort it, or it keeps
-              // sending and writing progress after the message failed.
-              gifUpload.abort();
-              throw e;
-            });
-
-            const content: Record<string, unknown> = {
-              body: info?.title || "GIF",
-              msgtype: "m.image",
-              url,
-              info: {
-                w,
-                h,
-                mimetype: gifMime,
-                size: file.size,
-                ...(secrets ? { secrets } : {}),
-              },
-            };
-
-            const serverEventId = await withTimeout(
-              matrixService.sendEncryptedText(roomId, content, localMsg.clientId),
-              SEND_EVENT_TIMEOUT_MS,
-              "GIF send event",
-            );
-
-            const serverFileInfo: FileInfo = {
-              name: file.name,
-              type: gifMime,
-              size: file.size,
-              url,
-              w,
-              h,
-              ...(secrets ? { secrets: secrets as FileInfo["secrets"] } : {}),
-            };
-            await dbKit.messages.confirmMediaSent(localMsg.clientId, serverEventId, serverFileInfo, roomId);
-
-            invalidateDownloadCache(localMsg.clientId);
-            setTimeout(() => URL.revokeObjectURL(localBlobUrl), 5000);
-          } catch (e) {
-            console.error("Failed to send GIF (Dexie path):", e);
-            const current = await dbKit.messages.getByClientId(localMsg.clientId);
-            if (current && current.status !== "synced") {
-              await dbKit.db.messages.where("clientId").equals(localMsg.clientId).modify({
-                status: "failed" as import("@/shared/lib/local-db/schema").LocalMessageStatus,
-                uploadProgress: undefined,
-                sendError: describeSendError(e),
-              });
-            }
-          }
-        })();
-
-        return;
-      } catch (e) {
-        console.warn("[use-messages] Dexie sendGif failed, falling back to legacy:", e);
-      }
-    }
-
-    // Legacy path
-    sendGifLegacy(file, roomId, localBlobUrl, w, h, info, matrixService);
-  };
-
-  /** Legacy sendGif — fallback when Dexie is not ready */
-  const sendGifLegacy = async (
-    file: File,
-    roomId: string,
-    localBlobUrl: string,
-    w: number,
-    h: number,
-    info: { w?: number; h?: number; title?: string } | undefined,
-    matrixService: ReturnType<typeof getMatrixClientService>,
-  ) => {
-    const tempId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-    const message: Message = {
-      id: tempId,
-      roomId,
-      senderId: authStore.address ?? "",
-      content: info?.title || "GIF",
-      timestamp: Date.now(),
-      status: MessageStatus.sending,
-      type: MessageType.image,
-      fileInfo: {
-        name: file.name,
-        type: file.type,
-        size: file.size,
-        url: localBlobUrl,
-        w,
-        h,
-      },
-    };
-    chatStore.addMessage(roomId, message);
-
+    if (!roomId || !url) return false;
+    let image: File;
     try {
-      const roomCrypto = await getSendCrypto(roomId);
-
-      let fileToUpload: Blob = file;
-      let secrets: Record<string, unknown> | undefined;
-
-      if (roomCrypto?.canBeEncrypt()) {
-        const encrypted = await roomCrypto.encryptFile(file);
-        secrets = encrypted.secrets;
-        fileToUpload = encrypted.file;
-      }
-
-      const url = await matrixService.uploadContent(fileToUpload);
-
-      const content: Record<string, unknown> = {
-        body: info?.title || "GIF",
-        msgtype: "m.image",
-        url,
-        info: {
-          w,
-          h,
-          mimetype: file.type,
-          size: file.size,
-          ...(secrets ? { secrets } : {}),
-        },
-      };
-
-      const serverEventId = await matrixService.sendEncryptedText(roomId, content);
-      if (serverEventId) {
-        chatStore.updateMessageIdAndStatus(roomId, tempId, serverEventId, MessageStatus.sent);
-      } else {
-        chatStore.updateMessageStatus(roomId, tempId, MessageStatus.sent);
-      }
-    } catch (e) {
-      console.error("Failed to send GIF:", e);
-      chatStore.updateMessageStatus(roomId, tempId, MessageStatus.failed);
+      image = await withTimeout(fetch(url).then(async (response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return new File([await response.blob()], file.name, { type: file.type });
+      }), REMOTE_IMAGE_TIMEOUT_MS, "Picture download");
+    } catch (cause) {
+      console.error("[sendRemoteImage] Could not fetch the picture:", cause);
+      reportSendError(new SendError("uploadFailed", "Could not fetch the picture", { fileName: file.name, kind: "image", cause }));
+      return false;
     }
+    return sendImage(image, { ...options, roomId });
   };
 
-  /** Retry the persisted send. Only legacy uploads depend on a live blob URL. */
+  /** Send a GIF from the picker (an m.image event). */
+  const sendGif = (gifUrl: string, info?: { w?: number; h?: number; title?: string }): Promise<boolean> =>
+    sendRemoteImage(gifUrl, { name: "animation.gif", type: "image/gif" }, {
+      body: info?.title || "GIF",
+      dimensions: { w: info?.w ?? 300, h: info?.h ?? 300 },
+    });
+
+  /** Retry the persisted send: the original attachment, voice metadata and
+   *  transaction ID. The server may have the event already, only its answer
+   *  was lost. */
   const retryMediaUpload = async (message: Message) => {
     if (message.status !== MessageStatus.failed || !message.fileInfo) return;
     // nginx 413 / M_TOO_LARGE — retrying the same bytes cannot succeed.
     if (isFileTooLargeError(message.sendError)) return;
 
-    const roomId = message.roomId;
-    if (!isChatDbReady()) return;
-
-    const dbKit = getChatDb();
-
-    // Find the local message by clientId (_key is the stable clientId)
-    const mKey = (message as Message & { _key?: string })._key;
-    if (!mKey) return;
-
-    const localMsg = await dbKit.messages.getByClientId(mKey);
+    // `_key` is the stable clientId.
+    if (!message._key || !isChatDbReady()) return;
+    const { db, messages, syncEngine } = getChatDb();
+    const localMsg = await messages.getByClientId(message._key);
     if (!localMsg || localMsg.eventId || localMsg.status !== "failed") return;
 
-    // Keep the original attachment, voice metadata and txnId. The SDK may
-    // already have uploaded the bytes before losing the response to the PUT.
-    const queued = await dbKit.db.pendingOps.where("clientId").equals(mKey)
-      .filter(op => op.type === "send_file" && op.roomId === roomId).first();
-    if (queued) {
-      if (queued.status === "failed") await dbKit.syncEngine.retryOperation(queued.id!);
-      return;
-    }
-
-    const matrixService = getMatrixClientService();
-    if (!matrixService.isReady()) return;
-
-    // Try to recover the blob from the still-alive blob URL
-    const blobUrl = localMsg.localBlobUrl || localMsg.fileInfo?.url;
-    if (!blobUrl) return;
-
-    let file: File;
-    try {
-      const resp = await fetch(blobUrl);
-      if (!resp.ok) throw new Error("Blob URL expired");
-      const blob = await resp.blob();
-      file = new File([blob], localMsg.fileInfo?.name || "file", {
-        type: localMsg.fileInfo?.type || "application/octet-stream",
-      });
-    } catch {
-      console.error("[retry] Blob URL no longer valid — user must re-send the file");
-      return;
-    }
-
-    // Reset status to pending with progress
-    await dbKit.db.messages.update(localMsg.localId!, {
-      status: "pending" as import("@/shared/lib/local-db/schema").LocalMessageStatus,
-      uploadProgress: 0,
-    });
-    // WEE-64: mirror the reset onto the chat-list preview (still-last guard
-    // inside the repository) so the sidebar shows "отправляется" during retry.
-    await dbKit.rooms.syncLastMessageLocalStatus(roomId, localMsg.timestamp, "pending");
-
-    // Re-run upload pipeline (with abort support)
-    const controller = registerUploadAbort(localMsg.clientId);
-    const { signal } = controller;
-
-    try {
-      const checkAbort = () => {
-        if (signal.aborted) throw new DOMException("Upload cancelled", "AbortError");
-      };
-
-      // Phase 1: Encrypt
-      checkAbort();
-      await dbKit.db.messages.where("clientId").equals(localMsg.clientId)
-        .modify({ uploadPhase: "encrypting" });
-
-      const roomCrypto = await getSendCrypto(roomId);
-      let fileToUpload: Blob = file;
-      let secrets: Record<string, unknown> | undefined;
-
-      if (roomCrypto?.canBeEncrypt()) {
-        const encrypted = await withTimeout(
-          roomCrypto.encryptFile(file),
-          ENCRYPT_TIMEOUT_MS,
-          "Media retry encrypt",
-        );
-        secrets = encrypted.secrets;
-        fileToUpload = encrypted.file;
-      }
-
-      // Phase 2: Upload
-      checkAbort();
-      await dbKit.db.messages.where("clientId").equals(localMsg.clientId)
-        .modify({ uploadPhase: "uploading" });
-
-      const onProgress = makeThrottledProgress((percent) => {
-        dbKit.messages.updateUploadProgress(localMsg.clientId, percent);
-      });
-      const url = await withTimeout(
-        matrixService.uploadContent(fileToUpload, onProgress, signal),
-        UPLOAD_TIMEOUT_MS,
-        "Media retry upload",
-      );
-
-      // Phase 3: Send event
-      checkAbort();
-      await dbKit.db.messages.where("clientId").equals(localMsg.clientId)
-        .modify({ uploadPhase: "sending_event", uploadProgress: 100 });
-
-      // Build event content based on message type
-      const fi = localMsg.fileInfo!;
-      let content: Record<string, unknown>;
-
-      if (localMsg.type === "image") {
-        content = {
-          body: fi.caption || "Image",
-          msgtype: "m.image",
-          url,
-          info: {
-            w: fi.w, h: fi.h, mimetype: fi.type, size: fi.size,
-            ...(secrets ? { secrets } : {}),
-            ...(fi.caption ? { caption: fi.caption } : {}),
-            ...(fi.captionAbove != null ? { captionAbove: fi.captionAbove } : {}),
-          },
-        };
-      } else if (localMsg.type === "audio") {
-        const intWaveform = fi.waveform?.map((v: number) => Math.round(v * 1024));
-        content = {
-          body: "Audio",
-          msgtype: "m.audio",
-          url,
-          info: {
-            mimetype: fi.type, size: Math.round(fi.size),
-            duration: typeof fi.duration === "number" && Number.isFinite(fi.duration) && fi.duration > 0
-              ? Math.round(fi.duration * 1000)
-              : undefined,
-            waveform: intWaveform,
-            ...(secrets ? { secrets } : {}),
-          },
-        };
-      } else if (localMsg.type === "videoCircle") {
-        content = {
-          body: "Video message",
-          msgtype: "m.video",
-          url,
-          info: {
-            mimetype: fi.type, size: Math.round(fi.size), w: 480, h: 480,
-            duration: fi.duration ? Math.round(fi.duration * 1000) : undefined,
-            videoNote: true,
-            [MSC3245_VIDEO_NOTE_KEY]: true,
-            ...(secrets ? { secrets } : {}),
-          },
-        };
-      } else {
-        // Generic file (m.file)
-        const fileBody: Record<string, unknown> = {
-          name: fi.name, type: fi.type, size: fi.size, url,
-        };
-        if (secrets) fileBody.secrets = secrets;
-        content = { body: JSON.stringify(fileBody), msgtype: "m.file" };
-      }
-
-      const serverEventId = await withTimeout(
-        matrixService.sendEncryptedText(roomId, content, localMsg.clientId),
-        SEND_EVENT_TIMEOUT_MS,
-        "Media retry send event",
-      );
-      await dbKit.messages.confirmMediaSent(localMsg.clientId, serverEventId, {
-        ...fi,
-        url,
-        secrets: secrets as FileInfo["secrets"],
-      }, roomId);
-
-      invalidateDownloadCache(localMsg.clientId);
-      const blobToRevoke = localMsg.localBlobUrl;
-      if (blobToRevoke) setTimeout(() => URL.revokeObjectURL(blobToRevoke), 5000);
-    } catch (e) {
-      if (signal.aborted) {
-        const blobUrl = localMsg.localBlobUrl || localMsg.fileInfo?.url;
-        await handleUploadCancelled(dbKit, localMsg.clientId, blobUrl);
-      } else {
-        console.error("[retry] Upload failed again:", e);
-        const current = await dbKit.messages.getByClientId(localMsg.clientId);
-        if (current && current.status !== "synced") {
-          await dbKit.db.messages.where("clientId").equals(localMsg.clientId).modify({
-            status: "failed" as LocalMessageStatus,
-            uploadProgress: undefined,
-            uploadPhase: undefined,
-            sendError: describeSendError(e),
-          });
-          // WEE-64: the media retry pipeline bypasses SyncEngine, so mirror the
-          // failed badge onto the chat-list preview (still-last guard in the repo).
-          await dbKit.rooms.syncLastMessageLocalStatus(roomId, localMsg.timestamp, "failed");
-        }
-      }
-    } finally {
-      unregisterUploadAbort(localMsg.clientId);
-    }
+    const queued = await db.pendingOps.where("clientId").equals(message._key)
+      .filter(op => op.type === "send_file" && op.roomId === message.roomId).first();
+    if (queued?.status === "failed") await syncEngine.retryOperation(queued.id!);
+    // A GIF that failed in an older build: it was never in the outbox, and its
+    // bytes were gone with the next start of the app.
+    else if (!queued) useToast().toast(tRaw("errors.send.attachmentMissing"), "error");
   };
 
   /** Retry by stable local identity. The queue checks the current DB state atomically. */
@@ -2064,10 +1622,6 @@ export function useMessages() {
     // Can only cancel pending or failed uploads
     if (localMsg.status !== "pending" && localMsg.status !== "failed") return;
 
-    // Two abort paths coexist while sendVideoCircle / sendGif still use
-    // the in-component IIFE + upload-abort-registry. sendFile/Image/Audio
-    // route through SyncEngine — abort signal lives there.
-    abortUpload(mKey);
     await dbKit.syncEngine.cancelMediaUpload(mKey);
 
     // Race guard: if Phase 3 (sendEncryptedText) resolved between the
@@ -2101,9 +1655,9 @@ export function useMessages() {
     sendImage,
     sendMessage,
     sendPoll,
+    sendRemoteImage,
     sendReply,
     sendVideoCircle,
-    sendTransferMessage,
     setTyping,
     toggleReaction,
     votePoll,

@@ -77,4 +77,6 @@
     <string name="updater_download_error">Download error: %s</string>
     <string name="call_microphone">Microphone</string>
     <string name="call_microphone_control_failed">Could not confirm microphone state</string>
+    <string name="channel_first_sync">Loading chats</string>
+    <string name="first_sync_notification_title">Loading your chats…</string>
 </resources>

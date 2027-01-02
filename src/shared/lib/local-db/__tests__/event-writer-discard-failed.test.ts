@@ -8,10 +8,11 @@ import { UserRepository } from "../user-repository";
 import { EventWriter } from "../event-writer";
 import { MessageType } from "@/entities/chat/model/types";
 
-// «Отменить» on a failed bubble: the message never reached the server, so it
-// leaves the timeline and the queue, and the chat-list preview rolls back.
+// «Отменить» on a failed bubble: the message leaves the timeline and the queue,
+// and the chat-list preview rolls back.
 
 let db: ChatDatabase;
+let msgRepo: MessageRepository;
 let eventWriter: EventWriter;
 
 const ROOM_ID = "!room:server";
@@ -70,7 +71,7 @@ const failed = () => makeMsg({ eventId: null, clientId: "cli_failed", content: "
 beforeEach(async () => {
   db = new ChatDatabase(`test-discard-failed-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   await db.open();
-  const msgRepo = new MessageRepository(db);
+  msgRepo = new MessageRepository(db);
   eventWriter = new EventWriter(db, msgRepo, new RoomRepository(db), new UserRepository(db));
 });
 
@@ -95,7 +96,7 @@ describe("EventWriter.discardFailedMessage", () => {
 
     expect(await eventWriter.discardFailedMessage("cli_failed")).toBe(true);
 
-    expect(await db.messages.where("clientId").equals("cli_failed").count()).toBe(0);
+    expect((await msgRepo.getMessages(ROOM_ID)).map((msg) => msg.content)).toEqual(["earlier"]);
     expect((await db.pendingOps.toArray()).map((op) => op.clientId)).toEqual(["cli_other"]);
     const room = await db.rooms.get(ROOM_ID);
     expect(room?.lastMessagePreview).toBe("earlier");
@@ -108,6 +109,7 @@ describe("EventWriter.discardFailedMessage", () => {
     await db.messages.bulkAdd([
       makeMsg({ eventId: "$prev", content: "earlier", timestamp: 1000 }),
       makeMsg({ eventId: "$gone", content: "gone", timestamp: 1200, softDeleted: true }),
+      makeMsg({ eventId: "$redacted", content: "", timestamp: 1300, deleted: true }),
       makeMsg({ eventId: null, clientId: "cli_upload", type: MessageType.image, timestamp: 1500, status: "cancelled" }),
       failed(),
     ]);

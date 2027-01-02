@@ -21,6 +21,7 @@ import { MessageType } from "./types";
 import { useAuthStore } from "@/entities/auth/model/stores";
 import { hexEncode } from "@/shared/lib/matrix/functions";
 import { withSendId } from "@/shared/lib/matrix/event-sender";
+import { afterOpenChat } from "@/shared/lib/open-chat-first";
 
 const ROOM = "!a:s";
 type Raw = Record<string, unknown>;
@@ -32,15 +33,21 @@ const reaction = (id: string, target: string, ts: number): Raw => ({
   type: "m.reaction", content: { "m.relates_to": { rel_type: "m.annotation", event_id: target, key: "👍" } }, event_id: id, sender: "@peer:s", origin_server_ts: ts,
 });
 
+/** False: the SDK has not read its copy of the account yet. */
+let isInSdk = true;
+/** "SYNCING": the server has answered since the start. */
+let sdkState = "SYNCING";
 let liveEvents: Raw[] = [];
 let liveBackToken: string | null = null;
-let pages: Record<string, { chunk: Raw[]; end: string | null }> = {};
-const fetchMessagesPage = vi.fn(async (_room: string, from: string, _limit: number) => {
-  const page = pages[from];
+let pages: Record<string, { chunk: Raw[]; end: string | null; after?: Promise<void> }> = {};
+const fetchMessagesPage = vi.fn(async (_room: string, from: string | null, _limit: number) => {
+  const page = pages[from ?? "newest"];
   if (!page) throw new Error(`no page ${from}`);
+  await page.after;
   return { chunk: page.chunk.map((e) => ({ ...e })), end: page.end };
 });
 const fetchTokenBefore = vi.fn(async (_room: string, _eventId: string): Promise<string | null> => "ctx0");
+const scrollback = vi.fn(async () => {});
 
 const matrixRoom = () => ({
   roomId: ROOM,
@@ -56,15 +63,16 @@ const matrixRoom = () => ({
 
 vi.mock("@/entities/matrix", () => ({
   getMatrixClientService: vi.fn(() => ({
-    getRoom: vi.fn(() => matrixRoom()),
+    getRoom: vi.fn(() => (isInSdk ? matrixRoom() : null)),
     getRooms: vi.fn(() => [matrixRoom()]),
     isReady: vi.fn(() => true),
+    getSyncState: vi.fn(() => sdkState),
     getUserId: vi.fn(() => "@me:s"),
     getRoomAccountData: vi.fn(() => null),
     getIgnoredMatrixUserIds: vi.fn(() => [] as string[]),
     matrixId: vi.fn((id: string) => id),
     isMe: vi.fn((id: string) => id === "@me:s"),
-    scrollback: vi.fn(async () => {}),
+    scrollback,
     fetchMessagesPage,
     fetchTokenBefore,
   })),
@@ -100,6 +108,14 @@ const roomRow = (extra: Partial<LocalRoom> = {}): LocalRoom => ({
 const storedIds = async () => (await db.messages.where("roomId").equals(ROOM).toArray()).map((m) => m.eventId).sort();
 const room = () => db.rooms.get(ROOM);
 
+/** The store reads the rooms into memory once; later changes arrive with a delay. */
+const reloadRooms = async (...rows: LocalRoom[]) => {
+  await db.rooms.bulkPut(rows);
+  store.setChatDbKit({ ...store.chatDbKitRef! });
+  await vi.waitFor(() => expect(store.dexieRoomsReady).toBe(true));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+};
+
 beforeEach(async () => {
   vi.spyOn(console, "warn").mockImplementation(() => {});
   db = new ChatDatabase(`test-continuity-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -107,11 +123,14 @@ beforeEach(async () => {
   messages = new MessageRepository(db, { address: "me", getMatrixId: () => "@me:s" });
   rooms = new RoomRepository(db);
   writer = new EventWriter(db, messages, rooms, new UserRepository(db));
+  isInSdk = true;
+  sdkState = "SYNCING";
   liveEvents = [];
   liveBackToken = null;
   pages = {};
   fetchMessagesPage.mockClear();
   fetchTokenBefore.mockClear();
+  scrollback.mockClear();
 
   setActivePinia(createTestingPinia({ stubActions: false }));
   store = useChatStore();
@@ -123,11 +142,26 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  store.cleanup(); // its sidebar timer would fire after the test environment is gone
   vi.restoreAllMocks();
   await db.delete();
 });
 
 describe("marking holes", () => {
+  it("a chat of an earlier start that comes ahead of the first sync gets what it missed", async () => {
+    store.initialSyncStatus = "loading";
+    await db.messages.bulkAdd([storedRow("$old", 100)]);
+    await db.rooms.update(ROOM, { lastMessageTimestamp: 100, lastMessagePreview: "body $old", lastMessageEventId: "$old" });
+    liveEvents = [text("$n1", 1_000), text("$n2", 1_100)];
+    liveBackToken = "t0";
+    pages = { t0: { chunk: [text("$g1", 500), text("$old", 100)], end: "t1" } };
+
+    store.addNewestChats([ROOM]);
+    await vi.waitFor(async () => expect(await storedIds()).toEqual(["$g1", "$n1", "$n2", "$old"]), { timeout: 4_000 });
+    await vi.waitFor(async () => expect((await room())?.gapToken).toBe(null));
+    expect((await room())?.lastMessagePreview).toBe("body $n2");
+  });
+
   it("Room.timelineReset marks the hole with the new live timeline's back token", async () => {
     await db.messages.bulkAdd([storedRow("$old", 100)]);
     liveEvents = [text("$n1", 1_000)];
@@ -239,6 +273,497 @@ describe("scroll-up from the stored token", () => {
     await db.rooms.update(ROOM, { hasMoreHistory: false, paginationToken: undefined });
     await expect(store.loadMoreMessages(ROOM)).resolves.toBe(false);
     expect(fetchMessagesPage).not.toHaveBeenCalled();
+  });
+});
+
+describe("older history of the chat being opened", () => {
+  const OTHER = "!b:s";
+
+  it("starts from the SDK's token when its timeline begins with the oldest stored message", async () => {
+    await db.messages.bulkAdd([storedRow("$n1", 1_000), storedRow("$n2", 1_100)]);
+    liveEvents = [reaction("$r", "$h1", 900), text("$n1", 1_000), text("$n2", 1_100)];
+    liveBackToken = "b0";
+    pages = { b0: { chunk: [text("$h1", 500)], end: null } };
+    store.activeRoomId = ROOM;
+
+    await store.prefetchNextBatch(ROOM);
+
+    expect(fetchTokenBefore).not.toHaveBeenCalled(); // one round trip less
+    expect(await storedIds()).toContain("$h1");
+  });
+
+  it("asks the server where to start when Dexie reaches further back than the SDK", async () => {
+    await db.messages.bulkAdd([storedRow("$old", 100), storedRow("$n1", 1_000)]);
+    liveEvents = [text("$n1", 1_000)];
+    liveBackToken = "b0";
+    pages = { ctx0: { chunk: [text("$h1", 50)], end: null } };
+    store.activeRoomId = ROOM;
+
+    await store.prefetchNextBatch(ROOM);
+
+    expect(fetchTokenBefore).toHaveBeenCalledWith(ROOM, "$old");
+    expect(fetchMessagesPage).toHaveBeenCalledWith(ROOM, "ctx0", 50);
+  });
+
+  it("stores the newest messages of a page before the rest, and only for the chat on screen", async () => {
+    const page = Array.from({ length: 30 }, (_, i) => text(`$h${30 - i}`, 530 - i)); // newest first
+    pages = { p1: { chunk: page, end: null } };
+    const writes = vi.spyOn(writer, "writeMessages");
+    const written = () => writes.mock.calls.map(([rows]) => rows.map((r) => r.eventId));
+    await db.rooms.update(ROOM, { paginationToken: "p1" });
+
+    store.activeRoomId = ROOM;
+    await store.prefetchNextBatch(ROOM);
+    expect(written().map((ids) => ids.length)).toEqual([12, 18]);
+    expect(written()[0]).toEqual(Array.from({ length: 12 }, (_, i) => `$h${19 + i}`));
+
+    await db.messages.clear();
+    writes.mockClear();
+    await db.messages.bulkAdd([storedRow("$old", 100), storedRow("$n1", 1_000)]);
+    await db.rooms.update(ROOM, { gapToken: "p1", gapBeforeTs: 1_000, gapAnchorTs: 100 });
+    store.activeRoomId = null;
+    store.backfillRoom(ROOM);
+    await vi.waitFor(async () => expect((await room())?.gapToken).toBe(null));
+    expect(written().map((ids) => ids.length)).toEqual([30]);
+  });
+
+  it("fills in the reply preview when the quoted message follows in the second part", async () => {
+    const reply = text("$reply", 900);
+    (reply.content as Raw)["m.relates_to"] = { "m.in_reply_to": { event_id: "$quoted" } };
+    const between = Array.from({ length: 20 }, (_, i) => text(`$x${i}`, 800 - i));
+    pages = { p1: { chunk: [reply, ...between, text("$quoted", 500)], end: null } };
+    await db.rooms.update(ROOM, { paginationToken: "p1" });
+    store.activeRoomId = ROOM;
+
+    await store.prefetchNextBatch(ROOM);
+
+    await vi.waitFor(async () => expect((await messages.getByEventId("$reply"))?.replyTo)
+      .toMatchObject({ id: "$quoted", senderId: "peer", content: "body $quoted" }));
+  });
+
+  it("fetches a second page when the window has room for the first", async () => {
+    await db.messages.bulkAdd([storedRow("$n1", 1_000)]);
+    liveEvents = [text("$n1", 1_000)];
+    liveBackToken = "b0";
+    pages = {
+      b0: { chunk: [text("$h2", 500)], end: "b1" },
+      b1: { chunk: [text("$h1", 400)], end: "b2" },
+    };
+    store.activeRoomId = ROOM;
+
+    await expect(store.prefetchNextBatch(ROOM)).resolves.toBe(true);
+
+    expect(await storedIds()).toEqual(["$h1", "$h2", "$n1"]);
+    expect((await room())?.paginationToken).toBe("b2");
+  });
+
+  it("asks for a short first page as soon as the stored rows are read, and uses it once", async () => {
+    await db.messages.bulkAdd([storedRow("$n1", 1_000)]);
+    liveEvents = [text("$n1", 1_000)];
+    liveBackToken = "b0";
+    pages = {
+      b0: { chunk: [text("$h2", 500)], end: "b1" },
+      b1: { chunk: [text("$h1", 400)], end: null },
+    };
+
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(() => expect(fetchMessagesPage).toHaveBeenCalledWith(ROOM, "b0", 20));
+    expect(await storedIds()).toEqual(["$n1"]); // stored after the chat is on screen
+
+    await store.prefetchNextBatch(ROOM);
+    expect(await storedIds()).toEqual(["$h1", "$h2", "$n1"]);
+    expect(fetchMessagesPage.mock.calls.map(([, from, limit]) => [from, limit])).toEqual([["b0", 20], ["b1", 50]]);
+  });
+
+  it("asks again when the early request failed", async () => {
+    await db.messages.bulkAdd([storedRow("$n1", 1_000)]);
+    liveEvents = [text("$n1", 1_000)];
+    liveBackToken = "b0"; // no such page yet: the request fails
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(() => expect(fetchMessagesPage).toHaveBeenCalledTimes(1));
+
+    pages = { b0: { chunk: [text("$h1", 500)], end: null } };
+    await store.prefetchNextBatch(ROOM);
+    expect(await storedIds()).toEqual(["$h1", "$n1"]);
+  });
+
+  it("asks for the hole after the newest messages first, before anything older or of other chats", async () => {
+    await reloadRooms(
+      roomRow({ gapToken: "t0", gapBeforeTs: 1_000, gapAnchorTs: 100, paginationToken: "p0" }),
+      roomRow({ id: OTHER, gapToken: "o0", gapBeforeTs: 1_000, gapAnchorTs: 100 }),
+    );
+    await db.messages.bulkAdd([storedRow("$old", 100), storedRow("$n1", 1_000)]);
+    let release = () => {};
+    pages = {
+      t0: { chunk: [text("$g1", 500), text("$old", 100)], end: "t1", after: new Promise((resolve) => { release = resolve; }) },
+      o0: { chunk: [{ ...text("$o1", 100), room_id: OTHER }], end: null },
+      p0: { chunk: [text("$h1", 50)], end: null },
+    };
+    const requests = () => fetchMessagesPage.mock.calls.map(([, from, limit]) => [from, limit]);
+
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(() => expect(requests()).toEqual([["t0", 20]]));
+    store.endRoomOpenQuiet();
+    store.backfillRoom(OTHER);
+    const older = store.prefetchNextBatch(ROOM);
+    await store.refreshOpenedRoom(ROOM);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(requests()).toEqual([["t0", 20]]);
+
+    release();
+    await older;
+    await vi.waitFor(async () => {
+      expect((await room())?.gapToken).toBe(null);
+      expect((await db.rooms.get(OTHER))?.gapToken).toBe(null);
+    });
+    expect(requests().sort()).toEqual([["o0", 50], ["p0", 50], ["t0", 20]]);
+    expect(await storedIds()).toEqual(["$g1", "$h1", "$n1", "$old"]);
+  });
+
+  it.each([
+    ["has a screen of rows", 20, {}],
+    ["is complete", 1, { hasMoreHistory: false }],
+    ["has a screen of rows after its hole", 20, { gapToken: "t0", gapBeforeTs: 1_000 }],
+    ["is only an invitation", 0, { membership: "invite" as const }],
+  ])("asks for no first page when the chat %s", async (_why, count, extra) => {
+    await reloadRooms(roomRow(extra));
+    await db.messages.bulkAdd(Array.from({ length: count }, (_, i) => storedRow(`$n${i}`, 1_000 + i)));
+    liveBackToken = "b0";
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(() => expect(store.activeMessagesRoomId).toBe(ROOM));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fetchMessagesPage).not.toHaveBeenCalled();
+  });
+
+  it("loads while the previous chat is still loading, and asks for a page only once", async () => {
+    await reloadRooms(roomRow({ paginationToken: "pa" }), roomRow({ id: OTHER, paginationToken: "pb" }));
+    let release = () => {};
+    pages = {
+      pa: { chunk: [text("$a1", 500)], end: "pa2", after: new Promise((resolve) => { release = resolve; }) },
+      pa2: { chunk: [], end: null },
+      pb: { chunk: [{ ...text("$b1", 500), room_id: OTHER }], end: null },
+    };
+    const asked = (token: string) => fetchMessagesPage.mock.calls.filter(([, from]) => from === token).length;
+
+    store.setActiveRoom(ROOM);
+    const first = store.prefetchNextBatch(ROOM);
+    await vi.waitFor(() => expect(asked("pa")).toBe(1));
+
+    // It used to answer "a prefetch is running" and stay at the messages of the first sync.
+    store.setActiveRoom(OTHER);
+    await store.prefetchNextBatch(OTHER);
+    expect(await messages.getByEventId("$b1")).toBeTruthy();
+
+    store.setActiveRoom(ROOM); // back again while its page is still on the way
+    const again = store.prefetchNextBatch(ROOM);
+    release();
+    await Promise.all([first, again]);
+    expect(await messages.getByEventId("$a1")).toBeTruthy();
+    expect(asked("pa")).toBe(1);
+  });
+});
+
+describe("a chat opened before the SDK has read it", () => {
+  beforeEach(async () => {
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    isInSdk = false;
+    liveEvents = [text("$n1", 1_000), text("$n2", 1_100)];
+    liveBackToken = "b0";
+    pages = {
+      b0: { chunk: [text("$h2", 500)], end: "b1" },
+      b1: { chunk: [text("$h1", 400)], end: "b2" },
+    };
+    await db.messages.bulkAdd([storedRow("$n1", 1_000)]);
+  });
+
+  /** On screen with its stored rows; the reveal has asked for older messages. */
+  const openChat = async () => {
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(() => expect(store.activeMessagesRoomId).toBe(ROOM));
+    const older = store.prefetchNextBatch(ROOM);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(fetchMessagesPage).not.toHaveBeenCalled();
+    return { older };
+  };
+
+  // vi.waitFor gives up after a second.
+  it("gets what sync brought and one page of older messages the moment the room is there", async () => {
+    const { older } = await openChat();
+    isInSdk = true;
+
+    await vi.waitFor(() => expect(fetchMessagesPage).toHaveBeenCalledWith(ROOM, "b0", 20));
+    await expect(older).resolves.toBe(true); // there is more to scroll to
+    await vi.waitFor(async () => expect(await storedIds()).toEqual(["$h1", "$h2", "$n1", "$n2"]));
+    expect(fetchMessagesPage.mock.calls.map(([, from]) => from)).toEqual(["b0", "b1"]);
+    expect(scrollback).not.toHaveBeenCalled(); // the same messages once more
+  });
+
+  it("asks for a hole once, though the backfill does not wait for the SDK", async () => {
+    await reloadRooms(roomRow({ gapToken: "t0", gapBeforeTs: 1_000, gapAnchorTs: 100, hasMoreHistory: false }));
+    await db.messages.add(storedRow("$old", 100));
+    pages = { t0: { chunk: [text("$g1", 500), text("$old", 100)], end: "t1" } };
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(() => expect(store.activeMessagesRoomId).toBe(ROOM));
+    store.endRoomOpenQuiet();
+    store.backfillRoom(ROOM);
+    await vi.waitFor(async () => expect((await room())?.gapToken).toBe(null));
+    isInSdk = true;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(fetchMessagesPage.mock.calls.map(([, from]) => from)).toEqual(["t0"]);
+  });
+
+  it("asks the server when neither Dexie nor sync has a message", async () => {
+    await db.messages.clear();
+    liveEvents = [];
+    await openChat();
+    isInSdk = true;
+    await vi.waitFor(() => expect(scrollback).toHaveBeenCalled());
+  });
+
+  it.each([
+    ["left", () => store.setActiveRoom(null)],
+    ["signed out", () => store.cleanup()],
+  ])("asks for nothing once the user %s", async (_why, leave) => {
+    const { older } = await openChat();
+    leave();
+    isInSdk = true;
+    await expect(older).resolves.toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(fetchMessagesPage).not.toHaveBeenCalled();
+  });
+});
+
+describe("a chat opened before the first answer of the server", () => {
+  /** Messages with these numbers, the newest first. */
+  const page = (newest: number, oldest: number) =>
+    Array.from({ length: newest - oldest + 1 }, (_, i) => text(`$n${newest - i}`, 1_000 + newest - i));
+  const requests = () => fetchMessagesPage.mock.calls.map(([, from, limit]) => [from, limit]);
+  const rest = () => new Promise((resolve) => setTimeout(resolve, 50));
+  const ids = (newest: number, oldest: number) => page(newest, oldest).map((e) => e.event_id).sort();
+
+  beforeEach(async () => {
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    sdkState = "PREPARED";
+    await db.messages.bulkAdd([storedRow("$n11", 1_011), storedRow("$n12", 1_012)]);
+    liveEvents = page(12, 11).reverse();
+    liveBackToken = "b0";
+  });
+
+  it("gets what is new in it at once", async () => {
+    await reloadRooms(roomRow({ hasMoreHistory: false }));
+    pages = { newest: { chunk: page(14, 11), end: "p0" } };
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(async () => expect(await storedIds()).toEqual(ids(14, 11)));
+    expect((await room())?.lastMessageEventId).toBe("$n14"); // for the list
+    await rest();
+    expect(requests()).toEqual([[null, 20]]);
+    expect((await room())?.hasMoreHistory).toBe(false);
+  });
+
+  it("takes the older messages that fill the screen from the same page", async () => {
+    await reloadRooms(roomRow());
+    pages = { newest: { chunk: page(14, 5), end: "p1" }, p1: { chunk: page(4, 3), end: "p2" } };
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(async () => expect((await room())?.paginationToken).toBe("p1"));
+    expect(await storedIds()).toEqual(ids(14, 5));
+    await store.prefetchNextBatch(ROOM);
+    expect(await storedIds()).toEqual(ids(14, 3));
+    expect(requests()).toEqual([[null, 20], ["p1", 50]]);
+    expect((await room())?.paginationToken).toBe("p2");
+  });
+
+  it("closes the hole behind them when more is new than a page has", async () => {
+    await reloadRooms(roomRow({ hasMoreHistory: false }));
+    pages = { newest: { chunk: page(50, 31), end: "p1" }, p1: { chunk: page(30, 11), end: "p2" } };
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(async () => expect(await storedIds()).toEqual([...ids(12, 11), ...ids(50, 31)]));
+    store.endRoomOpenQuiet();
+    await vi.waitFor(async () => expect(await storedIds()).toEqual(ids(50, 11)));
+    await vi.waitFor(async () => expect((await room())?.gapToken).toBe(null));
+    expect(requests()).toEqual([[null, 20], ["p1", 50]]);
+  });
+
+  it("knows of that hole before it stores them", async () => {
+    await reloadRooms(roomRow({ hasMoreHistory: false }));
+    pages = { newest: { chunk: page(50, 31), end: "p1" } };
+    vi.spyOn(writer, "writeMessages").mockRejectedValue(new Error("closed"));
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(async () => expect(await room()).toMatchObject({ gapToken: "p1", gapBeforeTs: 1_031, gapAnchorTs: 1_012 }));
+  });
+
+  it("misses nothing when the answer comes while that hole is being closed", async () => {
+    await reloadRooms(roomRow({ hasMoreHistory: false }));
+    let release = () => {};
+    pages = {
+      newest: { chunk: page(40, 31), end: "p1" },
+      p1: { chunk: page(30, 21), end: "p2", after: new Promise((resolve) => { release = resolve; }) },
+      p2: { chunk: page(20, 11), end: "p3" },
+      t0: { chunk: page(48, 29), end: "t1" },
+      t1: { chunk: page(28, 11), end: "t2" },
+    };
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(async () => expect(await storedIds()).toContain("$n40"));
+    store.endRoomOpenQuiet();
+    await vi.waitFor(() => expect(requests()).toEqual([[null, 20], ["p1", 50]]));
+
+    sdkState = "SYNCING";
+    liveEvents = page(50, 49).reverse(); // the answer has the last two
+    store.handleTimelineReset(ROOM, "t0");
+    await vi.waitFor(async () => expect((await room())?.gapToken).toBe("t0"));
+    release();
+    await vi.waitFor(async () => expect(await storedIds()).toEqual(ids(50, 11)));
+    await vi.waitFor(async () => expect((await room())?.gapToken).toBe(null));
+  });
+
+  it("leaves it to the answer when that came first", async () => {
+    let release = () => {};
+    pages = { newest: { chunk: page(50, 31), end: "p1", after: new Promise((resolve) => { release = resolve; }) } };
+    await reloadRooms(roomRow({ hasMoreHistory: false }));
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(() => expect(requests()).toEqual([[null, 20]]));
+    await rooms.setGap(ROOM, "t0", { beforeTs: 1_055, anchorTs: 1_012 });
+    release();
+    await rest();
+    expect(await storedIds()).toEqual(["$n11", "$n12"]);
+    expect((await room())?.gapToken).toBe("t0");
+  });
+
+  it("stores the page in one write, or the app could be closed with a hole in it", async () => {
+    await reloadRooms(roomRow({ hasMoreHistory: false }));
+    pages = { newest: { chunk: page(30, 12), end: "p1" } };
+    const writes = vi.spyOn(writer, "writeMessages");
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(async () => expect(await storedIds()).toEqual(ids(30, 11)));
+    expect(writes.mock.calls.map(([messages]) => messages.length)).toEqual([18]);
+  });
+
+  it("has each message once when the answer brings them at the same moment", async () => {
+    await reloadRooms(roomRow({ hasMoreHistory: false }));
+    pages = { newest: { chunk: page(14, 11), end: null } };
+    store.setActiveRoom(ROOM);
+    for (const event of page(14, 13).reverse()) void store.handleTimelineEvent(event, ROOM);
+    await vi.waitFor(async () => expect(await storedIds()).toContain("$n14"));
+    await rest();
+    await writer.flushWriteBuffer();
+    expect(await storedIds()).toEqual(ids(14, 11));
+  });
+
+  it("stops at a message whose key only the answer brings", async () => {
+    await reloadRooms(roomRow({ hasMoreHistory: false }));
+    const encrypted = { ...text("$n15", 1_015), content: { msgtype: "m.encrypted", body: "", hash: "new" } };
+    pages = { newest: { chunk: [...page(16, 16), encrypted, ...page(14, 11)], end: null } };
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(async () => expect(await storedIds()).toContain("$n14"));
+    await rest();
+    expect(await storedIds()).toEqual(ids(14, 11));
+  });
+
+  it("waits until the SDK knows the chat", async () => {
+    await reloadRooms(roomRow({ hasMoreHistory: false }));
+    isInSdk = false;
+    pages = { newest: { chunk: page(13, 11), end: null } };
+    store.setActiveRoom(ROOM);
+    await rest();
+    expect(fetchMessagesPage).not.toHaveBeenCalled();
+    isInSdk = true;
+    await vi.waitFor(async () => expect(await storedIds()).toContain("$n13"));
+  });
+
+  it("asks for older messages alone when the server has answered", async () => {
+    await reloadRooms(roomRow());
+    sdkState = "SYNCING";
+    pages = { b0: { chunk: page(10, 9), end: null } };
+    store.setActiveRoom(ROOM);
+    await store.prefetchNextBatch(ROOM);
+    await rest();
+    expect(requests().every(([from]) => from === "b0")).toBe(true);
+    expect(await storedIds()).toEqual(ids(12, 9));
+  });
+
+  it("asks for older messages when the page ends among the stored ones", async () => {
+    await reloadRooms(roomRow());
+    pages = { newest: { chunk: page(14, 12), end: "p1" }, b0: { chunk: page(10, 9), end: null } };
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(() => expect(requests()).toEqual([[null, 20], ["b0", 20]]));
+    await store.prefetchNextBatch(ROOM);
+    expect(await storedIds()).toEqual(ids(14, 9));
+  });
+
+  it("asks for nothing more when the chat was closed meanwhile", async () => {
+    await reloadRooms(roomRow());
+    let arrive = () => {};
+    pages = {
+      newest: { chunk: page(12, 12), end: "p1", after: new Promise((resolve) => { arrive = resolve; }) },
+      b0: { chunk: page(10, 9), end: null },
+    };
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(() => expect(requests()).toEqual([[null, 20]]));
+    const older = store.prefetchNextBatch(ROOM);
+    await rest();
+    store.setActiveRoom(null);
+    arrive();
+    await older;
+    expect(requests()).toEqual([[null, 20]]);
+    expect(scrollback).not.toHaveBeenCalled();
+  });
+
+  it("asks for older messages also when the newest cannot be had", async () => {
+    await reloadRooms(roomRow());
+    pages = { b0: { chunk: page(10, 9), end: null } };
+    store.setActiveRoom(ROOM);
+    await vi.waitFor(() => expect(requests()).toEqual([[null, 20], ["b0", 20]]));
+    await store.prefetchNextBatch(ROOM);
+    expect(await storedIds()).toEqual(ids(12, 9));
+  });
+});
+
+describe("the rest of the saved account waits for the opened chat", () => {
+  beforeEach(() => afterOpenChat()); // of the tests before
+
+  const isWaiting = async () => {
+    let over = false;
+    void afterOpenChat().then(() => { over = true; });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return !over;
+  };
+
+  it("until that is on screen, and again while the messages that fill the screen are stored", async () => {
+    await db.messages.bulkAdd([storedRow("$n1", 1_000)]);
+    liveEvents = [text("$n1", 1_000)];
+    liveBackToken = "b0";
+    let arrive = () => {};
+    pages = {
+      b0: { chunk: [text("$h2", 500)], end: "b1", after: new Promise((resolve) => { arrive = resolve; }) },
+      b1: { chunk: [text("$h1", 400)], end: null },
+    };
+    const writeMessages = writer.writeMessages.bind(writer);
+    const writes: Array<() => void> = [];
+    vi.spyOn(writer, "writeMessages").mockImplementation(async (parsed) => {
+      await new Promise<void>((resolve) => { writes.push(resolve); });
+      return writeMessages(parsed);
+    });
+
+    store.setActiveRoom(ROOM);
+    expect(await isWaiting()).toBe(true);
+    await vi.waitFor(() => expect(fetchMessagesPage).toHaveBeenCalledWith(ROOM, "b0", 20));
+    store.endRoomOpenQuiet();
+    const older = store.prefetchNextBatch(ROOM);
+    expect(await isWaiting()).toBe(false); // the page is still on its way
+
+    arrive();
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    expect(await isWaiting()).toBe(true);
+    writes[0]();
+    await vi.waitFor(() => expect(writes).toHaveLength(2));
+    expect(await isWaiting()).toBe(false); // the page after it lies above the screen
+    writes[1]();
+    await older;
+  });
+
+  it("but not when the chat itself is still to come", async () => {
+    isInSdk = false;
+    store.setActiveRoom(ROOM);
+    expect(await isWaiting()).toBe(false);
   });
 });
 

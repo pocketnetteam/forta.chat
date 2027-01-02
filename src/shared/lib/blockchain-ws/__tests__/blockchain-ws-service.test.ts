@@ -117,6 +117,42 @@ describe("BlockchainWsService", () => {
     svc.destroy();
   });
 
+  it("resume() connects again once there is a signature, and leaves a working connection alone", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    let signature: SignaturePayload | null = null; // the app is locked: no key to sign with
+    const svc = makeService();
+    svc.resume(); // nothing was started yet
+    svc.start({
+      address: "PADDR",
+      deviceId: "device-1",
+      getSignature: () => signature,
+      getApi: () => makeApi(),
+      getLastKnownBlock: () => 100,
+      handlers: {},
+    });
+    svc.resume();
+    expect(MockWebSocket.instances).toHaveLength(0);
+
+    signature = validSig;
+    svc.resume();
+    await waitFor(() => MockWebSocket.instances.length === 1);
+    MockWebSocket.instances[0].fireOpen();
+    expect(MockWebSocket.instances[0].send).toHaveBeenCalledOnce();
+    svc.resume();
+    await sleep(20);
+    expect(MockWebSocket.instances).toHaveLength(1);
+
+    // Locked again; the line breaks and comes back without a key.
+    signature = null;
+    MockWebSocket.instances[0].fireOpen();
+    expect(MockWebSocket.instances[0].close).toHaveBeenCalled();
+    signature = validSig;
+    svc.resume();
+    await waitFor(() => MockWebSocket.instances.length === 2);
+    svc.destroy();
+  });
+
   it("falls back silently when currentwss() rejects", async () => {
     const svc = makeService();
     const api = makeApi({

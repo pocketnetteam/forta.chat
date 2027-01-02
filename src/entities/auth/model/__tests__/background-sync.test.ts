@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { BackgroundSyncManager } from "../background-sync";
 import type { DemoteOptions } from "../background-sync";
@@ -84,6 +85,16 @@ describe("BackgroundSyncManager", () => {
     expect(mgr.getUnreadCount("addr1")).toBe(8);
   });
 
+  it("hidden chats of an account in the background do not count, those of others do", async () => {
+    localStorage.setItem("forta-chat:hidden-chats:addr1", JSON.stringify({ v: 1, main: { chats: ["!room1:hs"] } }));
+    globalThis.fetch = mockFetchOk(makeSyncResponse({ "!room1:hs": 5, "!room2:hs": 3 }));
+    mgr.demote(OPTS);
+    mgr.demote({ ...OPTS, address: "addr2" });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect([mgr.getUnreadCount("addr1"), mgr.getUnreadCount("addr2")]).toEqual([3, 8]);
+    localStorage.clear();
+  });
+
   it("promote removes poller and stops fetching", async () => {
     const body = makeSyncResponse({ "!room1:hs": 2 });
     globalThis.fetch = mockFetchOk(body);
@@ -131,6 +142,29 @@ describe("BackgroundSyncManager", () => {
     // 5min should trigger
     await vi.advanceTimersByTimeAsync(270_000); // total 300s
     expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("polls within 30 s again after the app is back, one poll at a time", async () => {
+    let answer = () => {};
+    globalThis.fetch = vi.fn(() => new Promise<Response>((resolve) => {
+      answer = () => resolve({ ok: true, json: () => Promise.resolve(makeSyncResponse({})) } as Response);
+    }));
+    mgr.setAppState(false);
+    mgr.demote(OPTS);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    mgr.setAppState(true);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+
+    // The app goes and comes back while the answer is still on its way.
+    mgr.setAppState(false);
+    mgr.setAppState(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    answer();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
   });
 
   it("updates sync token from response next_batch", async () => {

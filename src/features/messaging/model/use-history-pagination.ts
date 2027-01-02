@@ -4,11 +4,16 @@ export interface HistoryPaginationDeps {
   getActiveRoomId: () => string | null;
   /** Grow the local (Dexie) window; resolves true if Dexie filled it. */
   expandWindow: () => Promise<boolean>;
-  /** Network scrollback that also persists to Dexie; false = nothing new. */
+  /** Network scrollback that also persists to Dexie; false = nothing new,
+   *  rejects when the server could not be asked. */
   loadMoreRemote: (roomId: string) => Promise<boolean>;
-  /** Background scrollback one batch ahead; false = nothing new. */
+  /** Background scrollback one batch ahead; same results. */
   prefetchRemote: (roomId: string) => Promise<boolean>;
 }
+
+/** First and longest pause before a list that is too short to scroll asks again. */
+const REFILL_MIN_MS = 2_000;
+const REFILL_MAX_MS = 30_000;
 
 export interface HistoryPagination {
   hasMoreLocal: Ref<boolean>;
@@ -17,7 +22,10 @@ export interface HistoryPagination {
   loadingMore: Ref<boolean>;
   networkWaiting: Ref<boolean>;
   reset: () => void;
-  startPrefetch: (roomId: string) => void;
+  /** One batch ahead, in the background. With `isScreenFilled` it goes on until
+   *  that is true: a list shorter than the screen cannot be scrolled, so after a
+   *  failed request nothing else would ever ask for older messages. */
+  startPrefetch: (roomId: string, isScreenFilled?: () => boolean) => void;
   loadMore: (roomId: string) => Promise<void>;
 }
 
@@ -54,11 +62,17 @@ export function useHistoryPagination(deps: HistoryPaginationDeps): HistoryPagina
     networkWaiting.value = false;
   };
 
-  const startPrefetch = (roomId: string): void => {
+  const startPrefetch = async (roomId: string, isScreenFilled?: () => boolean): Promise<void> => {
     const gen = generation;
-    deps.prefetchRemote(roomId)
-      .then((more) => { if (isCurrent(gen, roomId)) hasMoreRemote.value = more; })
-      .catch(() => {});
+    for (let pause = REFILL_MIN_MS; ; pause = Math.min(pause * 2, REFILL_MAX_MS)) {
+      try {
+        const more = await deps.prefetchRemote(roomId);
+        if (isCurrent(gen, roomId)) hasMoreRemote.value = more;
+      } catch { /* not asked, so there may be more */ }
+      if (!isScreenFilled || !hasMoreRemote.value || !isCurrent(gen, roomId)) return;
+      await new Promise((resolve) => setTimeout(resolve, pause));
+      if (!isCurrent(gen, roomId) || isScreenFilled()) return;
+    }
   };
 
   const loadMore = async (roomId: string): Promise<void> => {
@@ -84,7 +98,7 @@ export function useHistoryPagination(deps: HistoryPaginationDeps): HistoryPagina
         }
       }
 
-      if (hasMoreRemote.value) startPrefetch(roomId);
+      if (hasMoreRemote.value) void startPrefetch(roomId);
     } catch (e) {
       console.warn("[history-pagination] loadMore failed:", e);
     } finally {
@@ -95,5 +109,8 @@ export function useHistoryPagination(deps: HistoryPaginationDeps): HistoryPagina
     }
   };
 
-  return { hasMoreLocal, hasMoreRemote, canLoadMore, loadingMore, networkWaiting, reset, startPrefetch, loadMore };
+  return {
+    hasMoreLocal, hasMoreRemote, canLoadMore, loadingMore, networkWaiting, reset, loadMore,
+    startPrefetch: (roomId, isScreenFilled) => { void startPrefetch(roomId, isScreenFilled); },
+  };
 }

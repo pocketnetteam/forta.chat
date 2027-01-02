@@ -1,7 +1,9 @@
 import { Capacitor } from "@capacitor/core";
 import { isNative } from "@/shared/lib/platform";
+import { secretStorage } from "@/shared/lib/vault";
 
-const STORAGE_KEY = "bastyon-chat-share-data";
+/** What is being shared into Forta and has no chat yet. */
+export const SHARE_ENTRY = "bastyon-chat-share-data";
 
 export interface ExternalShareFile {
   uri: string;
@@ -94,7 +96,7 @@ export async function readShareUriAsBlob(uri: string, mimeType: string): Promise
 
 /** Save share data to localStorage for deferred processing (cold start / not authed) */
 export function saveShareData(data: ExternalShareData): void {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+  secretStorage.setItem(SHARE_ENTRY, JSON.stringify(data));
 }
 
 function normalizeShareData(data: ExternalShareData & LegacyShareData): ExternalShareData {
@@ -114,9 +116,9 @@ function normalizeShareData(data: ExternalShareData & LegacyShareData): External
 
 /** Read and clear deferred share data */
 export function consumeShareData(): ExternalShareData | null {
-  const raw = localStorage.getItem(STORAGE_KEY);
+  const raw = secretStorage.getItem(SHARE_ENTRY);
   if (!raw) return null;
-  localStorage.removeItem(STORAGE_KEY);
+  secretStorage.removeItem(SHARE_ENTRY);
   try {
     return normalizeShareData(JSON.parse(raw) as ExternalShareData & LegacyShareData);
   } catch {

@@ -1,23 +1,42 @@
 <script setup lang="ts">
 import { useChatStore } from "@/entities/chat";
-import { useAuthStore } from "@/entities/auth";
 import { useWallet } from "../model/use-wallet";
+import { usePaymentsStore, type PaymentAnswer } from "../model/payments-store";
 import { useWalletStore, formatPkoin } from "../model/wallet-store";
-import { useMessages } from "@/features/messaging/model/use-messages";
 import { extractErrorMessage } from "../lib/extract-error";
+import { PaymentError } from "../lib/payment-error";
+import type { Payment } from "../lib/payment-db";
 import { isTimeoutError, ERR_TOO_MANY_INPUTS } from "../lib/utxo";
 import type { TranslationKey } from "@/shared/lib/i18n";
+import { useToast } from "@/shared/lib/use-toast";
 import Modal from "@/shared/ui/modal/Modal.vue";
+import UnansweredPayment from "./UnansweredPayment.vue";
 
-const props = defineProps<{ show: boolean; receiverAddress: string; receiverName: string }>();
+const props = defineProps<{
+  show: boolean;
+  receiverAddress: string;
+  receiverName: string;
+  /** The receiver's chat, where the message about the transfer goes; null: none. */
+  roomId: string | null;
+}>();
 const emit = defineEmits<{ close: [] }>();
 
 const { t } = useI18n();
 const chatStore = useChatStore();
-const authStore = useAuthStore();
 const { estimateFees, sendTransfer } = useWallet();
 const walletStore = useWalletStore();
-const { sendTransferMessage } = useMessages();
+const payments = usePaymentsStore();
+const { toast } = useToast();
+
+const openChat = () => ({
+  address: props.receiverAddress,
+  name: props.receiverName,
+  roomId: props.roomId,
+});
+/** Who gets the money and which chat gets the message about it, taken when the
+ *  dialog opens. The props follow the open chat, and a tapped notification
+ *  opens another chat behind the dialog. */
+const target = ref(openChat());
 
 const amount = ref("");
 const message = ref("");
@@ -35,6 +54,7 @@ const retryAction = ref<null | (() => void)>(null);
  * retry affordance instead of leaking the raw RPC JSON into the UI.
  */
 const friendlyError = (e: unknown, fallbackKey: TranslationKey): string => {
+  if (e instanceof PaymentError) return t(e.key, e.params);
   if (isTimeoutError(e)) return t("wallet.networkBusy");
   const raw = extractErrorMessage(e, t(fallbackKey));
   // Fragmented funds: balance is enough but split across too many small UTXOs.
@@ -81,7 +101,7 @@ const calculateFees = async () => {
   retryAction.value = null;
   feesLoading.value = true;
   try {
-    fees.value = await estimateFees(props.receiverAddress, numericAmount.value, feeDirection.value);
+    fees.value = await estimateFees(target.value.address, numericAmount.value, feeDirection.value);
   } catch (e) {
     console.error("[wallet] calculate fees failed:", e);
     error.value = friendlyError(e, "wallet.operationFailed");
@@ -92,37 +112,105 @@ const calculateFees = async () => {
   }
 };
 
+/** The payment to this person that is not settled. While nobody can tell what
+ *  became of it, it takes the place of the form: there is no second one. */
+const openPayment = computed(() =>
+  props.show && !sending.value ? payments.openPaymentTo(target.value.address) : undefined);
+const otherUnanswered = computed(() => payments.unanswered.filter((p) => p.receiver !== target.value.address));
+
+const sentText = (payment: Payment): string =>
+  t("wallet.sent", { amount: payment.amount, name: payment.receiverName });
+
+/** Nothing has been paid: say why, and let the form offer the payment again. */
+const showFailure = (e: unknown, retry: (() => void) | null) => {
+  const reason = friendlyError(e, "wallet.transactionError");
+  if (!props.show) {
+    toast(reason, "error", 6000);
+    return;
+  }
+  error.value = reason;
+  retryAction.value = retry;
+};
+
 const handleSend = async () => {
   if (!canSend.value) return;
+  const { address, name, roomId } = target.value;
+  const typedAmount = numericAmount.value;
   sending.value = true;
   error.value = "";
   retryAction.value = null;
+
+  let payment: Payment;
   try {
-    const txId = await sendTransfer(
-      props.receiverAddress,
-      numericAmount.value,
-      feeDirection.value,
-      message.value || undefined,
-    );
-    await sendTransferMessage(txId, message.value || undefined);
-    resetAndClose();
+    payment = await sendTransfer({
+      receiver: address,
+      receiverName: name,
+      amount: typedAmount,
+      feeDirection: feeDirection.value,
+      roomId,
+      note: message.value || undefined,
+    });
   } catch (e) {
     console.error("[wallet] send transfer failed:", e);
-    error.value = friendlyError(e, "wallet.transactionError");
-    retryAction.value = handleSend;
+    showFailure(e, handleSend);
+    return;
   } finally {
     sending.value = false;
   }
+
+  // The money can be gone: from here on nothing may offer a new transfer.
+  if (payment.state !== "sent") {
+    if (!props.show) toast(t("wallet.unanswered", { amount: payment.amount, name }), "error", 6000);
+    return;
+  }
+  if (!payment.announced) toast(t("wallet.sentWithoutMessage"), "info", 6000);
+  // The message about the transfer says it if its chat is open, unless an
+  // earlier payment has turned out to be the one that went through.
+  else if (!payment.roomId || payment.roomId !== chatStore.activeRoomId || payment.amount !== typedAmount) {
+    toast(sentText(payment), "success", 6000);
+  }
+  resetAndClose();
 };
 
-const resetAndClose = () => {
+const ANSWERS: Partial<Record<PaymentAnswer, TranslationKey>> = {
+  unknown: "wallet.notKnownYet",
+  silent: "wallet.noAnswerAgain",
+  "in-use": "wallet.coinsInUse",
+};
+
+/** Ask what became of a payment, or send the very same transaction once more. */
+const settle = async ({ id }: Payment, action: "check" | "resend"): Promise<TranslationKey | null> => {
+  try {
+    const result = await payments[action](id);
+    const payment = payments.byId(id);
+    if (result === "sent" && payment) toast(sentText(payment), "success", 6000);
+    return ANSWERS[result] ?? null;
+  } catch (e) {
+    console.error("[wallet] payment did not go through:", e);
+    showFailure(e, null);
+    return null;
+  }
+};
+
+// It has gone through after all, perhaps found in the background: an empty form
+// would be an invitation to pay again.
+watch(() => openPayment.value?.id, (id, previousId) => {
+  if (!id && previousId && props.show && payments.byId(previousId)?.state === "sent") resetAndClose();
+});
+
+const resetForm = () => {
   amount.value = "";
   message.value = "";
   feeDirection.value = "exclude";
   fees.value = null;
   error.value = "";
   retryAction.value = null;
-  sending.value = false;
+};
+
+/** A transfer still being sent keeps its form: closing only hides the dialog,
+ *  and opening it again shows the same transfer instead of a second one. */
+const resetAndClose = () => {
+  if (!sending.value) resetForm();
   emit("close");
 };
 
@@ -133,15 +221,27 @@ watch([amount, feeDirection], () => {
   retryAction.value = null;
 });
 
-// Refresh balance when modal opens
-watch(() => props.show, (v) => {
-  if (v) walletStore.refresh();
+watch(() => props.show, (shown) => {
+  if (!shown) return;
+  walletStore.refresh();
+  if (sending.value) return;
+  // The Android back button hides the dialog without resetAndClose.
+  resetForm();
+  target.value = openChat();
+});
+
+// The members and the display name of this chat can load after the dialog opened.
+watch(() => [props.receiverAddress, props.receiverName] as const, ([address, name]) => {
+  if (props.roomId !== target.value.roomId) return;
+  if (!target.value.address) target.value.address = address;
+  if (target.value.address === address) target.value.name = name;
 });
 </script>
 
 <template>
   <Modal :show="show" initial-focus="first-focusable" @close="resetAndClose">
-    <div class="flex flex-col gap-5">
+    <UnansweredPayment v-if="openPayment?.state === 'unanswered'" :payment="openPayment" :settle="settle" is-own />
+    <div v-else class="flex flex-col gap-5">
       <!-- Header -->
       <div class="flex items-center gap-3">
         <div class="flex h-11 w-11 items-center justify-center rounded-full bg-color-bg-ac text-white">
@@ -151,7 +251,7 @@ watch(() => props.show, (v) => {
         </div>
         <div class="min-w-0 flex-1">
           <h3 class="text-base font-semibold text-text-color">{{ t("wallet.sendPkoin") }}</h3>
-          <p class="truncate text-xs text-text-on-main-bg-color">{{ receiverName }}</p>
+          <p class="truncate text-xs text-text-on-main-bg-color">{{ target.name }}</p>
         </div>
         <!-- Balance badge -->
         <div v-if="walletStore.balance !== null" class="shrink-0 rounded-lg bg-neutral-grad-0 px-2.5 py-1">
@@ -159,6 +259,11 @@ watch(() => props.show, (v) => {
           <div class="text-sm font-bold text-text-color">{{ formatPkoin(walletStore.balance) }} <span class="text-[10px] font-normal text-text-on-main-bg-color">PKOIN</span></div>
         </div>
       </div>
+
+      <UnansweredPayment v-for="payment in otherUnanswered" :key="payment.id" :payment="payment" :settle="settle" />
+      <p v-if="openPayment" role="status" class="rounded-xl bg-neutral-grad-0/40 px-4 py-3 text-xs text-text-on-main-bg-color">
+        {{ t("wallet.released", { amount: openPayment.amount }) }}
+      </p>
 
       <!-- Amount input -->
       <div>
@@ -178,8 +283,8 @@ watch(() => props.show, (v) => {
         <p v-if="insufficientBalance" class="mt-1 text-xs text-color-bad">{{ t("wallet.insufficientBalance") }}</p>
       </div>
 
-      <!-- Message input -->
-      <div>
+      <!-- Message input: the note travels in the chat message -->
+      <div v-if="target.roomId">
         <label class="mb-1.5 block text-xs font-medium text-text-on-main-bg-color">{{ t("wallet.message") }}</label>
         <input
           autocomplete="off"

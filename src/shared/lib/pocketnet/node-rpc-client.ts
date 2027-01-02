@@ -69,11 +69,16 @@ export interface PocketnetRpcRequest {
   gatewaysOnly?: boolean;
 }
 
-function resolveGatewayNodes(req: PocketnetRpcRequest): string[] {
-  if (req.nodes && req.nodes.length > 0) return req.nodes;
+/** Gateways in the user's order (proxy settings), else the configured pool. */
+export function gatewayNodes(): string[] {
   const fromRouter = rpcRouter?.gatewayBaseUrls();
   if (fromRouter && fromRouter.length > 0) return fromRouter;
   return getConfiguredPocketnetNodes();
+}
+
+function resolveGatewayNodes(req: PocketnetRpcRequest): string[] {
+  if (req.nodes && req.nodes.length > 0) return req.nodes;
+  return gatewayNodes();
 }
 
 async function callViaLocalNode<T>(

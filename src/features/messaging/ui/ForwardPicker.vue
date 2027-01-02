@@ -127,30 +127,23 @@ const getRoomSubtitle = (room: ChatRoom): string => {
   return t("tabs.groups");
 };
 
-const selectRoom = async (roomId: string) => {
-  // ── Bulk branch — lands the user in the target room with a preview bar
-  // so they can optionally type a caption before shipping the batch.
-  // Mirrors the singular draft-and-switch UX (Telegram/Element style). ──
-  if (isBulkMode.value) {
-    chatStore.saveBulkForwardDraft(roomId);
-    chatStore.exitSelectionMode();
-    chatStore.setActiveRoom(roomId);
-    search.value = "";
-    emit("close");
-    return;
-  }
-
-  // Pre-save forward draft to TARGET room so it survives the room-switch watcher
-  chatStore.saveForwardDraft(roomId);
-  chatStore.setActiveRoom(roomId);
+const close = () => {
   search.value = "";
   emit("close");
 };
 
+/** Lands the user in the picked chat with the forward in its composer, so they
+ *  can add a comment before sending (Telegram/Element style). */
+const selectRoom = (roomId: string) => {
+  if (isBulkMode.value) chatStore.exitSelectionMode();
+  chatStore.saveForwardDraft(roomId);
+  chatStore.setActiveRoom(roomId);
+  close();
+};
+
 const handleClose = () => {
   chatStore.cancelForward();
-  search.value = "";
-  emit("close");
+  close();
 };
 
 const { share, isSharing } = useExternalShare();
@@ -172,7 +165,8 @@ const handleShareExternal = async () => {
   const result = await share(plan);
   if (result !== "shared") return;
   if (isBulkMode.value) chatStore.exitSelectionMode();
-  handleClose();
+  chatStore.cancelForward({ isShared: true });
+  close();
 };
 </script>
 

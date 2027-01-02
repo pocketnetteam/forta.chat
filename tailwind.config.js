@@ -13,7 +13,16 @@ const withOpacity = (varName) => {
 
 export default {
   content: ["./src/**/*.{html,js,jsx,md,svelte,ts,tsx,vue}", "./index.html"],
-  plugins: [],
+  plugins: [
+    // Windows with little height. A phone held sideways is wide too, but not roomy.
+    // The later one wins where two of them apply.
+    ({ addVariant }) => {
+      addVariant("roomy", "@media (min-width: 640px) and (min-height: 481px)");
+      addVariant("short", "@media (max-height: 600px)");
+      addVariant("low", "@media (max-height: 480px)");
+      addVariant("low-wide", "@media (max-height: 480px) and (min-width: 540px)");
+    },
+  ],
   theme: {
     extend: {
       colors: {

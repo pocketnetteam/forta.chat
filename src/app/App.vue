@@ -5,11 +5,10 @@ import { useChatStore } from "@/entities/chat";
 
 // Run storage migration before any store initialization
 migrateAll();
-import { useUserStore } from "@/entities/user/model";
-import { useContacts } from "@/features/contacts";
 import { useToast } from "@/shared/lib/use-toast";
 import Toast from "@/shared/ui/toast/Toast.vue";
 import TitleBar from "@/widgets/title-bar/TitleBar.vue";
+import LockedTitleBar from "@/widgets/title-bar/LockedTitleBar.vue";
 import VoicePlayerBar from "@/widgets/voice-player-bar/VoicePlayerBar.vue";
 import IncomingCallModal from "@/features/video-calls/ui/IncomingCallModal.vue";
 import CallWindow from "@/features/video-calls/ui/CallWindow.vue";
@@ -20,7 +19,7 @@ import PermissionDeniedModal from "@/features/video-calls/ui/PermissionDeniedMod
 import QuickSearchModal from "@/features/search/ui/QuickSearchModal.vue";
 import { JoinRoomPreviewModal } from "@/features/join-room";
 import { handleSdkSync } from "@/features/sync-status";
-import { getElectronAPI, isElectron, isIOS, isNative } from "@/shared/lib/platform";
+import { getElectronAPI, isAndroid, isElectron, isIOS, isNative } from "@/shared/lib/platform";
 import { useRouter } from "vue-router";
 import { initAndroidBackListener, useAndroidBackHandler } from "@/shared/lib/composables/use-android-back-handler";
 import { initShareTargetListener, consumeShareData, saveShareData, type ExternalShareData } from "@/shared/lib/share-target";
@@ -28,6 +27,7 @@ import RegistrationStepper from "@/features/auth/ui/RegistrationStepper.vue";
 import { AppDownloadBanner } from "@/features/app-download-banner";
 import { WebUpdateBanner } from "@/features/web-update-banner";
 import { ProxyLocalOfferDialog } from "@/features/settings";
+import { QrConnectHost, useQrConnectStore } from "@/features/qr-connect";
 import {
   BugReportStatusSheet,
   useBugReportStatus,
@@ -41,16 +41,23 @@ import {
   useKeyboardInsets,
 } from "@/shared/lib/keyboard";
 import { useResumeRedirect } from "@/shared/lib/composables/use-resume-redirect";
+import { openHiddenFolder, watchHiddenFolder } from "@/features/hidden-chats";
 import { useUnreadDocumentTitle } from "@/shared/lib/composables/use-unread-document-title";
 import { useElectronUnreadBadge } from "@/shared/lib/composables/use-electron-unread-badge";
+import { appLocked } from "@/shared/lib/app-lock";
+import { isHiddenChat } from "@/shared/lib/hidden-chats";
+import { currentVault, isVaultOn, vaultRevision } from "@/shared/lib/vault";
+import { watchNativeChatRules } from "@/app/model/native-chat-rules";
 import { registerDeepLinkHandlers } from "@/app/providers/initializers/deep-link-handler";
 import { setNotificationClickHandler } from "@/shared/lib/notifications/web-notifier";
 import { JOIN_ROOM_REQUEST_EVENT } from "@/shared/lib/join-room-request";
+import { OPEN_LINK_EVENT } from "@/shared/lib/open-link-request";
+import { openWhenListed } from "./model/open-when-listed";
 import { AppPages, AppRoutes, EAppProviders } from "./providers";
 
 const { t } = useI18n();
 
-const { message: toastMessage, type: toastType, show: toastShow, close: toastClose, toast: showToast } = useToast();
+const { message: toastMessage, type: toastType, show: toastShow, toast: showToast } = useToast();
 
 provide(EAppProviders.AppRoutes, AppRoutes);
 provide(EAppProviders.AppPages, AppPages);
@@ -58,6 +65,9 @@ provide(EAppProviders.AppPages, AppPages);
 const authStore = useAuthStore();
 authStore.setSyncStatusCallback(handleSdkSync);
 const chatStore = useChatStore();
+const qrConnect = useQrConnectStore();
+// A code or a link that comes while the app is locked opens after it.
+qrConnect.waitWhile(() => appLocked.value);
 const router = useRouter();
 
 // On resume after >60s background, return to chat list (unless in a call or already there).
@@ -108,11 +118,25 @@ const handleCancelRegistration = async () => {
   }
 };
 
+// The PIN lock: loaded only when there is a PIN.
+const hasPin = computed(() => {
+  void vaultRevision.value;
+  return isVaultOn();
+});
+const AppLockLayer = defineAsyncComponent(async () => (await import("@/features/app-lock")).AppLockLayer);
+
+/** Links, shares and tapped notifications wait until the account is ready and
+ *  somebody has unlocked the app. */
+const canOpenChats = () => authStore.isAuthenticated && authStore.matrixReady && !appLocked.value;
+
+if (isAndroid) watchNativeChatRules();
+watchHiddenFolder();
+
 // Pending roomId consumed from deep-link storage — the preview modal driver.
 const pendingJoinRoomId = ref<string | null>(null);
 
 const processJoinRoom = () => {
-  if (!authStore.isAuthenticated || !authStore.matrixReady) return;
+  if (!canOpenChats()) return;
 
   const roomId = localStorage.getItem("bastyon-chat-join-room");
   if (!roomId) return;
@@ -167,36 +191,6 @@ const cancelJoinRoom = () => {
   pendingJoinRoomId.value = null;
 };
 
-const processReferral = async () => {
-  if (!authStore.isAuthenticated || !authStore.matrixReady) return;
-
-  const ref = localStorage.getItem("bastyon-chat-referral");
-  if (!ref) return;
-
-  // Remove immediately to prevent duplicate processing
-  localStorage.removeItem("bastyon-chat-referral");
-
-  // Don't create chat with yourself
-  if (ref === authStore.address) return;
-
-  try {
-    // Eagerly load inviter's profile so name/avatar appear immediately in chat list
-    useUserStore().loadUserIfMissing(ref);
-
-    const { getOrCreateRoom } = useContacts();
-    const roomId = await getOrCreateRoom(ref);
-    if (roomId) {
-      router.push({ name: "ChatPage" });
-      showToast(t("invite.accepted"), "success");
-    } else {
-      showToast(t("invite.acceptFailed"), "error");
-    }
-  } catch (e) {
-    console.error("[App] referral processing error:", e);
-    showToast(t("invite.acceptFailed"), "error");
-  }
-};
-
 // Handle push notification tap → navigate to specific chat room
 // WEE-44 / forta-bugs#790: the tap target is unambiguously the chat itself,
 // not the room list. Two changes from the previous flow:
@@ -206,10 +200,14 @@ const processReferral = async () => {
 //   2. router.replace (not push) when the current route is the chat list
 //      so the device "Back" button doesn't strand the user on the list
 //      they never asked to see.
-const processPushOpenRoom = (roomId: string) => {
-  if (!authStore.isAuthenticated || !authStore.matrixReady) {
-    // Defer until Matrix is ready
+/** When the waiting room was asked for: a PIN entered since then opens a hidden chat as well. */
+let pushRoomTappedAt = Number.NEGATIVE_INFINITY;
+
+const processPushOpenRoom = (roomId: string, tappedAt = performance.now()) => {
+  if (!canOpenChats()) {
+    // Defer until Matrix is ready and the app is unlocked
     localStorage.setItem("bastyon-chat-push-room", roomId);
+    pushRoomTappedAt = tappedAt;
     return;
   }
   // Kick Matrix sync immediately — WebView may have been suspended in background
@@ -217,7 +215,7 @@ const processPushOpenRoom = (roomId: string) => {
     getMatrixClientService().client?.retryImmediately();
   }).catch(() => {});
 
-  const navigateToChat = () => {
+  const openChat = () => {
     chatStore.setActiveRoom(roomId);
     const target = { name: "ChatPage" } as const;
     // Use replace only when we're already on ChatPage — that just swaps the
@@ -232,37 +230,35 @@ const processPushOpenRoom = (roomId: string) => {
       router.push(target);
     }
   };
+  const navigateToChat = () => {
+    // Tapped while locked, then opened with the PIN of a single account: not a word about the others.
+    const isElsewhere = currentVault()?.scope === "account"
+      && ![...lists.sortedRooms, ...chatStore.rooms].some((r) => r.id === roomId);
+    if (isElsewhere) return;
+    if (isHiddenChat(roomId)) void openHiddenFolder(openChat, { since: tappedAt });
+    else openChat();
+  };
 
-  // Wait for rooms to load before navigating (on cold-start, sync may not have finished)
-  if (chatStore.roomsInitialized) {
-    navigateToChat();
-  } else {
-    const unwatch = watch(
-      () => chatStore.roomsInitialized,
-      (ready) => {
-        if (ready) {
-          unwatch();
-          navigateToChat();
-        }
-      },
-      { immediate: true },
-    );
-  }
+  // A hidden chat is in a list of its own, and need not wait longer than others for its question.
+  const lists = {
+    get roomsInitialized() { return chatStore.roomsInitialized; },
+    get sortedRooms() { return [...chatStore.sortedRooms, ...chatStore.hiddenRooms]; },
+  };
+  openWhenListed(lists, roomId, navigateToChat);
 };
 
 const processPendingPushRoom = () => {
   const roomId = localStorage.getItem("bastyon-chat-push-room");
-  if (!roomId) return;
+  if (!roomId || !canOpenChats()) return;
   localStorage.removeItem("bastyon-chat-push-room");
-  if (!authStore.isAuthenticated || !authStore.matrixReady) return;
-  processPushOpenRoom(roomId);
+  processPushOpenRoom(roomId, pushRoomTappedAt);
 };
 
 const processExternalShare = (data?: ExternalShareData) => {
   const shareData = data || consumeShareData();
   if (!shareData) return;
 
-  if (!authStore.isAuthenticated || !authStore.matrixReady) {
+  if (!canOpenChats()) {
     saveShareData(shareData);
     return;
   }
@@ -287,18 +283,20 @@ const processExternalShare = (data?: ExternalShareData) => {
 };
 
 if (isNative) {
+  // A tap that has started the app came before the PIN, which was asked for first.
+  const START_MS = 60_000;
   window.addEventListener('push:openRoom', ((e: CustomEvent) => {
     const roomId = e.detail?.roomId;
-    if (roomId) processPushOpenRoom(roomId);
+    if (roomId) processPushOpenRoom(roomId, performance.now() - (e.detail.isFromStart ? START_MS : 0));
   }) as EventListener);
 }
 
 // Watch for Matrix becoming ready (e.g., after registration poll completes)
+// and for the app being unlocked
 watch(
-  () => authStore.matrixReady,
+  () => authStore.matrixReady && !appLocked.value,
   (ready) => {
     if (ready) {
-      if (localStorage.getItem("bastyon-chat-referral")) processReferral();
       if (localStorage.getItem("bastyon-chat-join-room")) processJoinRoom();
       processPendingPushRoom();
       const pendingShare = consumeShareData();
@@ -376,6 +374,7 @@ useAndroidBackHandler("quick-search", 95, () => {
 });
 
 const handleGlobalKeydown = (e: KeyboardEvent) => {
+  if (appLocked.value) return;
   if ((e.metaKey || e.ctrlKey) && e.key === "k") {
     e.preventDefault();
     showQuickSearch.value = !showQuickSearch.value;
@@ -398,27 +397,28 @@ const onJoinRoomRequest = (e: Event) => {
   if (roomId) requestJoin(roomId);
 };
 
+const onOpenLink = (e: Event) => {
+  const link = (e as CustomEvent<unknown>).detail;
+  if (typeof link === "string") qrConnect.openText(link);
+};
+
 onMounted(async () => {
   window.addEventListener("resize", onResize);
   window.addEventListener("keydown", handleGlobalKeydown);
   window.addEventListener(JOIN_ROOM_REQUEST_EVENT, onJoinRoomRequest);
+  window.addEventListener(OPEN_LINK_EVENT, onOpenLink);
 
   // Deep-link handlers: Capacitor's appUrlOpen / Electron deep-link:open are
   // already wired from main.ts. Now that the router is mounted, install the
   // actual invite/join callbacks — any URLs buffered during cold-start drain
-  // here. We funnel them through the same localStorage slots that route
-  // guards use, so the single processReferral/processJoinRoom pipeline
-  // handles both deep-link sources.
+  // here. The router's /invite and /join end in the same two pipelines:
+  // the QR screens, which wait for a sign-in themselves, and processJoinRoom.
   registerDeepLinkHandlers({
-    onInvite: ({ address }) => {
-      localStorage.setItem("bastyon-chat-referral", address);
-      if (authStore.isAuthenticated && authStore.matrixReady) {
-        processReferral();
-      }
-    },
+    onInvite: ({ address }) => qrConnect.openPerson(address),
     onJoin: ({ roomId }) => requestJoin(roomId),
-    onMalformed: (rawUrl) => {
-      console.warn("[App] malformed forta deep-link:", rawUrl);
+    onPairing: (target) => qrConnect.openPairing(target),
+    onMalformed: () => {
+      console.warn("[App] malformed forta deep-link");
       showToast(t("invite.malformed"), "error");
     },
   });
@@ -485,15 +485,15 @@ onMounted(async () => {
       .catch((e) => console.warn("[App] push settle for signed-out launch failed:", e));
   }
 
-  // Process referral / join links after Matrix is ready (and the profile, as before)
+  // Process join links after Matrix is ready (and the profile, as before)
   await profileLoad;
-  await processReferral();
-  await processJoinRoom();
+  processJoinRoom();
 });
 
 onUnmounted(() => {
   window.removeEventListener("resize", onResize);
   window.removeEventListener(JOIN_ROOM_REQUEST_EVENT, onJoinRoomRequest);
+  window.removeEventListener(OPEN_LINK_EVENT, onOpenLink);
   window.removeEventListener("keydown", handleGlobalKeydown);
   setNotificationClickHandler(null);
 });
@@ -525,7 +525,7 @@ onUnmounted(() => {
         <router-view class="h-full" />
       </transition>
     </div>
-    <Toast :message="toastMessage" :type="toastType" :show="toastShow" @close="toastClose" />
+    <Toast :message="toastMessage" :type="toastType" :show="toastShow" />
     <IncomingCallModal />
     <CallWindow />
     <CallStatusBar />
@@ -551,6 +551,10 @@ onUnmounted(() => {
       @close="handleBugStatusSheetClose"
     />
     <ProxyLocalOfferDialog />
+    <QrConnectHost v-if="qrConnect.isOpen" />
+    <AppLockLayer v-if="hasPin">
+      <template #top><LockedTitleBar v-if="isElectron" /></template>
+    </AppLockLayer>
   </div>
 </template>
 

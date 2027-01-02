@@ -62,7 +62,7 @@ describe("ContactList reports its visible rows", () => {
   it("the sidebar passes which tab is active", () => {
     const sidebar = readFileSync(resolve(__dirname, "../../../widgets/sidebar/ChatSidebar.vue"), "utf-8");
     for (const f of ["all", "personal", "groups", "invites"]) {
-      expect(sidebar).toContain(`:active="activeFilter === '${f}'"`);
+      expect(sidebar).toContain(`:active="isListShown && activeFilter === '${f}'"`);
     }
   });
 

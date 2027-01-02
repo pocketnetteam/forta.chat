@@ -1,0 +1,27 @@
+export {
+  CODE_MAX_LENGTH,
+  CODE_MIN_LENGTH,
+  CODE_PREFIX,
+  bindHiddenChats,
+  changeHiddenFolder,
+  hiddenChatsRevision,
+  hiddenFolderSettings,
+  hiddenListsOf,
+  hideChats,
+  isAbsentChat,
+  isFolderCode,
+  isHiddenChat,
+  isLikeCode,
+  isOutOfSight,
+  onlyHiddenChats,
+  unhideChats,
+  withoutHiddenChats,
+  type HiddenNotifications,
+} from "./hidden-chats";
+export {
+  closeHiddenFolderAfter,
+  hiddenFolderOpen,
+  mayOpenChat,
+  setHiddenFolderOpen,
+  setHiddenFolderOpener,
+} from "./hidden-folder";

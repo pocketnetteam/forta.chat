@@ -2,6 +2,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mount, enableAutoUnmount } from "@vue/test-utils";
 import { ref, shallowRef } from "vue";
+import { setAppLocked } from "@/shared/lib/app-lock";
+import { bindHiddenChats, hideChats, setHiddenFolderOpen } from "@/shared/lib/hidden-chats";
+import { ANNA, seedAccounts } from "@/test-utils/locked-app";
 
 vi.mock("@/shared/lib/i18n", () => ({
   useI18n: () => ({ t: (k: string) => k }),
@@ -183,6 +186,17 @@ describe("VoicePlayerBar", () => {
     expect(info.value).toEqual({ title: "name:peer", artist: "Team", artworkUrl: "https://x/peer.png" });
   });
 
+  it("names nobody in the system's media control while the app is locked", () => {
+    state.value = "playing";
+    current.value = META;
+    mountBar();
+    const info = mediaSessionInfo.mock.calls[0][0] as { value: unknown };
+    setAppLocked(true);
+    expect(info.value).toEqual({ title: "message.voiceMessage", artist: "titleBar.appName" });
+    setAppLocked(false);
+    expect(info.value).toMatchObject({ title: "name:peer" });
+  });
+
   it("hides while the voice's chat is on screen, shows again when it is left", async () => {
     state.value = "playing";
     current.value = META;
@@ -235,5 +249,26 @@ describe("VoicePlayerBar", () => {
       ({ left: 100, width: 200, top: 0, height: 20, right: 300, bottom: 20, x: 100, y: 0, toJSON: () => ({}) });
     await el.trigger("click", { clientX: 150 });
     expect(playback.seekByRatio).toHaveBeenCalledWith(0.25);
+  });
+
+  it("the voice of a hidden chat stops when the hidden chats close, another one goes on", async () => {
+    seedAccounts();
+    bindHiddenChats(ANNA.address);
+    hideChats(["!r:s"]);
+    setHiddenFolderOpen(true);
+    state.value = "playing";
+    current.value = { ...META, roomId: "!other:s" };
+    const w = mountBar();
+    setHiddenFolderOpen(false);
+    await w.vm.$nextTick();
+    expect(playback.stop).not.toHaveBeenCalled();
+    setHiddenFolderOpen(true);
+    current.value = META;
+    await w.vm.$nextTick();
+    expect(playback.stop).not.toHaveBeenCalled();
+    setHiddenFolderOpen(false);
+    await w.vm.$nextTick();
+    expect(playback.stop).toHaveBeenCalledOnce();
+    bindHiddenChats(null);
   });
 });

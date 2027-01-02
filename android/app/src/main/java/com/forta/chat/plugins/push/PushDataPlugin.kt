@@ -7,6 +7,9 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import com.forta.chat.FortaFirebaseMessagingService
+import com.forta.chat.plugins.applock.LockState
+import com.forta.chat.plugins.applock.PushNames
+import com.forta.chat.plugins.applock.Show
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
@@ -233,20 +236,7 @@ class PushDataPlugin : Plugin() {
         val rooms = call.getObject("rooms") ?: run {
             call.reject("rooms object is required"); return
         }
-        val prefs = context.getSharedPreferences(
-            FortaFirebaseMessagingService.PREFS_NAME,
-            android.content.Context.MODE_PRIVATE
-        )
-        val editor = prefs.edit()
-        val keys = rooms.keys()
-        while (keys.hasNext()) {
-            val roomId = keys.next()
-            val name = rooms.getString(roomId)
-            if (name != null) {
-                editor.putString("room_name_$roomId", name)
-            }
-        }
-        editor.apply()
+        PushNames.putRooms(context, namesOf(rooms))
         call.resolve()
     }
 
@@ -267,6 +257,11 @@ class PushDataPlugin : Plugin() {
             call.reject("body is required"); return
         }
         val eventId = call.getString("eventId")
+        // The page may not know yet that the app is locked: its clock stands still in the background.
+        if (LockState.messageFrom(context, roomId) != Show.FULL) {
+            call.resolve()
+            return
+        }
 
         val intent = android.content.Intent(context, com.forta.chat.MainActivity::class.java).apply {
             putExtra(FortaFirebaseMessagingService.EXTRA_PUSH_ROOM_ID, roomId)
@@ -309,20 +304,7 @@ class PushDataPlugin : Plugin() {
         val rooms = call.getObject("rooms") ?: run {
             call.reject("rooms object is required"); return
         }
-        val prefs = context.getSharedPreferences(
-            FortaFirebaseMessagingService.PREFS_NAME,
-            android.content.Context.MODE_PRIVATE
-        )
-        val editor = prefs.edit()
-        val keys = rooms.keys()
-        while (keys.hasNext()) {
-            val roomId = keys.next()
-            editor.putBoolean(
-                FortaFirebaseMessagingService.groupRoomKey(roomId),
-                rooms.optBoolean(roomId, false),
-            )
-        }
-        editor.apply()
+        PushNames.putGroups(context, rooms.keys().asSequence().associateWith { rooms.optBoolean(it, false) })
         call.resolve()
     }
 
@@ -331,22 +313,12 @@ class PushDataPlugin : Plugin() {
         val senders = call.getObject("senders") ?: run {
             call.reject("senders object is required"); return
         }
-        val prefs = context.getSharedPreferences(
-            FortaFirebaseMessagingService.PREFS_NAME,
-            android.content.Context.MODE_PRIVATE
-        )
-        val editor = prefs.edit()
-        val keys = senders.keys()
-        while (keys.hasNext()) {
-            val senderId = keys.next()
-            val name = senders.getString(senderId)
-            if (name != null) {
-                editor.putString("sender_name_$senderId", name)
-            }
-        }
-        editor.apply()
+        PushNames.putSenders(context, namesOf(senders))
         call.resolve()
     }
+
+    private fun namesOf(names: JSObject): Map<String, String> =
+        names.keys().asSequence().mapNotNull { id -> names.getString(id)?.let { id to it } }.toMap()
 
     @PluginMethod
     fun cancelNotification(call: PluginCall) {
@@ -437,11 +409,7 @@ class PushDataPlugin : Plugin() {
                     }
                 )
             }
-            add(
-                Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                    data = android.net.Uri.fromParts("package", ctx.packageName, null)
-                }
-            )
+            add(appDetailsIntent())
         }
         for (intent in intents) {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -454,6 +422,22 @@ class PushDataPlugin : Plugin() {
             }
         }
         call.reject("No settings activity could be opened")
+    }
+
+    private fun appDetailsIntent() =
+        Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = android.net.Uri.fromParts("package", context.packageName, null)
+        }
+
+    /** The system's page about this app. A permission refused for good is granted only there. */
+    @PluginMethod
+    fun openAppSettings(call: PluginCall) {
+        try {
+            context.startActivity(appDetailsIntent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            call.resolve()
+        } catch (e: Exception) {
+            call.reject("No settings activity could be opened", e)
+        }
     }
 
     /**

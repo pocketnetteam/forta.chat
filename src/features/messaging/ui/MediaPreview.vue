@@ -7,6 +7,8 @@ const { t } = useI18n();
 
 interface Props {
   show: boolean;
+  /** Name of the chat it goes to, if that is not the open one. */
+  recipient?: string;
   files: MediaFile[];
   activeIndex: number;
   caption: string;
@@ -52,7 +54,10 @@ const toggleCaptionPosition = () => {
               <path d="M18 6L6 18" /><path d="M6 6l12 12" />
             </svg>
           </button>
-          <span class="text-sm text-white/60">{{ props.activeIndex + 1 }} / {{ files.length }}</span>
+          <div class="min-w-0 text-center text-sm text-white/60">
+            <div v-if="props.recipient" class="truncate">{{ t("composer.recipient", { name: props.recipient }) }}</div>
+            {{ props.activeIndex + 1 }} / {{ files.length }}
+          </div>
           <div class="w-10" />
         </div>
 

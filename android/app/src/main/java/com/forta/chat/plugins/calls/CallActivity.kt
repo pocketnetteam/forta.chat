@@ -375,7 +375,7 @@ class CallActivity : Activity(), SensorEventListener {
         readMicrophone()
         if (mediaConnected) handleCallConnected()
 
-        Log.d(TAG, "CallActivity created: $callerName, type=$callType")
+        Log.d(TAG, "CallActivity created: type=$callType")
     }
 
     override fun onResume() {

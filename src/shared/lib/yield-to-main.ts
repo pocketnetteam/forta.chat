@@ -31,6 +31,18 @@ export function yieldToMain(): Promise<void> {
 }
 
 /**
+ * A turn for everybody else, database answers included. `yieldToMain()` comes
+ * back before those: it only lets taps and frames in between.
+ */
+export function letOthersWork(): Promise<void> {
+  return new Promise((resolve) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => { port1.close(); resolve(); };
+    port2.postMessage(null);
+  });
+}
+
+/**
  * Returns a function that yields to main every `n` calls.
  * Use in hot loops: const maybeYield = yieldEveryN(5);
  * then `await maybeYield()` inside the loop.

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   runRoomOpenLoad,
+  ROOM_OPEN_BANNER_BUDGET_MS,
   ROOM_OPEN_EMISSION_TIMEOUT_MS,
   ROOM_OPEN_NETWORK_BUDGET_MS,
   type RoomOpenLoadDeps,
@@ -15,6 +16,9 @@ function makeDeps(overrides: Partial<RoomOpenLoadDeps> = {}) {
     countLocalRows: async () => 0,
     hasClearedHistory: () => false,
     waitForFirstEmission: async () => true,
+    loadFromMemory: async () => 0,
+    needsOlder: () => false,
+    loadOlder: async () => {},
     loadFromNetwork: vi.fn(async () => 5),
     waitForMessages: async () => {},
     hasMessages: () => messagesShown,
@@ -67,6 +71,77 @@ describe("runRoomOpenLoad — cached branch", () => {
     expect(loadFromNetwork).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalled();
     warn.mockRestore();
+  });
+});
+
+describe("runRoomOpenLoad — memory branch", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  /** Sync brought four messages; they show once they are stored. */
+  function inMemory(overrides: Partial<RoomOpenLoadDeps> = {}) {
+    const made = makeDeps({
+      loadFromMemory: vi.fn(async () => 4),
+      waitForMessages: async () => { made.showMessages(); },
+      ...overrides,
+    });
+    return made;
+  }
+
+  it("shows what sync already delivered without asking the server", async () => {
+    const { deps, loading } = inMemory();
+
+    await expect(runRoomOpenLoad(deps)).resolves.toEqual({ branch: "memory", networkTimedOut: false });
+    expect(deps.loadFromNetwork).not.toHaveBeenCalled();
+    expect(loading).toEqual([true, false]);
+  });
+
+  it("waits for older messages when the unread banner is above them", async () => {
+    let bannerShown = false;
+    const loadOlder = vi.fn(() => new Promise<void>((resolve) => {
+      setTimeout(() => { bannerShown = true; resolve(); }, 900);
+    }));
+    const { deps } = inMemory({ needsOlder: () => !bannerShown, loadOlder });
+
+    const done = vi.fn();
+    const pending = runRoomOpenLoad(deps).then((result) => { done(); return result; });
+    await vi.advanceTimersByTimeAsync(899);
+    expect(done).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(pending).resolves.toEqual({ branch: "memory", networkTimedOut: false });
+  });
+
+  it("shows the newest messages when the older ones take too long or fail", async () => {
+    for (const loadOlder of [() => new Promise<void>(() => {}), () => Promise.reject(new Error("offline"))]) {
+      const { deps } = inMemory({ needsOlder: () => true, loadOlder });
+      const pending = runRoomOpenLoad(deps);
+      await vi.advanceTimersByTimeAsync(ROOM_OPEN_BANNER_BUDGET_MS);
+      await expect(pending).resolves.toEqual({ branch: "memory", networkTimedOut: false });
+    }
+  });
+
+  it.each([
+    ["has no message", async () => 0],
+    ["does not know the room yet", async () => undefined],
+    ["fails", () => Promise.reject(new Error("no keys"))],
+  ] as Array<[string, RoomOpenLoadDeps["loadFromMemory"]]>)("goes to the server when memory %s", async (_, loadFromMemory) => {
+    const { deps } = inMemory({ loadFromMemory });
+    await expect(runRoomOpenLoad(deps)).resolves.toEqual({ branch: "network", networkTimedOut: false });
+    expect(deps.loadFromNetwork).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers Retry when even the messages at hand cannot be read in time", async () => {
+    const { deps } = inMemory({ loadFromMemory: () => new Promise(() => {}) }); // keys never arrive
+    const pending = runRoomOpenLoad(deps);
+    await vi.advanceTimersByTimeAsync(ROOM_OPEN_NETWORK_BUDGET_MS);
+    await expect(pending).resolves.toEqual({ branch: "network", networkTimedOut: true });
+  });
+
+  it("stops when the user left meanwhile", async () => {
+    let stale = false;
+    const { deps } = inMemory({ isStale: () => stale, loadFromMemory: async () => { stale = true; return 4; } });
+    await expect(runRoomOpenLoad(deps)).resolves.toBeNull();
+    expect(deps.loadFromNetwork).not.toHaveBeenCalled();
   });
 });
 

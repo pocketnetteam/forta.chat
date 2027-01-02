@@ -10,6 +10,7 @@ const handlers: { id: string; priority: number; handler: BackHandler }[] = [];
  * Higher priority = called first. Return true from handler to consume the event.
  *
  * Priority guide:
+ *   110 — PIN lock (passes a visible call on)
  *   100 — media viewer, full-screen overlays, active calls
  *    95 — quick search
  *    90 — modals, bottom sheets, forward picker
@@ -17,6 +18,7 @@ const handlers: { id: string; priority: number; handler: BackHandler }[] = [];
  *    80 — side panels (info panel, search)
  *    70 — sub-views (settings content, group creation)
  *    60 — chat view (back to sidebar on mobile)
+ *    58 — folder of hidden chats
  *    55 — tab fallback (Settings/Contacts → Chats on mobile)
  *    50 — router-level pages (settings, profile)
  *    --   (fallback) App.minimizeApp()

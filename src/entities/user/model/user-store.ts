@@ -3,6 +3,7 @@ import { shallowRef, triggerRef } from "vue";
 import { createAppInitializer } from "@/app/providers/initializers/app-initializer";
 import { ProfileLoader, PROFILE_LOADER_BATCH_ACTIVE } from "@/shared/lib/profile-loader";
 import { PromisePool } from "@/shared/lib/promise-pool";
+import { currentVault } from "@/shared/lib/vault";
 
 import { isEmptyUserProfile } from "../lib/is-empty-profile";
 import { normalizeUserKeys } from "../lib/normalize-user-keys";
@@ -46,6 +47,9 @@ function writeDeletedUsers(addresses: Set<string>): void {
   } catch { /* storage blocked — asked again next start */ }
 }
 
+/** `unavailable`: the server could not be asked, so nothing is known. */
+export type UserLookup = "found" | "missing" | "deleted" | "unavailable";
+
 /** Shared app initializer instance for loading user profiles on demand */
 let _appInit: ReturnType<typeof createAppInitializer> | null = null;
 function getAppInit() {
@@ -61,25 +65,53 @@ function getAppInit() {
  */
 const profilePool = new PromisePool<void>();
 
-/** Debounced persistence to localStorage */
+/** How long profile changes are collected before they are stored. The record is
+ *  written as a whole (over a megabyte for a thousand people), and profiles
+ *  load in batches of 30: storing after each one held the main thread about
+ *  once a second for as long as the names of a big account came in. Nothing is
+ *  lost with a write that never happens: the SDK's own store has the profiles. */
+const CACHE_WRITE_DELAY_MS = 10_000;
+
+/** The record holds the contacts of every account. Under the PIN of a single
+ *  account the search would offer those of the others, and there must be no sign
+ *  of them: there the profiles come from the SDK's own store instead. */
+const isCacheOffLimits = (): boolean => currentVault()?.scope === "account";
+
 let _cacheTimer: ReturnType<typeof setTimeout> | null = null;
-function debouncedCacheUsers(usersRecord: Record<string, User>) {
+let _usersToCache: Record<string, User> | null = null;
+
+function writeUsersCache(): void {
   if (_cacheTimer) clearTimeout(_cacheTimer);
-  _cacheTimer = setTimeout(() => {
-    _cacheTimer = null;
-    try {
-      // Never persist empty-name rows — they poison registration / peer lookups.
-      const toStore: Record<string, User> = {};
-      for (const [addr, user] of Object.entries(usersRecord)) {
-        if (!isEmptyUserProfile(user)) toStore[addr] = user;
-      }
-      localStorage.setItem(LS_KEY, JSON.stringify(toStore));
-    } catch { /* quota exceeded — ignore */ }
-  }, 500);
+  _cacheTimer = null;
+  const usersRecord = _usersToCache;
+  _usersToCache = null;
+  if (!usersRecord) return;
+  try {
+    // Never persist empty-name rows — they poison registration / peer lookups.
+    const toStore: Record<string, User> = {};
+    for (const [addr, user] of Object.entries(usersRecord)) {
+      if (!isEmptyUserProfile(user)) toStore[addr] = user;
+    }
+    localStorage.setItem(LS_KEY, JSON.stringify(toStore));
+  } catch { /* quota exceeded — ignore */ }
+}
+
+/** Store the profiles soon, or as soon as the app is out of sight. */
+function scheduleUsersCache(usersRecord: Record<string, User>): void {
+  if (isCacheOffLimits()) return;
+  _usersToCache = usersRecord;
+  _cacheTimer ??= setTimeout(writeUsersCache, CACHE_WRITE_DELAY_MS);
+}
+
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") writeUsersCache();
+  });
 }
 
 /** Restore users from localStorage (synchronous). Empty-name rows are dropped. */
 function readCachedUsers(): Record<string, User> {
+  if (isCacheOffLimits()) return {};
   try {
     const raw = localStorage.getItem(LS_KEY);
     if (!raw) return {};
@@ -243,7 +275,7 @@ export const useUserStore = defineStore(NAMESPACE, () => {
       language: prev?.language,
     });
     debouncedTrigger();
-    debouncedCacheUsers(users.value);
+    scheduleUsersCache(users.value);
   };
 
   const setUser = (address: string, user: User) => {
@@ -252,13 +284,13 @@ export const useUserStore = defineStore(NAMESPACE, () => {
       if (users.value[address]) {
         delete users.value[address];
         triggerRef(users);
-        debouncedCacheUsers(users.value);
+        scheduleUsersCache(users.value);
       }
       return;
     }
     users.value[address] = user;
     triggerRef(users); // immediate — single user updates are rare and should be instant
-    debouncedCacheUsers(users.value);
+    scheduleUsersCache(users.value);
   };
 
   const setUsers = (userList: User[]) => {
@@ -276,7 +308,7 @@ export const useUserStore = defineStore(NAMESPACE, () => {
     }
     if (!changed) return;
     debouncedTrigger();
-    debouncedCacheUsers(users.value);
+    scheduleUsersCache(users.value);
   };
 
   /** Load a single user profile. Deduplicated via PromisePool — 140 concurrent
@@ -313,7 +345,7 @@ export const useUserStore = defineStore(NAMESPACE, () => {
         noteLoadResult(address, userData);
         if (userData && applyFetchedProfile(address, users.value, userData)) {
           debouncedTrigger();
-          debouncedCacheUsers(users.value);
+          scheduleUsersCache(users.value);
         }
       } catch {
         // Silently fail — user will see address as fallback
@@ -369,12 +401,39 @@ export const useUserStore = defineStore(NAMESPACE, () => {
         }
         if (updated) {
           debouncedTrigger();
-          debouncedCacheUsers(users.value);
+          scheduleUsersCache(users.value);
         }
       } catch (e) {
         console.warn("[UserStore] loadUsersBatch failed:", e);
       }
     });
+  };
+
+  /** Is there an account with this address? For somebody who waits for the answer:
+   *  asks the server now, also when it had none a moment ago, and says so when
+   *  nobody could be asked. */
+  const lookUpUser = async (address: string): Promise<UserLookup> => {
+    if (!isEmptyUserProfile(users.value[address])) {
+      loadUserIfMissing(address); // refreshed in the background when it is old
+      return "found";
+    }
+    if (deletedProfiles.has(address)) return "deleted";
+    try {
+      const appInit = getAppInit();
+      await appInit.initApi();
+      await appInit.loadUsersInfo([address], { update: true, requireVerified: true });
+      const userData = appInit.getUserData(address);
+      noteLoadResult(address, userData);
+      if (userData && applyFetchedProfile(address, users.value, userData)) {
+        triggerRef(users);
+        scheduleUsersCache(users.value);
+        return "found";
+      }
+      return deletedProfiles.has(address) ? "deleted" : "missing";
+    } catch (e) {
+      console.warn("[UserStore] lookUpUser failed:", e);
+      return "unavailable";
+    }
   };
 
   /** Max stale addresses to revalidate in one cycle.
@@ -422,7 +481,7 @@ export const useUserStore = defineStore(NAMESPACE, () => {
           }
           if (updated) {
             debouncedTrigger();
-            debouncedCacheUsers(users.value);
+            scheduleUsersCache(users.value);
           }
         } catch (e) {
           console.warn("[UserStore] background profile revalidation failed:", e);
@@ -447,7 +506,7 @@ export const useUserStore = defineStore(NAMESPACE, () => {
       // Single triggerRef after all batches instead of N intermediate ones
       if (_triggerTimer) { clearTimeout(_triggerTimer); _triggerTimer = null; }
       triggerRef(users);
-      debouncedCacheUsers(users.value);
+      scheduleUsersCache(users.value);
     },
   );
   const enqueueProfiles = (addresses: string[]) => profileLoader.load(addresses);
@@ -478,7 +537,7 @@ export const useUserStore = defineStore(NAMESPACE, () => {
         }
         if (updated) {
           debouncedTrigger();
-          debouncedCacheUsers(users.value);
+          scheduleUsersCache(users.value);
         }
       } catch (e) {
         console.warn("[UserStore] refreshStaleUsers failed:", e);
@@ -510,11 +569,12 @@ export const useUserStore = defineStore(NAMESPACE, () => {
     if (_triggerTimer) { clearTimeout(_triggerTimer); _triggerTimer = null; }
     _flushDirty = false;
     if (_cacheTimer) { clearTimeout(_cacheTimer); _cacheTimer = null; }
+    _usersToCache = null;
     if (_refreshTimer) { clearInterval(_refreshTimer); _refreshTimer = null; }
     if (_revalidateTimer) { clearTimeout(_revalidateTimer); _revalidateTimer = null; }
     _revalidateQueue = new Set();
     missingProfiles.clear();
-    localStorage.removeItem(LS_KEY);
+    if (!isCacheOffLimits()) localStorage.removeItem(LS_KEY);
   };
 
   return {
@@ -524,6 +584,7 @@ export const useUserStore = defineStore(NAMESPACE, () => {
     getUser,
     loadUserIfMissing,
     loadUsersBatch,
+    lookUpUser,
     setUser,
     setUsers,
     upsertCryptoKeys,

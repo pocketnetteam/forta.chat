@@ -1,7 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import Dexie from "dexie";
 import "fake-indexeddb/auto";
-import { RoomRepository, needsSystemPreviewRepair } from "./room-repository";
+import { RoomRepository, needsSystemPreviewRepair, roomSyncChanges, type RoomSyncUpdate } from "./room-repository";
 import type { LocalRoom } from "./schema";
 import { MessageType } from "@/entities/chat/model/types";
 
@@ -50,6 +50,79 @@ describe("RoomRepository", () => {
 
   afterEach(async () => {
     await db.delete();
+  });
+
+  // ── patchRoom ───────────────────────────────────────────────────
+
+  describe("changes of single rows", () => {
+    const A = "!a:s";
+    const B = "!b:s";
+    /** Something long that has the table, like the refresh of the list after a start. */
+    const holdTable = () => {
+      const rows = db.backendDB().transaction("rooms", "readwrite").objectStore("rooms");
+      let held = true;
+      const goOn = () => { if (held) rows.get(A).onsuccess = goOn; };
+      goOn();
+      return () => { held = false; };
+    };
+
+    beforeEach(() => db.rooms.bulkPut([makeLocalRoom({ id: A }), makeLocalRoom({ id: B, lastReadOutboundTs: 900 })]));
+
+    it("of a whole catch-up share the transaction that waits for its turn", async () => {
+      const release = holdTable();
+      const transaction = vi.spyOn(db, "transaction");
+      const changes: Array<Promise<unknown>> = [];
+      for (let i = 1; i <= 50; i++) {
+        for (const id of [A, B, "!unknown:s"]) changes.push(repo.setUnreadCount(id, i), repo.updateOutboundWatermark(id, i));
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      changes.push(repo.updateOutboundWatermark(A, 7)); // an older one that comes late
+      release();
+      await Promise.all(changes);
+      expect(transaction).toHaveBeenCalledTimes(1);
+      expect(await repo.getRoom(A)).toMatchObject({ unreadCount: 50, lastReadOutboundTs: 50 });
+      expect(await repo.getRoom(B)).toMatchObject({ unreadCount: 50, lastReadOutboundTs: 900 });
+    });
+
+    it("stay in order with the refresh of the list between them", async () => {
+      const release = holdTable();
+      const all = [
+        repo.setUnreadCount(A, 3),
+        repo.setUnreadCount(B, 3),
+        repo.bulkSyncRooms([{ id: A, serverUnreadCount: 0 }, { id: B, serverUnreadCount: 0 }]), // read on another device
+        repo.setUnreadCount(B, 1), // and then one more message
+      ];
+      release();
+      await Promise.all(all);
+      expect((await repo.getRoom(A))!.unreadCount).toBe(0);
+      expect((await repo.getRoom(B))!.unreadCount).toBe(1);
+    });
+
+    it("see the row as the change before them left it", async () => {
+      const release = holdTable();
+      const read = Promise.all([repo.markAsRead(A, 5), repo.markAsRead(A, 4), repo.markAsRead("!unknown:s", 4)]);
+      const holes = Promise.all([repo.setGap(A, "t1", { beforeTs: 50 }), repo.setGap(A, "t2", { beforeTs: 80 }), repo.setGap(B, "t3"), repo.setGap(B, null)]);
+      release();
+      expect(await read).toEqual([true, false, false]);
+      await holes;
+      expect(await repo.getRoom(A)).toMatchObject({ lastReadInboundTs: 5, unreadCount: 0, gapToken: "t2", gapBeforeTs: 50 });
+      expect((await repo.getRoom(B))!.gapToken).toBeNull();
+    });
+
+    it("inside a transaction are a part of it", async () => {
+      await expect(db.transaction("rw", db.rooms, async () => {
+        await repo.setUnreadCount(A, 7);
+        throw new Error("undo");
+      })).rejects.toThrow("undo");
+      expect((await repo.getRoom(A))!.unreadCount).toBe(0);
+    });
+
+    it("report a failed transaction, and the next ones are stored", async () => {
+      vi.spyOn(db, "transaction").mockRejectedValueOnce(new Error("disk full"));
+      await expect(repo.setUnreadCount(A, 5)).rejects.toThrow("disk full");
+      await repo.setUnreadCount(A, 6);
+      expect((await repo.getRoom(A))!.unreadCount).toBe(6);
+    });
   });
 
   // ── bulkSyncRooms ───────────────────────────────────────────────
@@ -252,6 +325,47 @@ describe("RoomRepository", () => {
     });
   });
 
+  describe("roomSyncChanges", () => {
+    const stored = makeLocalRoom({
+      id: "!r:s", name: "Chat", avatar: "a.png", unreadCount: 2,
+      updatedAt: 5_000, lastMessageTimestamp: 5_000, syncedAt: 1,
+    });
+    const same: RoomSyncUpdate = {
+      id: "!r:s", name: "Chat", avatar: "a.png", membership: "join", topic: "", historyVisibility: null,
+      updatedAt: 5_000, lastMessageTimestamp: 5_000, serverUnreadCount: 2, syncedAt: 2,
+    };
+    const system = { lastMessageType: MessageType.system, lastMessageEventId: "$left" };
+    const cases: Array<[what: string, row: Partial<LocalRoom>, update: Partial<RoomSyncUpdate>, changes: string[]]> = [
+      ["the same room", {}, {}, []],
+      ["a new name", {}, { name: "New name" }, ["name"]],
+      ["a new avatar", {}, { avatar: "b.png" }, ["avatar"]],
+      ["an avatar the SDK does not have now", {}, { avatar: undefined }, []],
+      ["an accepted invitation", { membership: "invite" }, {}, ["membership"]],
+      ["a new topic", {}, { topic: "News" }, ["topic"]],
+      ["a topic taken away", { topic: "News" }, {}, ["topic"]],
+      ["a new history rule", {}, { historyVisibility: "world_readable" }, ["visibility"]],
+      ["a new message", {}, { lastMessageTimestamp: 6_000, updatedAt: 6_000, serverUnreadCount: 3 }, ["date", "unread"]],
+      ["a newer message on the phone than in the SDK", {}, { lastMessageTimestamp: 4_000, updatedAt: 4_000 }, []],
+      ["the message the list shows, later by the phone's clock", { lastMessageEventId: "$a" },
+        { lastMessageEventId: "$a", lastMessageTimestamp: 4_000, updatedAt: 4_000 }, ["date"]],
+      ["a message whose date is not known yet", { lastMessageEventId: "$a" }, { lastMessageEventId: "$a", lastMessageTimestamp: undefined }, []],
+      ["a message the user has cleared away", { clearedAtTs: 6_000 }, { lastMessageTimestamp: 6_000 }, []],
+      ["read on another device", {}, { serverUnreadCount: 0 }, ["unread"]],
+      ["a system line without its text", system, { ...system, lastMessageSystemMeta: { template: "system.left", senderAddr: "PA" } }, ["preview"]],
+      ["a chat that was removed", { isDeleted: true }, {}, ["deleted"]],
+    ];
+
+    it.each(cases)("%s: says what is stored, and just that is", async (_what, row, update, changes) => {
+      const before = { ...stored, ...row };
+      await db.rooms.put(before);
+      expect(roomSyncChanges(before, { ...same, ...update })).toEqual(changes);
+      await repo.bulkSyncRooms([{ ...same, ...update }]);
+      const after = await db.rooms.get("!r:s");
+      expect(after!.syncedAt).toBe(changes.length > 0 ? 2 : 1);
+      expect(roomSyncChanges(after!, { ...same, ...update })).toEqual([]);
+    });
+  });
+
   describe("needsSystemPreviewRepair", () => {
     const meta = { template: "system.left", senderAddr: "PAddr" };
     const broken = { lastMessageType: MessageType.system, lastMessageEventId: "$e" };
@@ -291,6 +405,20 @@ describe("RoomRepository", () => {
       const rooms = await repo.getAllRooms();
       expect(rooms).toHaveLength(2);
       expect(rooms.map((r) => r.id).sort()).toEqual(["!invite:s", "!joined:s"]);
+    });
+
+    it("of a large account come in pages, not one by one", async () => {
+      const rooms = Array.from({ length: 1_203 }, (_, i) => makeLocalRoom({
+        id: `!r${i}:s`, membership: (["join", "invite", "join", "leave"] as const)[i % 4], isDeleted: i % 10 === 0,
+      }));
+      await db.rooms.bulkPut(rooms);
+      const pages = vi.spyOn(IDBObjectStore.prototype, "getAll");
+      const steps = [vi.spyOn(IDBObjectStore.prototype, "openCursor"), vi.spyOn(IDBIndex.prototype, "openCursor")];
+      const expected = rooms.filter((r) => r.membership !== "leave" && !r.isDeleted).map((r) => r.id).sort();
+      expect((await repo.getAllRooms()).map((r) => r.id).sort()).toEqual(expected);
+      expect(pages).toHaveBeenCalledTimes(3);
+      for (const step of steps) expect(step).not.toHaveBeenCalled();
+      vi.restoreAllMocks();
     });
 
     it("excludes tombstoned rooms", async () => {

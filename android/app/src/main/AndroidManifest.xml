@@ -3,7 +3,9 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="false"
         android:usesCleartextTraffic="true"
         android:extractNativeLibs="true"
         android:icon="@mipmap/ic_launcher"
@@ -183,6 +185,13 @@
              already declares) — no new FGS permission needed. -->
         <service
             android:name="com.forta.chat.plugins.aiinference.AiInferenceForegroundService"
+            android:foregroundServiceType="dataSync"
+            android:exported="false" />
+
+        <!-- First /sync of a large account: minutes of waiting and download
+             that must survive the app leaving the screen. -->
+        <service
+            android:name="com.forta.chat.plugins.sync.SyncKeepAliveService"
             android:foregroundServiceType="dataSync"
             android:exported="false" />
 

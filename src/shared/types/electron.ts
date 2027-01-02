@@ -94,6 +94,19 @@ export interface ElectronAPI {
   getUpdateStatus: () => Promise<ElectronUpdateState>;
   checkForUpdates: () => Promise<ElectronUpdateState>;
   quitAndInstallUpdate: () => Promise<boolean>;
+  /** PIN lock: carry the opened keys over a reload, in the memory of main.
+   *  One use, half a minute (`electron/lock-ticket.cjs`). */
+  putLockTicket?: (ticket: string) => Promise<boolean>;
+  takeLockTicket?: () => Promise<string | null>;
+  /** PIN lock: exchange or delete the files of the page. Both happen at the next
+   *  start, `eraseStorage` starts the app again (`electron/storage-renewal.cjs`). */
+  setLockState?: (state: { pin: boolean; locked: boolean }) => Promise<void>;
+  renewStorage?: () => Promise<boolean>;
+  eraseStorage?: () => Promise<boolean>;
+  /** PIN lock: the files of the vault (`electron/vault-files.cjs`). What they have to
+   *  do: `VaultFiles` in shared/lib/vault/vault-files.ts. */
+  readVaultFile?: (name: string) => Promise<string | null>;
+  writeVaultFile?: (name: string, text: string | null) => Promise<void>;
   onUpdateStatus: (cb: (state: ElectronUpdateState) => void) => () => void;
 }
 

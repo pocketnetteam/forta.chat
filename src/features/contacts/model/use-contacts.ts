@@ -4,11 +4,12 @@ import { useUserStore } from "@/entities/user";
 import { useAuthStore } from "@/entities/auth";
 import { useChatStore } from "@/entities/chat";
 import { getMatrixClientService } from "@/entities/matrix";
-import { getmatrixid, hexDecode, hexEncode, tetatetid } from "@/shared/lib/matrix/functions";
-import { MATRIX_SERVER } from "@/shared/config";
+import { hexDecode } from "@/shared/lib/matrix/functions";
 import { isChatDbReady, getChatDb, type CachedSearchUser } from "@/shared/lib/local-db";
 import type { TranslationKey } from "@/shared/lib/i18n";
 import { BASTYON_ADDRESS_RE } from "@/shared/lib/parse-invite-url";
+import { isAbsentChat, isLikeCode } from "@/shared/lib/hidden-chats";
+import { createDirectRoom, inviteAgain, putOnList, waitForDirectRooms } from "./direct-room";
 
 import type { User } from "@/entities/user";
 
@@ -95,7 +96,8 @@ export function useContacts() {
   });
 
   const searchUsers = async (query: string) => {
-    const trimmed = query.trim();
+    // The secret code of the hidden chats, or a try at it, goes to no server and into no cache.
+    const trimmed = isLikeCode(query) ? "" : query.trim();
     const mySeq = ++searchSeq;
     /** Only the latest call is allowed to mutate shared refs. */
     const isLatest = () => mySeq === searchSeq;
@@ -104,6 +106,7 @@ export function useContacts() {
       if (!isLatest()) return;
       searchResults.value = [];
       searchError.value = null;
+      isSearching.value = false; // the call this one replaces does not say so any more
       return;
     }
 
@@ -224,231 +227,30 @@ export function useContacts() {
     debounceTimer = setTimeout(() => searchUsers(query), 300);
   };
 
-  /**
-   * Helper: activate a room after join/rejoin — clears deleted state, adds to store, sets active.
-   */
-  const activateRoom = (roomId: string, targetAddress: string, myHexId: string, targetHexId: string) => {
+  /** Show the chat, also one that was deleted here before. */
+  const activateRoom = (roomId: string, targetAddress: string) => {
     chatStore.clearDeletedRoom(roomId);
-    const targetUser = userStore.getUser(targetAddress);
-    chatStore.addRoom({
-      id: roomId,
-      name: targetUser?.name || targetAddress,
-      avatar: `__pocketnet__:${targetAddress}`,
-      unreadCount: 0,
-      members: [myHexId, targetHexId],
-      isGroup: false,
-      updatedAt: Date.now(),
-    });
+    putOnList(roomId, targetAddress);
     chatStore.setActiveRoom(roomId);
     chatStore.refreshRooms();
   };
 
-  /**
-   * Get or create a 1:1 room with the given address.
-   * Uses deterministic room alias (tetatetid) matching bastyon-chat pattern:
-   * - Create room with room_alias_name = SHA-224 hash of both users' hex IDs
-   * - On M_ROOM_IN_USE (room was previously deleted/forgotten), rejoin via alias
-   * Returns the room ID.
-   */
+  /** The private chat with the given address: the one there is, their invitation, or
+   *  a new one with an invitation to them. Opens it and returns its ID, null when
+   *  that did not work. */
   const getOrCreateRoom = async (targetAddress: string): Promise<string | null> => {
     isCreatingRoom.value = true;
     try {
-      const matrixService = getMatrixClientService();
-      const myUserId = matrixService.getUserId();
-      if (!myUserId) return null;
-
-      const targetHexId = hexEncode(targetAddress).toLowerCase();
-      const myHexId = getmatrixid(myUserId); // already hexEncode(addr).toLowerCase()
-      const targetMatrixId = `@${targetHexId}:${MATRIX_SERVER}`;
-
-      // Compute deterministic alias for this 1:1 pair (same as bastyon-chat)
-      const alias = tetatetid(myHexId, targetHexId);
-      if (!alias) return null; // same user
-      const fullAlias = `#${alias}:${MATRIX_SERVER}`;
-
-      // Check existing local rooms for a 1:1 with this user (by alias/name match)
-      const localRooms = matrixService.getRooms() as Array<Record<string, unknown>>;
-      for (const room of localRooms) {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const roomAny = room as any;
-        const canonicalAlias = (roomAny.getCanonicalAlias?.() ?? "") as string;
-        const roomName = (roomAny.name ?? "") as string;
-
-        if (canonicalAlias.includes(alias) || roomName === "#" + alias) {
-          const roomId = roomAny.roomId as string;
-          const membership = roomAny.selfMembership ?? roomAny.getMyMembership?.();
-
-          if (membership === "join") {
-            activateRoom(roomId, targetAddress, myHexId, targetHexId);
-            return roomId;
-          }
-        }
-      }
-
-      // Try to create the room. On M_ROOM_IN_USE, fall through to rejoin.
-      try {
-        const result = await matrixService.createRoom({
-          room_alias_name: alias,
-          visibility: "private",
-          invite: [targetMatrixId],
-          name: "#" + alias,
-          initial_state: [
-            {
-              type: "m.set.encrypted",
-              state_key: "",
-              content: { encrypted: true },
-            },
-          ],
-        });
-
-        const roomId = result.room_id;
-
-        // Set equal power levels for the invited user
-        try {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const newRoom = matrixService.getRoom(roomId) as any;
-          if (newRoom) {
-            const powerEvent = newRoom.currentState?.getStateEvents?.("m.room.power_levels");
-            if (powerEvent?.length) {
-              await matrixService.setPowerLevel(roomId, targetMatrixId, 100, powerEvent[0]);
-            }
-          }
-        } catch { /* best-effort */ }
-
-        activateRoom(roomId, targetAddress, myHexId, targetHexId);
-        return roomId;
-      } catch (createErr) {
-        // Check for M_ROOM_IN_USE (alias already taken — room was previously deleted)
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const errcode = (createErr as any)?.errcode ?? (createErr as any)?.data?.errcode;
-        if (errcode !== "M_ROOM_IN_USE") {
-          console.error("[useContacts] createRoom error:", createErr);
-          return null;
-        }
-      }
-
-      // M_ROOM_IN_USE: room alias exists on server from a previously deleted chat.
-      // Strategy: try joinRoom first (works if the other user is still in the room).
-      // If joinRoom fails (room is empty / dead), delete the alias and recreate.
-      // If deleteAlias fails (no permission), fall back to versioned aliases.
-
-      // Step 1: Try joinRoom via base alias (the other user may still be in the room)
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const joinResult = await matrixService.joinRoom(fullAlias) as any;
-        const roomId = joinResult?.roomId ?? joinResult?.room_id ?? null;
-        if (roomId) {
-          activateRoom(roomId, targetAddress, myHexId, targetHexId);
-          return roomId;
-        }
-      } catch (joinErr) {
-        console.warn("[useContacts] joinRoom on base alias failed (room dead):", joinErr);
-      }
-
-      // Step 2: Room is dead (everyone left). Try to delete the old alias and recreate.
-      const deleted = await matrixService.deleteAlias(fullAlias);
-      if (deleted) {
-        console.info("[useContacts] deleted stale alias, recreating:", fullAlias);
-        try {
-          const result = await matrixService.createRoom({
-            room_alias_name: alias,
-            visibility: "private",
-            invite: [targetMatrixId],
-            name: "#" + alias,
-            initial_state: [
-              {
-                type: "m.set.encrypted",
-                state_key: "",
-                content: { encrypted: true },
-              },
-            ],
-          });
-
-          const roomId = result.room_id;
-          console.info("[useContacts] recreated room after alias delete, roomId:", roomId);
-
-          try {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const newRoom = matrixService.getRoom(roomId) as any;
-            if (newRoom) {
-              const powerEvent = newRoom.currentState?.getStateEvents?.("m.room.power_levels");
-              if (powerEvent?.length) {
-                await matrixService.setPowerLevel(roomId, targetMatrixId, 100, powerEvent[0]);
-              }
-            }
-          } catch { /* best-effort */ }
-
-          activateRoom(roomId, targetAddress, myHexId, targetHexId);
-          return roomId;
-        } catch (recreateErr) {
-          console.warn("[useContacts] recreate after alias delete failed:", recreateErr);
-        }
-      }
-
-      // Step 3: Fallback — try versioned aliases (deleteAlias may fail if we lack permission)
-      for (let v = 2; v <= 100; v++) {
-        const vAlias = tetatetid(myHexId, targetHexId, v);
-        if (!vAlias) continue;
-        const vFullAlias = `#${vAlias}:${MATRIX_SERVER}`;
-
-        // Try joining first (the other user may have already created this version)
-        try {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const joinResult = await matrixService.joinRoom(vFullAlias) as any;
-          const roomId = joinResult?.roomId ?? joinResult?.room_id ?? null;
-          if (roomId) {
-            activateRoom(roomId, targetAddress, myHexId, targetHexId);
-            return roomId;
-          }
-        } catch { /* version doesn't exist or is dead */ }
-
-        // Try deleting stale alias first, then creating
-        await matrixService.deleteAlias(vFullAlias).catch(() => {});
-
-        try {
-          const result = await matrixService.createRoom({
-            room_alias_name: vAlias,
-            visibility: "private",
-            invite: [targetMatrixId],
-            name: "#" + vAlias,
-            initial_state: [
-              {
-                type: "m.set.encrypted",
-                state_key: "",
-                content: { encrypted: true },
-              },
-            ],
-          });
-
-          const roomId = result.room_id;
-
-          try {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const newRoom = matrixService.getRoom(roomId) as any;
-            if (newRoom) {
-              const powerEvent = newRoom.currentState?.getStateEvents?.("m.room.power_levels");
-              if (powerEvent?.length) {
-                await matrixService.setPowerLevel(roomId, targetMatrixId, 100, powerEvent[0]);
-              }
-            }
-          } catch { /* best-effort */ }
-
-          activateRoom(roomId, targetAddress, myHexId, targetHexId);
-          return roomId;
-        } catch (vErr) {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const vErrcode = (vErr as any)?.errcode ?? (vErr as any)?.data?.errcode;
-          if (vErrcode === "M_ROOM_IN_USE") {
-            console.info("[useContacts] version %d also in use, trying next", v);
-            continue;
-          }
-          console.error("[useContacts] createRoom v%d failed:", v, vErr);
-          return null;
-        }
-      }
-
-      console.error("[useContacts] exhausted all alias versions");
-      return null;
+      const rooms = await waitForDirectRooms(targetAddress);
+      const existing = rooms.find(({ roomId }) => !isAbsentChat(roomId));
+      // As if it could not be opened: under this PIN nothing may tell that the chat exists.
+      if (!existing && rooms.length > 0) return null;
+      if (existing?.mine === "invite") await chatStore.acceptInvite(existing.roomId);
+      // They left it: what is written there reaches them only if they are invited again.
+      if (existing?.theirs === "leave") void inviteAgain(existing.roomId, targetAddress);
+      const roomId = existing?.roomId ?? await createDirectRoom(targetAddress);
+      if (roomId) activateRoom(roomId, targetAddress);
+      return roomId;
     } catch (e) {
       console.error("[useContacts] getOrCreateRoom error:", e);
       return null;

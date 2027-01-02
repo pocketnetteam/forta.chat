@@ -1,6 +1,8 @@
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { en } from "@/shared/lib/i18n/locales/en";
+import { ru } from "@/shared/lib/i18n/locales/ru";
 
 const bubble = readFileSync(resolve(__dirname, "../MessageBubble.vue"), "utf-8");
 
@@ -24,5 +26,13 @@ describe("MessageBubble — legacy JSON transfer", () => {
 
   it("keeps the sender's note as plain text", () => {
     expect(block).toMatch(/data-testid="transfer-note"[\s\S]*?\{\{ message\.transferInfo\.message \}\}/);
+  });
+
+  it("an own one that failed can be repeated, and says that this is the message, not the payment", () => {
+    const actions = bubble.match(/<div v-if="isFailed && props\.isOwn"[^>]*>\s*<button[^>]*retry-transfer-notice[\s\S]*?<\/div>/)?.[0] ?? "";
+    expect(actions).toMatch(/emit\('retryMessage', message\)[^>]*>\{\{ t\('message\.retryTransferNotice'\)/);
+    expect(actions).toMatch(/emit\('cancelMessage', message\)/);
+    expect(en["message.retryTransferNotice"]).toMatch(/PKOIN sent/);
+    expect(ru["message.retryTransferNotice"]).toMatch(/PKOIN отправлены/);
   });
 });

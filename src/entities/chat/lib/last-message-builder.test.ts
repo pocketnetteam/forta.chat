@@ -103,6 +103,15 @@ describe("buildLastMessage", () => {
     expect(buildLastMessage(lr)?.status).toBe(MessageStatus.read);
   });
 
+  it("compares the read mark with the date of the row, not with the server's date of the entry", () => {
+    const entry = { lastMessagePreview: "hi", lastMessageTimestamp: 1_400, lastMessageRowTs: 1_000 };
+    const read = makeLocalRoom({ ...entry, lastReadOutboundTs: 1_000 });
+    expect(buildLastMessage(read)).toMatchObject({ status: MessageStatus.read, timestamp: 1_400 });
+    // The clock of the phone is ahead: the entry's own date would say "read" too early.
+    const unread = makeLocalRoom({ ...entry, lastMessageRowTs: 9_000, lastReadOutboundTs: 2_000 });
+    expect(buildLastMessage(unread)?.status).toBe(MessageStatus.sent);
+  });
+
   it("status='failed' when lastMessageLocalStatus='failed'", () => {
     const lr = makeLocalRoom({
       lastMessagePreview: "hi",
@@ -190,6 +199,11 @@ describe("lastMessageFromMessage", () => {
     });
     const result = lastMessageFromMessage(baseMessage, lr);
     expect(result.status).toBe(MessageStatus.read);
+  });
+
+  it("compares the read mark with the date of the row", () => {
+    const lr = makeLocalRoom({ lastMessageTimestamp: 1_400, lastMessageRowTs: 1_000, lastReadOutboundTs: 1_000 });
+    expect(lastMessageFromMessage(baseMessage, lr).status).toBe(MessageStatus.read);
   });
 
   it("returns same object when status doesn't change (perf)", () => {

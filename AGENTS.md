@@ -38,12 +38,15 @@ Feature-Sliced Design (FSD):
 Key decisions:
 - **Dexie = single source of truth**: all data is read from IndexedDB through `useLiveQuery`.
 - **SyncEngine** (`shared/lib/local-db/sync-engine.ts`): offline-first outbound queue (FIFO, exponential backoff + jitter).
-- Text and voice sends persist their local row and queue entry together. Retries reuse the message UUID as the Matrix transaction ID. For own events without `unsigned.transaction_id`, match `chat.forta.send_id` within the same room and full Matrix sender identity.
+- Text, reply and media sends (photo, file, voice, circle, GIF) persist their local row and queue entry together, whether or not the client is ready. Only polls, votes and reactions are sent directly. Retries reuse the message UUID as the Matrix transaction ID. For own events without `unsigned.transaction_id`, match `chat.forta.send_id` within the same room and full Matrix sender identity.
+- Only a failure that says something about the message uses up its attempts. Missing participant keys, a client that is not ready and a `/sync` outage are waits: they keep the order of the chat, and the outbox names them in the log (`[SyncEngine] room waits (…)`, ids and times only).
+- An own message has its server ID (`$…`) only after the send was confirmed; until then the UI knows it by `clientId`. Edit and delete it through `EventWriter.editUnsentMessage` / `deleteUnsentMessage`, and never queue a job against a `clientId`: a lost answer may mean that the event has arrived.
+- What is prepared for a chat belongs to that chat, not to the one that is open when it is ready: fix the room at the tap and never read `activeRoomId` after an `await`. Forwards live per chat in `entities/chat/model/forward-drafts.ts` until everything of them is in the outbox.
 - **EventWriter** (`shared/lib/local-db/event-writer.ts`): transactional writes of Matrix events into Dexie.
 - **ChatVirtualScroller** (`shared/ui/ChatVirtualScroller.vue`): custom virtual scroll (column-reverse).
 - **Calls**: `useCallService()` is a facade over `features/video-calls/model/call-*.ts`; every call resource has one owner keyed by `callId`. Android camera acknowledgements also carry a request ID (details in architecture.md, "Calls").
 
-Layers, data flow, key abstractions, cross-cutting concerns: [docs/agent/architecture.md](docs/agent/architecture.md). Deeper dives: [docs/local-first-architecture.md](docs/local-first-architecture.md), [docs/architecture-data-flow.md](docs/architecture-data-flow.md), [docs/webrtc-architecture.md](docs/webrtc-architecture.md).
+Layers, data flow, key abstractions, cross-cutting concerns: [docs/agent/architecture.md](docs/agent/architecture.md). PIN lock, encrypted secrets, hidden chats and their threat model: [docs/pin-lock.md](docs/pin-lock.md). Deeper dives: [docs/local-first-architecture.md](docs/local-first-architecture.md), [docs/architecture-data-flow.md](docs/architecture-data-flow.md), [docs/webrtc-architecture.md](docs/webrtc-architecture.md).
 
 ## Conventions
 
@@ -85,6 +88,7 @@ Do not commit until all checks pass. There is no separate `lint` script.
 |-------|-------------|------|
 | device-ai-loop | On-device iteration on local-ai bugs via Capacitor/Android (Forta Chat as the consumer). | `.claude/skills/device-ai-loop/SKILL.md` |
 | next-step-qr-login | Continue the QR private-key login mini-project from its roadmap. | `.agents/skills/next-step-qr-login/SKILL.md` |
+| next-step-qr-connect | Continue the mini-project on QR codes for people and for Bastywin on a computer. | `.agents/skills/next-step-qr-connect/SKILL.md` |
 
 ## Docs index
 

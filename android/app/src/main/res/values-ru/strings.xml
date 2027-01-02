@@ -72,4 +72,6 @@
     <string name="updater_download_error">Ошибка загрузки: %s</string>
     <string name="call_microphone">Микрофон</string>
     <string name="call_microphone_control_failed">Не удалось подтвердить состояние микрофона</string>
+    <string name="channel_first_sync">Загрузка чатов</string>
+    <string name="first_sync_notification_title">Загружаем ваши чаты…</string>
 </resources>

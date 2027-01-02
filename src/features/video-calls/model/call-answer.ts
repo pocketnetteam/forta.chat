@@ -11,6 +11,7 @@ import { isNative } from "@/shared/lib/platform";
 import { useBugReport } from "@/features/bug-report";
 import { tRaw } from "@/shared/lib/i18n";
 import { nativeCallBridge } from "@/shared/lib/native-calls";
+import { nameToShow } from "@/shared/lib/notifications/chat-privacy";
 import { PermissionDeniedError, callPermissionError, ensureCallPermissions } from "./permissions";
 import { finalizeCall } from "./finalize-call";
 import { maybeWarnLegacyWebView } from "./call-engine-setup";
@@ -246,7 +247,7 @@ export async function answerCall() {
     // Non-blocking native UX transitions.
     if (isNative && callStore.activeCall) {
       launchNativeCallScreen({
-        callerName: callStore.activeCall.peerName,
+        callerName: nameToShow(callStore.activeCall.roomId, callStore.activeCall.peerName),
         callType: callStore.activeCall.type,
         callId: call.callId,
         direction: "incoming",

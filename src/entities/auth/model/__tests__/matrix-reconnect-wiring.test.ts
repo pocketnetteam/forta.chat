@@ -24,7 +24,7 @@ function sliceBetween(from: string, to: string, start = 0): string {
 
 describe("auth store: Matrix start retried after a failure", () => {
   it("imports the reconnect helper", () => {
-    expect(source).toMatch(/import \{ armMatrixReconnect, onForeground \} from "\.\.\/lib\/matrix-reconnect";/);
+    expect(source).toMatch(/import \{ armMatrixReconnect, matrixReconnectDelayMs, onForeground \} from "\.\.\/lib\/matrix-reconnect";/);
   });
 
   it("retries only while signed in, not ready and no start is in flight", () => {
@@ -40,9 +40,10 @@ describe("auth store: Matrix start retried after a failure", () => {
     expect(arm).toContain("initMatrix()");
   });
 
-  it("retries on its own only when a start that began offline failed with the network back", () => {
+  it("always retries on its own: soon after an offline start, with a growing delay otherwise", () => {
     const arm = sliceBetween("const armMatrixReconnectAfterFailure = (startedOffline: boolean) => {", "\n  };");
-    expect(arm).toMatch(/retryAfterMs: startedOffline && useConnectivity\(\)\.isOnline\.value \? \d[\d_]* : undefined/);
+    expect(arm).toContain("_matrixStartFailures += 1;");
+    expect(arm).toMatch(/retryAfterMs: startedOffline && _matrixStartFailures === 1 && useConnectivity\(\)\.isOnline\.value\s+\? \d[\d_]*\s+: matrixReconnectDelayMs\(_matrixStartFailures\)/);
     const start = sliceBetween("const initMatrixInner = async () => {", "matrixReady.value = false;");
     expect(start).toContain("const startedOffline = !useConnectivity().isOnline.value;");
   });

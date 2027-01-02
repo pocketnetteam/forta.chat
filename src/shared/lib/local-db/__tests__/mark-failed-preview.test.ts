@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import Dexie from "dexie";
 import "fake-indexeddb/auto";
 import { MessageRepository } from "../message-repository";
+import { RoomRepository } from "../room-repository";
 import type { LocalMessage, LocalRoom, PendingOperation } from "../schema";
 
 /**
@@ -11,8 +12,7 @@ import type { LocalMessage, LocalRoom, PendingOperation } from "../schema";
  * status. Otherwise a failed send shows «не доставлено» in the open bubble but
  * still «отправляется» in the sidebar preview — the rassinchron the user saw.
  *
- * Guarded by the same timestamp check as RoomRepository.syncLastMessageLocalStatus:
- * only the room's CURRENT last message may rewrite the preview badge.
+ * Only the room's CURRENT last message may rewrite the preview badge.
  */
 
 class TestDb extends Dexie {
@@ -103,11 +103,8 @@ describe("MessageRepository.markFailed — WEE-85: chat-list preview reflects fa
       senderId: "@me:server",
       content: "stale",
     });
-    // A newer message advanced the preview to a later timestamp + synced status.
-    await db.rooms.update(ROOM_ID, {
-      lastMessageTimestamp: stale.timestamp + 10_000,
-      lastMessageLocalStatus: "synced",
-    });
+    const rooms = new RoomRepository(db as never);
+    await rooms.updateLastMessage(ROOM_ID, "newer", stale.timestamp + 10_000, "peer", undefined, "$newer");
 
     await messages.markFailed(stale.clientId);
 

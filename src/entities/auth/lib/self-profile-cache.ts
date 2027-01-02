@@ -20,6 +20,7 @@
  * after `fetchUserInfo`).
  */
 import type { UserData } from "@/app/providers/initializers/types";
+import { secretStorage } from "@/shared/lib/vault";
 
 /** localStorage key prefix; final key is `${PREFIX}${address}`. */
 const KEY_PREFIX = "forta-chat-self-profile:";
@@ -61,9 +62,9 @@ function isNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-function safeStorage(): Storage | null {
+function safeStorage(): typeof secretStorage | null {
   try {
-    return typeof localStorage !== "undefined" ? localStorage : null;
+    return typeof localStorage !== "undefined" ? secretStorage : null;
   } catch {
     return null;
   }
@@ -169,9 +170,7 @@ export function purgeEmptySelfProfiles(): number {
   let removed = 0;
   try {
     const toRemove: string[] = [];
-    for (let i = 0; i < storage.length; i++) {
-      const key = storage.key(i);
-      if (!key || !key.startsWith(KEY_PREFIX)) continue;
+    for (const key of storage.keys(KEY_PREFIX)) {
       const raw = storage.getItem(key);
       if (!raw) continue;
       try {

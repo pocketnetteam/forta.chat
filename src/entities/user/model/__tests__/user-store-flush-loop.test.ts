@@ -26,8 +26,15 @@ vi.mock("@/app/providers/initializers/app-initializer", () => ({
 
 import { useUserStore } from "../user-store";
 
-/** Lets the idle-scheduled flush (setTimeout fallback) and the 500ms persist debounce run. */
+/** Lets the idle-scheduled flush (setTimeout fallback) run. */
 const settle = () => new Promise((r) => setTimeout(r, 1200));
+
+/** The app goes to the background: profile changes are stored at once. */
+const hideApp = () => {
+  Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+  document.dispatchEvent(new Event("visibilitychange"));
+  Reflect.deleteProperty(document, "visibilityState");
+};
 
 describe("user-store — ProfileLoader flush", () => {
   let store: ReturnType<typeof useUserStore>;
@@ -64,6 +71,7 @@ describe("user-store — ProfileLoader flush", () => {
     await settle();
     store.enqueueProfiles(["Ghost"]);
     await settle();
+    hideApp();
 
     expect(loadUsersInfo).toHaveBeenCalledTimes(1);
     expect(renders).toBe(rendersAfterFirst);
@@ -75,6 +83,7 @@ describe("user-store — ProfileLoader flush", () => {
     const before = renders;
     store.enqueueProfiles(["Alice"]);
     await settle();
+    hideApp();
 
     expect(store.users.Alice?.name).toBe("Alice");
     expect(renders).toBe(before + 1);

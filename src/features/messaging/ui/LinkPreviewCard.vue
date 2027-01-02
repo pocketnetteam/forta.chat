@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import type { LinkPreview } from "@/entities/chat";
+import { openOwnLink } from "@/shared/lib/open-link-request";
 
 const props = defineProps<{
   preview: LinkPreview;
@@ -8,6 +9,7 @@ const props = defineProps<{
 }>();
 
 const openUrl = () => {
+  if (openOwnLink(props.preview.url)) return;
   // Only allow http/https URLs to prevent javascript: XSS
   if (/^https?:\/\//i.test(props.preview.url)) {
     window.open(props.preview.url, "_blank", "noopener,noreferrer");

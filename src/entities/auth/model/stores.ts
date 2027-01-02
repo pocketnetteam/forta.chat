@@ -17,6 +17,7 @@ import {
   MatrixKit,
   Pcrypto,
 } from "@/entities/matrix";
+import { deleteFirstSyncAnswers } from "@/entities/matrix/model/first-sync-store";
 import type { UserWithPrivateKeys } from "@/entities/matrix/model/matrix-crypto";
 import { clearCachedMatrixSession } from "@/entities/matrix/model/matrix-session-cache";
 import { useCallService } from "@/features/video-calls/model/call-service";
@@ -28,10 +29,14 @@ import { clearAllDrafts } from "@/shared/lib/drafts";
 import { clearQueue } from "@/shared/lib/offline-queue";
 import { deleteLegacyCache } from "@/shared/lib/cache/chat-cache";
 import { clearAccountLocalStorage } from "@/shared/lib/clear-account-storage";
+import { bindHiddenChats, withoutHiddenChats } from "@/shared/lib/hidden-chats";
 import { isNative } from "@/shared/lib/platform";
 import { interopLog } from "@/shared/lib/interop";
-import { onConnectivityChange, useConnectivity } from "@/shared/lib/connectivity";
-import { useLocalStorage } from "@/shared/lib/browser";
+import { isNetworkSwitch, onConnectivityChange, useConnectivity } from "@/shared/lib/connectivity";
+import { useSecretStorage } from "@/shared/lib/browser";
+import { appLocked } from "@/shared/lib/app-lock";
+import { currentVault, touchVault, vaultRevision } from "@/shared/lib/vault";
+import { tRaw } from "@/shared/lib/i18n";
 import { convertToHexString } from "@/shared/lib/convert-to-hex-string";
 import { mergeObjects } from "@/shared/lib/merge-objects";
 
@@ -39,7 +44,7 @@ import { useAsyncOperation } from "@/shared/use";
 import { bootStatus } from "@/app/model/boot-status";
 import { withTimeout } from "@/shared/lib/with-timeout";
 import { defineStore } from "pinia";
-import { computed, ref, shallowRef } from "vue";
+import { computed, ref, shallowRef, watch } from "vue";
 
 import type { AuthData, UserData } from "./types";
 import { SessionManager, type StoredSession } from "./session-manager";
@@ -69,9 +74,10 @@ import {
 } from "../lib";
 import { connectMatrixWithRetry } from "../lib/connect-matrix-with-retry";
 import { runDeleteAccount, type DeleteAccountStep } from "../lib/delete-account";
+import { collectSenderNames } from "../lib/sender-names";
 import { removePeertubeAccount } from "@/shared/lib/peertube/remove-peertube-account";
 import { logCatch } from "@/shared/lib/log-catch";
-import { armMatrixReconnect, onForeground } from "../lib/matrix-reconnect";
+import { armMatrixReconnect, matrixReconnectDelayMs, onForeground } from "../lib/matrix-reconnect";
 import { createKeyPair } from "./key-pair";
 import { generateEncryptionKeys, clearEncryptionKeysCache } from "./encryption-keys";
 
@@ -152,6 +158,8 @@ let _appStateHandle: { remove: () => Promise<void> } | null = null;
 // launched without network); retries initMatrix() when the network or the app
 // comes back. See armMatrixReconnectAfterFailure.
 let _matrixReconnectUnsub: (() => void) | null = null;
+/** Failed Matrix starts in a row, for the growing pause between them. */
+let _matrixStartFailures = 0;
 function stopMatrixReconnect(): void {
   if (_matrixReconnectUnsub) { _matrixReconnectUnsub(); _matrixReconnectUnsub = null; }
 }
@@ -228,12 +236,16 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
 
   // Current account credentials (derived from active session)
   const address = computed(() => {
+    void vaultRevision.value;
     const s = activeAddress.value ? sessionManager.getSession(activeAddress.value) : null;
     return s?.address ?? null;
   });
+  watch(address, bindHiddenChats, { immediate: true, flush: "sync" });
+  /** Null also while the app is locked with a PIN. */
   const privateKey = computed(() => {
+    void vaultRevision.value;
     const s = activeAddress.value ? sessionManager.getSession(activeAddress.value) : null;
-    return s?.privateKey ?? null;
+    return s?.privateKey || null;
   });
 
   // Multi-account computed helpers
@@ -255,7 +267,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
 
   // Post-registration: account pending blockchain confirmation (persisted in LS)
   const { setLSValue: setLSRegPending, value: LSRegPending } =
-    useLocalStorage<boolean>("registration_pending", false);
+    useSecretStorage<boolean>("registration_pending", false);
   const registrationPending = ref(LSRegPending);
 
   // WEE-35: set when login finds an EXISTING on-chain account that lacks
@@ -295,7 +307,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
   // Pending registration profile: stored until PKOIN arrives and UserInfo is broadcast
   type PendingRegProfile = { name: string; language: string; about: string; image?: string; encPublicKeys: string[] };
   const { setLSValue: setLSRegProfile, value: LSRegProfile } =
-    useLocalStorage<PendingRegProfile | null>("registration_profile", null);
+    useSecretStorage<PendingRegProfile | null>("registration_profile", null);
   const pendingRegProfile = ref(LSRegProfile);
 
   // Registration error: when UserInfo broadcast fails with code 18 (username taken/invalid)
@@ -323,7 +335,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
 
   // Registration phase for stepper UI (persisted in LS for reload resilience)
   const { setLSValue: setLSRegPhase, value: LSRegPhase } =
-    useLocalStorage<RegistrationPhase>('registration_phase', 'init');
+    useSecretStorage<RegistrationPhase>('registration_phase', 'init');
   const registrationPhase = ref<RegistrationPhase>(LSRegPhase);
 
   const setRegistrationPhase = (phase: RegistrationPhase) => {
@@ -342,13 +354,36 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
   const matrixKit = shallowRef<MatrixKit | null>(null);
   const pcrypto = shallowRef<Pcrypto | null>(null);
 
-  const isAuthenticated = computed(() => !!(address.value && privateKey.value));
+  /** Signed in. Locking the app takes the key away, not the account. */
+  const isAuthenticated = computed(() => !!address.value && (!!privateKey.value || appLocked.value));
+
+  watch(registrationPending, (pending) => {
+    if (!pending && appLocked.value) forgetKeysWhileLocked();
+  });
 
   /** Sync reactive state from SessionManager (after any mutation) */
   const syncSessionsFromStorage = () => {
     sessions.value = sessionManager.getSessions();
     activeAddress.value = sessionManager.getActiveAddress();
   };
+
+  /** A new account counts only once it is on disk; without a PIN it is at once.
+   *  False: it could not be written, and nothing of it stays. */
+  const keepNewSession = async (addr: string): Promise<boolean> => {
+    try {
+      await sessionManager.saved();
+      return true;
+    } catch {
+      sessionManager.removeSession(addr);
+      syncSessionsFromStorage();
+      return false;
+    }
+  };
+
+  /** With a PIN, signing out is over when it is on disk: a kill before that would
+   *  bring the account back. If it cannot be written, the lock tells the user. */
+  const sessionsSaved = (): Promise<void> =>
+    withTimeout(sessionManager.saved(), 5000, "Saving the accounts").catch(logCatch("[auth] Sign-out"));
 
   /** Legacy compat setter — uses SessionManager internally */
   const setAuthData = (authData: AuthData) => {
@@ -359,6 +394,28 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
       sessionManager.setActive(authData.address);
     }
     syncSessionsFromStorage();
+  };
+
+  /** The lock screen goes up over the running app: the private keys leave
+   *  memory. Matrix goes on with its token and the message keys it has, so
+   *  messages and calls still arrive. */
+  const forgetKeysWhileLocked = () => {
+    // A registration signs with the key for minutes after it was started.
+    if (registrationPending.value) return;
+    currentVault()?.veil();
+    touchVault();
+    clearEncryptionKeysCache();
+    syncSessionsFromStorage();
+  };
+
+  /** The PIN brought the keys back: start what could not start without them. */
+  const resumeAfterUnlock = () => {
+    touchVault();
+    syncSessionsFromStorage();
+    if (!privateKey.value || registrationPending.value) return;
+    blockchainWs.resume();
+    if (!userInfo.value) void fetchUserInfo();
+    if (!matrixReady.value) void initMatrix();
   };
 
   const setUserInfo = (info: UserData) => {
@@ -432,12 +489,20 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
   // concurrent calls would each create a fresh MatrixKit/Pcrypto instance,
   // double-wire Matrix event handlers, and race on the shared matrixKit ref.
   let _initMatrixPromise: Promise<void> | null = null;
+  /** Bumped by logout and account switch: a start still waiting for the server
+   *  belongs to the previous account and must not touch the next one. */
+  let _matrixSession = 0;
   const initMatrix = (): Promise<void> => {
     if (_initMatrixPromise) return _initMatrixPromise;
-    _initMatrixPromise = initMatrixInner().finally(() => {
-      _initMatrixPromise = null;
+    const run: Promise<void> = initMatrixInner().finally(() => {
+      if (_initMatrixPromise === run) _initMatrixPromise = null;
     });
-    return _initMatrixPromise;
+    _initMatrixPromise = run;
+    return run;
+  };
+  const abandonMatrixStart = () => {
+    _matrixSession++;
+    _initMatrixPromise = null;
   };
 
   /** A failed start is otherwise final: the chat list has already rendered
@@ -445,6 +510,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
    *  without Matrix until it was restarted. */
   const armMatrixReconnectAfterFailure = (startedOffline: boolean) => {
     stopMatrixReconnect();
+    _matrixStartFailures += 1;
     // Signed out while the start was failing: logout already tore down.
     if (!address.value || !privateKey.value) return;
     _matrixReconnectUnsub = armMatrixReconnect(
@@ -455,10 +521,12 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
           console.info("[auth] network or app is back, retrying the Matrix start");
           void initMatrix();
         },
-        // The network came back while this start was still failing, so its
-        // transition has already been reported. Only a start that began offline
-        // gets this, which keeps an unreachable server from looping.
-        retryAfterMs: startedOffline && useConnectivity().isOnline.value ? 2_000 : undefined,
+        // The network came back while this start was still failing: its
+        // transition has already been reported, so retry soon. Otherwise the
+        // server was unreachable and no event will tell when it is back.
+        retryAfterMs: startedOffline && _matrixStartFailures === 1 && useConnectivity().isOnline.value
+          ? 2_000
+          : matrixReconnectDelayMs(_matrixStartFailures),
       },
     );
   };
@@ -485,6 +553,8 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
 
   /** Initialize Matrix client, kit and crypto after login */
   const initMatrixInner = async () => {
+    // Locked: resumeAfterUnlock() starts it.
+    if (appLocked.value && address.value && !privateKey.value) return;
     if (!address.value || !privateKey.value) {
       console.warn("[auth] initMatrix skipped: no credentials");
       matrixError.value = "No credentials";
@@ -492,6 +562,8 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
     }
 
     const startedOffline = !useConnectivity().isOnline.value;
+    const session = _matrixSession;
+    const abandoned = () => session !== _matrixSession;
     matrixReady.value = false;
     matrixError.value = "Initializing...";
 
@@ -627,9 +699,14 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
         _connectivityUnsub();
         _connectivityUnsub = null;
       }
-      _connectivityUnsub = onConnectivityChange(({ connected }) => {
-        chatDbKit.syncEngine.setOnline(connected);
+      _connectivityUnsub = onConnectivityChange((change) => {
+        const switched = isNetworkSwitch(change);
+        chatDbKit.syncEngine.setOnline(change.connected, switched);
+        if (switched) matrixService.networkSwitched();
       });
+      // Only transitions are reported above. An app that starts online must
+      // still tell the engine, or sends that failed last time stay failed.
+      if (useConnectivity().isOnline.value) chatDbKit.syncEngine.setOnline(true);
       chatStore.setHelpers(matrixKit.value!, cryptoInstance);
 
       // Wire Pcrypto key-load → decryption retry + peer-keys banner refresh.
@@ -639,6 +716,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
       if (cryptoInstance) {
         cryptoInstance.onKeysLoaded = (roomId: string) => {
           chatDbKit.retryRoomDecryption?.(roomId);
+          void chatDbKit.syncEngine.retryKeyFailures(roomId).catch(logCatch("[auth] retry sends after keys"));
           chatStore.retryRoomPreview(roomId);
           chatStore.checkPeerKeys(roomId).catch(() => { /* best-effort */ });
         };
@@ -651,9 +729,15 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
 
       let _lastSyncState: string | null = null;
       matrixService.setHandlers({
+        onFirstSyncProgress: (progress) => {
+          chatStore.setFirstSyncProgress(progress);
+          if (progress.phase === "waiting") matrixService.showNewestChats();
+        },
+        onNewestChats: (roomIds) => chatStore.addNewestChats(roomIds),
         onSync: (state, info) => {
           const wasDisconnected = _lastSyncState === "ERROR" || _lastSyncState === "RECONNECTING";
           _lastSyncState = state;
+          chatDbKit.syncEngine.noteSyncState(state, info?.fromCache);
 
           if (state === "PREPARED" || state === "SYNCING") {
             chatStore.refreshRooms(state);
@@ -701,6 +785,9 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
           if (roomId && chatStore.roomsInitialized) {
             chatStore.handleTimelineEvent(event, roomId);
           }
+        },
+        onOwnEcho: (event: unknown, roomId: string) => {
+          void chatStore.handleOwnEcho(event, roomId);
         },
         onMembership: (_event: unknown, member: unknown) => {
           const roomId = (member as any)?.roomId as string;
@@ -811,6 +898,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
         if (torService.matrixBaseUrl) {
           matrixService.setTorProxyUrl(torService.matrixBaseUrl);
         }
+        if (abandoned()) return;
       }
 
       matrixError.value = "Connecting to Matrix server...";
@@ -841,12 +929,15 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
               err instanceof Error ? err.message : err,
             );
           },
+          isCancelled: abandoned,
         }),
         pcryptoPreparePromise,
       ]);
+      if (abandoned()) return;
 
       if (connectResult.ready) {
         stopMatrixReconnect();
+        _matrixStartFailures = 0;
         bootStatus.setStep("sync");
         matrixReady.value = true;
         matrixError.value = null;
@@ -943,7 +1034,8 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
           blockchainWs.start({
             address: address.value!,
             deviceId: PocketnetInstance.options.device,
-            getSignature: () => window.POCKETNETINSTANCE.user.signature?.() ?? null,
+            getSignature: () =>
+              privateKey.value ? window.POCKETNETINSTANCE.user.signature?.() ?? null : null,
             getApi: () => appInitializer.getRawApi(),
             getLastKnownBlock: () => pcrypto.value?.currentblock?.height ?? 0,
             handlers: {
@@ -1041,7 +1133,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
 
             pushService.setAllRoomNamesGetter(() => {
               const map: Record<string, string> = {};
-              for (const room of chatStore.rooms) {
+              for (const room of withoutHiddenChats(chatStore.rooms)) {
                 // An unresolved 1:1 name (#hash, the peer's address) would become
                 // the notification title; skip it so native keeps its last good one.
                 const peerAddr = room.avatar?.startsWith("__pocketnet__:")
@@ -1055,38 +1147,26 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
 
             pushService.setAllGroupRoomsGetter(() => {
               const map: Record<string, boolean> = {};
-              for (const room of chatStore.rooms) {
+              for (const room of withoutHiddenChats(chatStore.rooms)) {
                 map[room.id] = room.isGroup;
               }
               return map;
             });
 
             pushService.setAllSenderNamesGetter(() => {
-              const senders: Record<string, string> = {};
               const client = matrixService.client;
-              if (!client) return senders;
-              for (const room of client.getRooms()) {
-                for (const member of room.getJoinedMembers()) {
-                  const userId = member.userId;
-                  const name = member.name;
-                  if (name && name !== userId && !senders[userId]) {
-                    senders[userId] = name;
-                  }
-                }
-              }
-              // Lazy-loaded members leave peers out of the SDK lists; the
-              // stored rooms and the profile cache still name them.
+              if (!client) return {};
               const users = useUserStore().users;
-              for (const room of chatStore.rooms) {
-                for (const hexId of room.members) {
-                  const userId = matrixService.matrixId(hexId);
-                  if (senders[userId]) continue;
+              return collectSenderNames({
+                sdkRooms: client.getRooms(),
+                chatRooms: chatStore.rooms,
+                matrixId: (hexId) => matrixService.matrixId(hexId),
+                profileName: (hexId) => {
                   const addr = hexDecode(hexId);
                   const name = users[addr]?.name;
-                  if (name && looksLikeProperName(name, addr)) senders[userId] = name;
-                }
-              }
-              return senders;
+                  return name && looksLikeProperName(name, addr) ? name : "";
+                },
+              });
             });
 
             pushService.setSenderNameGetter((userId) => {
@@ -1104,11 +1184,11 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
             // from the server right after push init so the user sees the
             // same mute state across devices and across APK reinstalls —
             // localStorage is treated as a cache, not the source of truth.
-            try {
-              await chatStore.syncMutedRoomsFromMatrix({ fromSdk: true });
-            } catch (err) {
+            // Not awaited: it may take until the first /sync (30 s at most), and
+            // the sign-in screen and the wiring of calls below waited with it.
+            chatStore.syncMutedRoomsFromMatrix({ fromSdk: true }).catch((err) => {
               console.warn('[auth] Failed to sync muted rooms from Matrix:', err);
-            }
+            });
 
             // WEE-52 / forta-bugs#167: re-sync mute state when the app comes
             // back to foreground. On Android, the OS can purge localStorage
@@ -1130,6 +1210,8 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
                 }
                 const { App } = await import('@capacitor/app');
                 _appStateHandle = await App.addListener('appStateChange', ({ isActive }) => {
+                  // Here too: the listener further down is not added once this one exists.
+                  backgroundSyncManager.setAppState(isActive);
                   if (!isActive) return;
                   chatStore.syncMutedRoomsFromMatrix().catch((err) => {
                     console.warn('[auth] resume sync mute failed:', err);
@@ -1216,6 +1298,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
         }
       }
     } catch (e) {
+      if (abandoned()) return;
       console.error("[auth] Matrix init error:", e);
       matrixError.value = String(e);
       armMatrixReconnectAfterFailure(startedOffline);
@@ -1228,10 +1311,15 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
   /** Give the Pocketnet SDK the account's address and key pair (signed
    *  requests, wallet). Both are known locally — this used to run only inside
    *  a successful own-profile load, so one failed getuserprofile at boot left
-   *  the SDK without a signer for the whole session. */
-  const configureSdkUser = (addr: string, key: string) => {
+   *  the SDK without a signer for the whole session. The key is looked up when
+   *  something is signed: a locked app has none. */
+  const configureSdkUser = (addr: string) => {
     PocketnetInstanceConfigurator.setUserAddress(addr);
-    PocketnetInstanceConfigurator.setUserGetKeyPairFc(() => createKeyPair(key));
+    PocketnetInstanceConfigurator.setUserGetKeyPairFc(() => {
+      const key = sessionManager.getSession(addr)?.privateKey;
+      if (!key) throw new Error("No signing key: the app is locked");
+      return createKeyPair(key);
+    });
   };
 
   // A failed own-profile load was never retried (only logged as non-fatal),
@@ -1257,8 +1345,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
     // RPC cannot cause us to write the first account's profile into the
     // second account's cache slot.
     const requestAddress = address.value;
-    const requestPrivateKey = privateKey.value;
-    configureSdkUser(requestAddress, requestPrivateKey);
+    configureSdkUser(requestAddress);
     // Image URL rewriting list; goes out with the profile once the proxy answered.
     void appInitializer.loadArchivedPeertubeServers();
 
@@ -1603,6 +1690,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
     async (cryptoCredential: string) => {
       try {
         const authData = establishAuthSession(cryptoCredential);
+        if (!(await keepNewSession(authData.address!))) return { data: null, error: tRaw("auth.notSaved") };
         await completeLoginNetwork();
         return { data: authData, error: null };
       } catch (e){
@@ -1657,6 +1745,9 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
 
     // ── 2. Tear down Matrix (before async DB work to stop incoming events) ──
     resetMatrixClientService();
+    abandonMatrixStart();
+    deleteFirstSyncAnswers(logoutAddress);
+    _matrixStartFailures = 0;
     // The next sign-in of this account must log in, not reuse the old token.
     if (logoutAddress) clearCachedMatrixSession(logoutAddress);
     matrixReady.value = false;
@@ -1742,6 +1833,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
       sessionManager.removeSession(logoutAddress);
     }
     syncSessionsFromStorage();
+    await sessionsSaved();
   };
 
   // ── Registration methods ──
@@ -2274,10 +2366,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
       clearMnemonic();
 
       if (!matrixReady.value) {
-        PocketnetInstanceConfigurator.setUserAddress(address.value!);
-        PocketnetInstanceConfigurator.setUserGetKeyPairFc(() =>
-          createKeyPair(privateKey.value!)
-        );
+        configureSdkUser(address.value!);
         try {
           await initMatrix();
         } catch (e) {
@@ -2374,12 +2463,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
     if (!registrationPending.value || registrationPollTimer) return;
 
     // Ensure POCKETNETINSTANCE has user address set
-    if (address.value && privateKey.value) {
-      PocketnetInstanceConfigurator.setUserAddress(address.value);
-      PocketnetInstanceConfigurator.setUserGetKeyPairFc(() =>
-        createKeyPair(privateKey.value!)
-      );
-    }
+    if (address.value && privateKey.value) configureSdkUser(address.value);
 
     // Before resuming poll, check if keys are already on blockchain
     // (registrationPending may be stale from a previous session)
@@ -2519,6 +2603,7 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
       const pk = convertToHexString(keyPair.privateKey);
       sessionManager.addSession(addr, pk);
       syncSessionsFromStorage();
+      if (!(await keepNewSession(addr))) return { error: tRaw("auth.notSaved") };
 
       // Switch to the new account
       await switchAccount(addr);
@@ -2536,9 +2621,11 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
       return;
     }
     // Remove non-active account
+    deleteFirstSyncAnswers(targetAddress);
     backgroundSyncManager.stop(targetAddress);
     sessionManager.removeSession(targetAddress);
     syncSessionsFromStorage();
+    await sessionsSaved();
   };
 
   /** Permanently delete the active account, as Pocketnet does (see
@@ -2622,6 +2709,8 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
       try { blockchainWs.stop(); } catch { /* ignore */ }
       clearWalletRefreshSchedule();
       resetMatrixClientService();
+      abandonMatrixStart();
+      _matrixStartFailures = 0;
       matrixReady.value = false;
       matrixError.value = null;
       matrixKit.value = null;
@@ -2678,6 +2767,9 @@ export const useAuthStore = defineStore(NAMESPACE, () => {
     removeAccount,
     deleteAccount,
     switchAccount,
+    forgetKeysWhileLocked,
+    resumeAfterUnlock,
+    syncSessionsFromStorage,
     /** Get unread count for a background account */
     getBackgroundUnreadCount: (addr: string) => backgroundSyncManager.getUnreadCount(addr),
     clearRegistrationState,

@@ -3,6 +3,7 @@ import { useCallStore, CallStatus } from "@/entities/call";
 import { UserAvatar } from "@/entities/user";
 import { formatDuration } from "@/shared/lib/format";
 import { useCallService } from "../model/call-service";
+import { useCallIdentity } from "../model/use-call-identity";
 import { onIOSPeerAudioPaused } from "../model/audio-watchdog";
 import { isIOS } from "@/shared/lib/platform";
 import { observeRemotePlayout } from "../model/ios-outgoing-audio-routing";
@@ -185,8 +186,7 @@ interface TileData {
   mirror: boolean;
 }
 
-const peerName = computed(() => callStore.activeCall?.peerName ?? "");
-const peerAddress = computed(() => callStore.activeCall?.peerAddress ?? "");
+const { name: peerName, address: peerAddress } = useCallIdentity();
 const myAddress = computed(() => "");
 
 // Mirror the local self-view ONLY when the active camera is user-facing
@@ -522,6 +522,7 @@ const isAnyScreenSharing = computed(
       <div
         v-if="show"
         ref="callContainerRef"
+        data-lock-layer
         class="call-container fixed inset-0 z-50 flex flex-col"
         @mousemove="showControls"
         @click="showControls"
@@ -551,7 +552,7 @@ const isAnyScreenSharing = computed(
             <div class="flex items-center" :class="isMobile ? 'gap-2' : 'gap-3'">
               <UserAvatar
                 v-if="callStore.activeCall"
-                :address="callStore.activeCall.peerAddress"
+                :address="peerAddress"
                 size="sm"
               />
               <div class="text-center">
@@ -559,7 +560,7 @@ const isAnyScreenSharing = computed(
                   class="font-semibold text-white leading-tight"
                   :class="isMobile ? 'text-xs max-w-[160px] truncate' : 'text-sm'"
                 >
-                  {{ callStore.activeCall?.peerName }}
+                  {{ peerName }}
                 </div>
                 <div class="text-xs text-white/60 tabular-nums leading-tight">
                   {{ statusText }}
@@ -595,13 +596,13 @@ const isAnyScreenSharing = computed(
               <div class="call-pulse-ring-delay absolute -inset-6 rounded-full" />
               <UserAvatar
                 v-if="callStore.activeCall"
-                :address="callStore.activeCall.peerAddress"
+                :address="peerAddress"
                 size="xl"
               />
             </div>
             <div class="text-center">
               <div class="text-xl font-semibold text-white">
-                {{ callStore.activeCall?.peerName }}
+                {{ peerName }}
               </div>
               <div class="mt-1 text-sm text-white/50 tabular-nums">
                 {{ statusText }}
@@ -637,7 +638,7 @@ const isAnyScreenSharing = computed(
                   <div class="call-pulse-ring absolute -inset-3 rounded-full" />
                   <UserAvatar
                     v-if="callStore.activeCall"
-                    :address="callStore.activeCall.peerAddress"
+                    :address="peerAddress"
                     size="xl"
                   />
                 </div>
@@ -655,7 +656,7 @@ const isAnyScreenSharing = computed(
               >
                 <UserAvatar
                   v-if="callStore.activeCall"
-                  :address="callStore.activeCall.peerAddress"
+                  :address="peerAddress"
                   size="xl"
                 />
                 <div class="mt-4 text-sm text-white/40">

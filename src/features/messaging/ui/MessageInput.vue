@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { ref, nextTick, watch, computed, onBeforeUnmount, onMounted } from "vue";
+import { ref, nextTick, watch, computed, onBeforeUnmount } from "vue";
 import { useChatStore, MessageType } from "@/entities/chat";
 import { useThemeStore } from "@/entities/theme";
 import { stripMentionAddresses, stripBastyonLinks } from "@/shared/lib/message-format";
-import { getDraft, saveDraft, clearDraft } from "@/shared/lib/drafts";
+import { clearDraft, getDraft, onReturnedToDraft, putInFront, returnToDraft, saveDraft } from "@/shared/lib/drafts";
 import { useMessages } from "../model/use-messages";
+import { useChatForward } from "../model/use-chat-forward";
 import { useLinkPreview } from "../model/use-link-preview";
 import { interruptVoicePlayback } from "../model/use-audio-playback";
 import { useI18n } from "@/shared/lib/i18n";
@@ -16,6 +17,7 @@ import AttachmentPanel from "./AttachmentPanel.vue";
 import MediaPreview from "./MediaPreview.vue";
 import PollCreator from "./PollCreator.vue";
 import SendErrorBanner from "./SendErrorBanner.vue";
+import OutboxStuckBanner from "./OutboxStuckBanner.vue";
 import { useVoiceRecorder } from "../model/use-voice-recorder";
 import { useVideoCircleRecorder } from "../model/use-video-circle-recorder";
 import { useMentionAutocomplete } from "../model/use-mention-autocomplete";
@@ -25,18 +27,16 @@ import { useResolvedRoomName } from "@/entities/chat/lib/use-resolved-room-name"
 import { shouldSendOnEnter } from "../model/enter-key-behavior";
 import { isSendButtonVisible, isSendButtonDisabled } from "../model/send-button-state";
 import { insertEmojiAtCursor } from "../model/emoji-insertion";
-import { resolveForwardTextBody } from "../model/forward-text-body";
 import { deriveInputLayout } from "../model/input-layout";
+import { useInputBarHeight } from "../model/use-input-bar-height";
 import { isPeerKeysOk } from "../model/peer-keys-ok";
 import { isNative } from "@/shared/lib/platform";
+import { appLocked } from "@/shared/lib/app-lock";
 import {
   requestFocus,
   requestFocusNextTick,
   releaseFocus,
 } from "@/shared/lib/keyboard";
-import { readShareUriAsBlob } from "@/shared/lib/share-target";
-import { sendExternalShareFiles } from "../model/send-external-share";
-import { narrowExternalShareForward } from "@/entities/chat/lib/external-share-forward";
 import { BLANK_VIDEO_POSTER } from "@/shared/lib/video-poster";
 import { isOverUploadLimit } from "@/shared/lib/media-upload-limit";
 import { SendError } from "../model/send-errors";
@@ -61,18 +61,19 @@ const chatStore = useChatStore();
 const themeStore = useThemeStore();
 const { t } = useI18n();
 const { toast } = useToast();
-const { sendMessage, sendFile, sendImage, sendAudio, sendVideoCircle, sendReply, sendForward, forwardMessages, editMessage, setTyping, sendPoll, sendGif } = useMessages();
+const messaging = useMessages();
+const { sendMessage, sendFile, sendImage, sendAudio, sendVideoCircle, sendReply, editMessage, setTyping, sendPoll, sendGif, sendRemoteImage } = messaging;
+const { sendChatForward } = useChatForward(messaging);
 const mediaUpload = useMediaUpload();
 
 /** Drop oversized picks before preview/send — homeserver rejects above 25 MB. */
-const takeUploadableFiles = (list: FileList | File[]): File[] => {
-  const files = Array.from(list);
+const takeUploadableFiles = (files: File[]): File[] => {
   const allowed: File[] = [];
   let rejected = 0;
   for (const file of files) {
     if (isOverUploadLimit(file.size)) {
       rejected += 1;
-      console.warn(`[MessageInput] File too large: ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
+      console.warn(`[MessageInput] File too large: ${file.type} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
     } else {
       allowed.push(file);
     }
@@ -85,19 +86,46 @@ const takeUploadableFiles = (list: FileList | File[]): File[] => {
   return allowed;
 };
 
-const pasteDrop = usePasteDrop({
-  onMediaFiles: (files) => {
-    const allowed = takeUploadableFiles(files);
-    if (allowed.length) mediaUpload.addFiles(allowed);
-  },
-  onOtherFiles: async (files) => {
-    const allowed = takeUploadableFiles(files);
-    if (!allowed.length) return;
-    sending.value = true;
-    try { await Promise.allSettled(allowed.map((file) => sendFile(file))); }
-    finally { sending.value = false; }
-  },
-});
+// What the user picks, records or writes for a chat goes to that chat. A tap on a
+// notification can open another one at any moment, also behind a full-screen
+// preview or the file picker of the phone.
+
+/** The chat of the pictures and videos in the preview. */
+const mediaRoomId = ref<string | null>(null);
+
+/** Pictures and videos: shown full screen before they are sent. */
+const addMediaFiles = (files: File[], roomId = chatStore.activeRoomId) => {
+  if (mustWaitForForward(roomId)) return;
+  const allowed = takeUploadableFiles(files);
+  if (!allowed.length) return;
+  if (mediaUpload.files.value.length === 0) mediaRoomId.value = roomId;
+  mediaUpload.addFiles(allowed);
+};
+
+/** The outbox sends in the order of saving: one is saved after the other, and one
+ *  that fails does not stop the rest. Resolves to what was saved. */
+const sendInOrder = async (sends: (() => Promise<boolean>)[]): Promise<boolean[]> => {
+  const saved: boolean[] = [];
+  for (const send of sends) {
+    saved.push(await send().catch((e) => {
+      console.error("[MessageInput] Could not send a file:", e);
+      return false;
+    }));
+  }
+  return saved;
+};
+
+/** Other files go out at once: they are only saved here, the outbox uploads them. */
+const sendOtherFiles = async (files: File[], roomId = chatStore.activeRoomId) => {
+  if (!roomId || mustWaitForForward(roomId)) return;
+  const allowed = takeUploadableFiles(files);
+  if (!allowed.length) return;
+  sending.value = true;
+  try { await sendInOrder(allowed.map((file) => () => sendFile(file, { roomId }))); }
+  finally { sending.value = false; }
+};
+
+const pasteDrop = usePasteDrop({ onMediaFiles: addMediaFiles, onOtherFiles: sendOtherFiles });
 const voiceRecorder = useVoiceRecorder();
 const videoRecorder = useVideoCircleRecorder();
 const isVideoMode = ref(false);
@@ -124,20 +152,26 @@ const resetTypingTimers = () => {
 };
 
 // --- Drafts ---
+/** The chat the text in the field was typed for. */
+let draftRoomId: string | null = null;
 let draftTimer: ReturnType<typeof setTimeout> | undefined;
-watch(text, (val) => {
+
+/** The text of an edit is not a draft: it would go out again as a new message. */
+const keepDraft = () => {
   clearTimeout(draftTimer);
-  draftTimer = setTimeout(() => {
-    const roomId = chatStore.activeRoomId;
-    if (roomId) saveDraft(roomId, val);
-  }, 500);
+  if (draftRoomId && !chatStore.editingMessage) saveDraft(draftRoomId, text.value);
+};
+
+watch(text, () => {
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(keepDraft, 500);
 });
 
 watch(
   () => chatStore.activeRoomId,
   (newId, oldId) => {
     if (oldId) {
-      saveDraft(oldId, text.value);
+      keepDraft();
       // Stop typing in the room we're leaving — otherwise the indicator
       // hangs on peers' screens until the server-side timeout (~20–30s).
       // Pass oldId explicitly: chatStore.activeRoomId already points to newId here.
@@ -145,43 +179,29 @@ watch(
         setTyping(false, oldId);
         resetTypingTimers();
       }
-      // Don't save forward back to the source room — forward travels to target only
-      const fwd = chatStore.forwardingMessage;
-      if (fwd && fwd.roomId !== oldId) {
-        chatStore.saveForwardDraft(oldId);
-      }
-      // Mirror the singular rule for the bulk array: if the user is leaving a
-      // room that's NOT the source of the selection, stash the draft for it.
-      if (chatStore.forwardingMessages.length > 0) {
-        const srcId = chatStore.forwardingMessages[0].roomId;
-        if (oldId !== srcId) chatStore.saveBulkForwardDraft(oldId);
-      }
     }
+    draftRoomId = newId;
     text.value = newId ? getDraft(newId) : "";
     mention.clearMentions();
     chatStore.editingMessage = null;
     chatStore.replyingTo = null;
-    if (newId) {
-      chatStore.restoreForwardDraft(newId);
-      chatStore.restoreBulkForwardDraft(newId);
-    } else {
-      chatStore.forwardingMessage = null;
-      chatStore.forwardingMessages = [];
-    }
     nextTick(() => { if (textareaRef.value) textareaRef.value.style.height = "auto"; });
   },
   { immediate: true }
 );
 
-const saveDraftOnBlur = () => {
-  const roomId = chatStore.activeRoomId;
-  if (roomId) saveDraft(roomId, text.value);
-};
+// While an edit occupies the field, the text waits in the draft: closeEdit shows it.
+onBeforeUnmount(onReturnedToDraft((roomId, unsent) => {
+  if (roomId !== draftRoomId || chatStore.editingMessage) return;
+  text.value = putInFront(unsent, text.value);
+  nextTick(() => autoGrow());
+}));
 
 onBeforeUnmount(() => {
-  const roomId = chatStore.activeRoomId;
-  if (roomId) saveDraft(roomId, text.value);
-  // Stop typing on unmount — same reason as in the activeRoomId watcher.
+  keepDraft();
+  // Stop typing on unmount — same reason as in the activeRoomId watcher. Leaving
+  // the chat unmounts the composer before that watcher has run.
+  const roomId = draftRoomId;
   if (roomId && (typingTimeout || lastTypingSent > 0)) {
     setTyping(false, roomId);
   }
@@ -190,19 +210,20 @@ onBeforeUnmount(() => {
     clearTimeout(peerKeysGraceTimer);
     peerKeysGraceTimer = null;
   }
+  // Leaving the chat switches the microphone and the camera off.
+  clearHoldTimer();
+  voiceRecorder.dispose();
+  videoRecorder.dispose();
   // Clean up any lingering recording mouse/move listeners
   document.removeEventListener("mouseup", handleGlobalMouseUp);
   document.removeEventListener("mousemove", handleGlobalMouseMove);
-  // Stop tracking input bar height + clear the CSS custom property so the
-  // picker doesn't reference a stale value on the next chat mount.
-  inputResizeObserver?.disconnect();
-  inputResizeObserver = null;
-  document.documentElement.style.removeProperty("--message-input-height");
 });
 
 // --- Edit/reply ---
-watch(() => chatStore.editingMessage, (editing) => {
+watch(() => chatStore.editingMessage, (editing, previous) => {
   if (editing) {
+    // Comes back when the edit is closed.
+    if (draftRoomId && !previous) saveDraft(draftRoomId, text.value);
     text.value = editing.content;
     nextTick(() => {
       autoGrowSync();
@@ -257,16 +278,37 @@ const peerKeysOk = computed(() => {
   });
 });
 
+const isEditing = computed(() => !!chatStore.editingMessage);
+
+/** The forward addressed to this chat, until everything of it is in the outbox. */
+const chatForward = computed(() => (chatStore.activeRoomId ? chatStore.getForwardDraft(chatStore.activeRoomId) : null));
+
+/** Send was tapped: the originals are being downloaded, converted and queued. */
+const isForwardRunning = computed(() => !!chatStore.activeRoomId && chatStore.isForwardRunning(chatStore.activeRoomId));
+
+/** An edit or a reply covers the forward bar, and Send sends what the bar shows. */
+const isForwardShown = computed(() => !isEditing.value && !chatStore.replyingTo);
+const showForwardPreview = computed(() => isForwardShown.value && !!chatForward.value?.single);
+/** Several selected messages (Telegram-style: "Forward N messages — From: A, B, C"). */
+const showBulkForwardPreview = computed(() => isForwardShown.value && !!chatForward.value?.batch.length);
+
+/** The messages of a chat leave in the order of the taps: what is sent now would
+ *  overtake the forward this chat is still preparing. Other chats are free. */
+const mustWaitForForward = (roomId = chatStore.activeRoomId): boolean => {
+  if (!roomId || !chatStore.isForwardRunning(roomId)) return false;
+  toast(t("forward.waitOrCancel"), "info");
+  return true;
+};
+
 // External share = user picked Forta from Android Share Sheet and chose this
 // room. Bypass peerKeysOk gate (Session 48 / #717 #710 #706): SyncEngine
 // retries the send with exponential backoff while peer keys propagate, and on
 // terminal failure the bubble lands as "failed" with a visible retry — both
 // are strictly better than the previous silent Send-tap-does-nothing UX.
-const isExternalShareActive = computed(() => chatStore.forwardingMessage?.isExternalShare === true);
+const isExternalShareActive = computed(() => showForwardPreview.value && !!chatForward.value?.single?.isExternalShare);
 
-const isEditing = computed(() => !!chatStore.editingMessage);
-
-const cancelEdit = () => {
+/** The field shows again what was typed before the edit. */
+const closeEdit = () => {
   chatStore.editingMessage = null;
   const roomId = chatStore.activeRoomId;
   text.value = roomId ? getDraft(roomId) : "";
@@ -318,6 +360,8 @@ const handleSend = async () => {
   // SyncEngine queues the op. Without this branch the Send tap was a silent
   // no-op for fresh DMs where peer keys haven't propagated yet (Session 48).
   if (!isExternalShareActive.value && !peerKeysOk.value) return;
+  // An edit changes a message that has its place already.
+  if (!isEditing.value && mustWaitForForward()) return;
   const rawText = mention.resolveText();
   const savedText = text.value;
 
@@ -325,7 +369,7 @@ const handleSend = async () => {
   text.value = "";
   mention.clearMentions();
   const roomId = chatStore.activeRoomId;
-  if (roomId) clearDraft(roomId);
+  if (roomId && !isEditing.value) clearDraft(roomId);
   setTyping(false);
   resetTypingTimers();
   nextTick(() => { if (textareaRef.value) textareaRef.value.style.height = "auto"; });
@@ -334,101 +378,16 @@ const handleSend = async () => {
   try {
     if (isEditing.value) {
       editMessage(chatStore.editingMessage!.id, rawText);
-      chatStore.editingMessage = null;
+      closeEdit();
       inserted = true;
-    } else if (showBulkForwardPreview.value && chatStore.activeRoomId) {
-      // Bulk forward (multi-select) — optional caption first, then the batch.
-      // Telegram-style: caption lands in the target room as its own message,
-      // then all N forwarded messages follow in source-timestamp order.
-      const targetRoomId = chatStore.activeRoomId;
-      // Snapshot before cancel — forwardMessages must not depend on the
-      // target room's activeMessages (source selection lives elsewhere).
-      const sources = [...chatStore.forwardingMessages];
-      const ids = sources.map((m) => m.id);
-      const withSenderInfo = chatStore.bulkForwardWithSenderInfo;
-      if (rawText.trim()) {
-        await sendMessage(rawText, linkPreview.dismissed.value);
-      }
-      const fwdResult = await forwardMessages(ids, targetRoomId, {
-        withSenderInfo,
-        sources,
-      });
-      if (fwdResult.succeeded === 0) {
-        toast(t("forward.sendFailed"), "error");
-        // Keep the bulk draft so the user can retry without re-selecting.
-        inserted = false;
-      } else {
-        if (fwdResult.failed > 0) {
-          toast(t("forward.resultSummary", {
-            succeeded: fwdResult.succeeded,
-            total: ids.length,
-          }), "error");
-        }
-        chatStore.cancelBulkForward(targetRoomId);
-        inserted = true;
-      }
-    } else if (chatStore.forwardingMessage) {
-      const fwd = chatStore.forwardingMessage;
-
-      // External share with file(s): upload them directly instead of a text
-      // forward. readShareUriAsBlob reads native paths / content:// URIs that
-      // a plain WebView fetch() can't open (#650).
-      if (fwd.isExternalShare && fwd.fileInfo?.url) {
-        const files = fwd.externalFiles?.length ? fwd.externalFiles : [fwd.fileInfo];
-        const { sent, failedFiles } = await sendExternalShareFiles(files, rawText, {
-          readBlob: readShareUriAsBlob,
-          sendImage,
-          sendFile,
-          sendText: (body) => sendMessage(body, linkPreview.dismissed.value),
-        });
-        // Without a visible toast the user just sees the Send tap "do
-        // nothing" — surface every failure so they can retry (#710 #706).
-        if (failedFiles.length > 0) toast(t("share.sendFailed"), "error");
-        inserted = sent > 0;
-        if (failedFiles.length === 0) {
-          chatStore.cancelForward();
-        } else if (sent > 0) {
-          // Keep only what failed: the next Send retries those files without
-          // re-sending the caption or the files that already went out.
-          chatStore.forwardingMessage = narrowExternalShareForward(fwd, failedFiles);
-        }
-      } else {
-        const forwardMeta = fwd.withSenderInfo
-          ? { senderId: fwd.senderId, senderName: fwd.senderName }
-          : undefined;
-        const isMedia = fwd.type !== MessageType.text && !!fwd.fileInfo;
-        if (isMedia) {
-          // Media forward — re-upload the original blob so the recipient
-          // receives a real m.image/m.file/m.audio event instead of a text
-          // body «Image» without attachment (the pre-fix bug behind #311,
-          // #702). The caption (if user typed any) lands as the body.
-          inserted = await sendForward(rawText, forwardMeta, {
-            type: fwd.type,
-            fileInfo: fwd.fileInfo!,
-            sourceMessageId: fwd.id,
-            roomId: fwd.roomId,
-            // Pass through the source event's sender + timestamp so the
-            // decrypt path uses the right event-shape. Falls back to
-            // Date.now() / forwardMeta when ForwardingMessage is synthetic
-            // (e.g. channel-post forward — but those go through text path).
-            sourceSenderId: fwd.senderId,
-            sourceTimestamp: fwd.sourceTimestamp ?? Date.now(),
-          });
-          if (inserted === false) {
-            // sendForward returns false when the source blob is unavailable
-            // (revoked local URL, missing decryption keys, network/region
-            // block on the mxc download). Tell the user explicitly — the
-            // forward sheet just closed and they'd otherwise think it worked.
-            toast(t("forward.mediaFailed"), "error", 5000);
-          }
-        } else {
-          const forwardContent = resolveForwardTextBody(rawText, fwd.content, forwardPreviewText.value);
-          inserted = await sendForward(forwardContent, forwardMeta);
-        }
-        if (inserted !== false) chatStore.cancelForward();
-      }
     } else if (chatStore.replyingTo) {
       inserted = await sendReply(rawText, linkPreview.dismissed.value);
+    } else if (roomId && chatForward.value) {
+      inserted = await sendChatForward(
+        roomId,
+        { text: rawText, noPreview: linkPreview.dismissed.value },
+        forwardPreviewText.value,
+      );
     } else {
       inserted = await sendMessage(rawText, linkPreview.dismissed.value);
     }
@@ -437,12 +396,8 @@ const handleSend = async () => {
     inserted = false;
   }
 
-  // If message was NOT inserted into UI at all, restore the text so the user doesn't lose it
-  if (inserted === false) {
-    text.value = savedText;
-    if (roomId) saveDraft(roomId, savedText);
-    nextTick(() => autoGrow());
-  }
+  // If message was NOT inserted into UI at all, restore the text so the user doesn't lose it.
+  if (inserted === false && roomId) returnToDraft(roomId, savedText);
 };
 
 const handleKeydown = (e: KeyboardEvent) => {
@@ -480,13 +435,18 @@ const handleInput = () => {
 
 // --- Attachment/polls ---
 const showAttachmentPanel = ref(false);
-const showPollCreator = ref(false);
-const handleCreatePoll = (question: string, options: string[]) => { showPollCreator.value = false; sendPoll(question, options); };
+/** The chat a poll is being written for. */
+const pollRoomId = ref<string | null>(null);
+const handleCreatePoll = (question: string, options: string[]) => {
+  if (pollRoomId.value) sendPoll(question, options, pollRoomId.value);
+  pollRoomId.value = null;
+};
 const attachBtnRef = ref<HTMLElement>();
 const attachmentPanelPos = ref({ x: 0, y: 0 });
 const photoInputRef = ref<HTMLInputElement>();
 
 const toggleAttachmentPanel = () => {
+  if (mustWaitForForward()) return;
   if (attachBtnRef.value) {
     const rect = attachBtnRef.value.getBoundingClientRect();
     attachmentPanelPos.value = { x: rect.left + rect.width / 2, y: rect.top };
@@ -494,48 +454,42 @@ const toggleAttachmentPanel = () => {
   showAttachmentPanel.value = !showAttachmentPanel.value;
 };
 
-const openFilePicker = () => { fileInputRef.value?.click(); };
-const openPhotoPicker = () => { photoInputRef.value?.click(); };
+/** The chat the file picker of the phone was opened for. */
+let pickerRoomId: string | null | undefined;
+const openPicker = (input?: HTMLInputElement) => {
+  pickerRoomId = chatStore.activeRoomId;
+  input?.click();
+};
+const openFilePicker = () => openPicker(fileInputRef.value);
+const openPhotoPicker = () => openPicker(photoInputRef.value);
 
-const handlePhotoSelect = (e: Event) => {
-  const target = e.target as HTMLInputElement;
-  if (!target.files?.length) return;
-  const allowed = takeUploadableFiles(target.files);
-  if (allowed.length) mediaUpload.addFiles(allowed);
-  target.value = "";
+/** The picked files. The input is emptied, so the same file can be picked again. */
+const takePickedFiles = (e: Event): File[] => {
+  const input = e.target as HTMLInputElement;
+  const files = Array.from(input.files ?? []);
+  input.value = "";
+  return files;
 };
 
-const handleFileSelect = async (e: Event) => {
-  const target = e.target as HTMLInputElement;
-  if (!target.files?.length) return;
-  sending.value = true;
-  try {
-    const allowed = takeUploadableFiles(target.files);
-    // Multi-pick: kick off every send concurrently. Each call only does an
-    // optimistic Dexie insert + enqueue; the real upload is serialised by
-    // SyncEngine. allSettled keeps one failed enqueue from blocking the rest.
-    if (allowed.length) {
-      await Promise.allSettled(allowed.map((file) => sendFile(file)));
-    }
-  } finally { sending.value = false; target.value = ""; }
-};
+const handlePhotoSelect = (e: Event) => addMediaFiles(takePickedFiles(e), pickerRoomId);
+const handleFileSelect = (e: Event) => sendOtherFiles(takePickedFiles(e), pickerRoomId);
 
 const handleMediaSend = async () => {
-  if (mediaUpload.files.value.length === 0) return;
+  const roomId = mediaRoomId.value;
+  const files = [...mediaUpload.files.value];
+  if (!roomId || files.length === 0 || mediaUpload.sending.value) return;
   mediaUpload.sending.value = true;
+  const caption = mediaUpload.caption.value.trim();
+  const captionAbove = mediaUpload.captionAbove.value;
+  // The caption travels on the last file, so the chat reads as a single gallery.
+  // A video cannot carry one: then it follows as a message of its own.
+  const captioned = files.at(-1)?.type === "image" ? files.at(-1) : undefined;
   try {
-    const files = mediaUpload.files.value;
-    // Caption travels on the LAST file so the chat reads as a single
-    // gallery; precompute the index here and dispatch the rest in parallel.
-    const lastIdx = files.length - 1;
-    await Promise.allSettled(
-      files.map((f, i) => {
-        const captionOpts = i === lastIdx && mediaUpload.caption.value
-          ? { caption: mediaUpload.caption.value, captionAbove: mediaUpload.captionAbove.value }
-          : {};
-        return f.type === "image" ? sendImage(f.file, captionOpts) : sendFile(f.file);
-      }),
-    );
+    const saved = await sendInOrder(files.map((f) => () => f.type === "image"
+      ? sendImage(f.file, { roomId, ...(caption && f === captioned ? { caption, captionAbove } : {}) })
+      : sendFile(f.file, { roomId })));
+    const isCaptionSaved = !caption || (captioned ? saved.at(-1) : await sendMessage(caption, false, roomId));
+    if (!isCaptionSaved) returnToDraft(roomId, caption);
   } finally { mediaUpload.clear(); }
 };
 
@@ -551,24 +505,6 @@ const replyInputPreviewText = computed(() => {
   if (reply.type === MessageType.file) return reply.content || "File";
   const t = stripBastyonLinks(stripMentionAddresses(reply.content, (id) => chatStore.getLocalAlias(id)));
   return (t.length > 100 ? t.slice(0, 100) + "\u2026" : t) || "...";
-});
-
-/** Show forward preview only after user picked a target (not while still in source room with picker open) */
-const showForwardPreview = computed(() => {
-  const fwd = chatStore.forwardingMessage;
-  if (!fwd) return false;
-  // Hide in source room — preview only shows in the target room
-  return chatStore.activeRoomId !== fwd.roomId;
-});
-
-/** Bulk preview appears when the user has picked a target for a multi-select
- *  forward (Telegram-style: "Forward N messages — From: A, B, C"). Hidden in
- *  the source room since that's just the selection you came from. */
-const showBulkForwardPreview = computed(() => {
-  const msgs = chatStore.forwardingMessages;
-  if (msgs.length === 0) return false;
-  const srcId = msgs[0].roomId;
-  return chatStore.activeRoomId !== srcId;
 });
 
 // Forward caption: focus only after the target chat is active (preview
@@ -587,29 +523,30 @@ watch(
   },
 );
 
+const isSendBusy = computed(() => sending.value || (isForwardRunning.value && !isEditing.value));
 const sendButtonVisible = computed(() => isSendButtonVisible({
   text: text.value,
-  sending: sending.value,
+  sending: isSendBusy.value,
   showForwardPreview: showForwardPreview.value,
   showBulkForwardPreview: showBulkForwardPreview.value,
   peerKeysOk: peerKeysOk.value,
 }));
 const sendButtonDisabled = computed(() => isSendButtonDisabled({
   text: text.value,
-  sending: sending.value,
+  sending: isSendBusy.value,
   showForwardPreview: showForwardPreview.value,
   showBulkForwardPreview: showBulkForwardPreview.value,
   peerKeysOk: peerKeysOk.value,
   isExternalShare: isExternalShareActive.value,
 }));
 
-const bulkForwardCount = computed(() => chatStore.forwardingMessages.length);
+const bulkForwardCount = computed(() => chatForward.value?.batch.length ?? 0);
 
 /** Unique sender display names across the selection, truncated for the bar. */
 const bulkForwardSenderNames = computed(() => {
   const seen = new Set<string>();
   const names: string[] = [];
-  for (const m of chatStore.forwardingMessages) {
+  for (const m of chatForward.value?.batch ?? []) {
     const senderId = m.forwardedFrom?.senderId ?? m.senderId;
     if (seen.has(senderId)) continue;
     seen.add(senderId);
@@ -620,16 +557,23 @@ const bulkForwardSenderNames = computed(() => {
   return names.join(", ");
 });
 
+/** First line of the bar: what happens to the forward now, else whose or how many. */
+const forwardTitle = computed(() => {
+  if (isForwardRunning.value) return t("forward.sending");
+  if (bulkForwardCount.value > 0) return t("forward.bulkTitle", { count: bulkForwardCount.value });
+  return (chatForward.value?.withSenderInfo && chatForward.value.single?.senderName) || t("forward.message");
+});
+
 const bulkForwardPreviewText = computed(() => {
   // First message's body, clipped — gives visual continuity with singular bar.
-  const first = chatStore.forwardingMessages[0];
+  const first = chatForward.value?.batch[0];
   if (!first) return "";
   const txt = stripBastyonLinks(stripMentionAddresses(first.content, (id) => chatStore.getLocalAlias(id)));
   return (txt.length > 100 ? txt.slice(0, 100) + "\u2026" : txt) || "...";
 });
 
 const forwardPreviewText = computed(() => {
-  const fwd = chatStore.forwardingMessage;
+  const fwd = chatForward.value?.single;
   if (!fwd) return "";
   if (fwd.externalFiles && fwd.externalFiles.length > 1) {
     return t("share.filesCount", { count: fwd.externalFiles.length });
@@ -645,39 +589,23 @@ const forwardPreviewText = computed(() => {
 
 // Forward cancel confirmation
 const { resolve: resolveRoomName } = useResolvedRoomName();
-const forwardSourceRoomName = computed(() => {
-  // Bulk takes precedence when active — all selected messages share one source room.
-  if (chatStore.forwardingMessages.length > 0) {
-    const srcId = chatStore.forwardingMessages[0].roomId;
-    const room = chatStore.rooms.find(r => r.id === srcId);
-    return room ? resolveRoomName(room) : "";
-  }
-  const fwd = chatStore.forwardingMessage;
-  if (!fwd) return "";
-  const room = chatStore.rooms.find(r => r.id === fwd.roomId);
+const roomName = (roomId?: string | null): string => {
+  const room = chatStore.rooms.find(r => r.id === roomId);
   return room ? resolveRoomName(room) : "";
-});
+};
+// All selected messages share one source room.
+const forwardSourceRoomName = computed(() => roomName((chatForward.value?.single ?? chatForward.value?.batch[0])?.roomId));
 const showCancelForwardConfirm = ref(false);
 
 const cancelForward = () => {
   showCancelForwardConfirm.value = true;
 };
 
-// Same confirm-modal UX for bulk — shared flag, bulk branch decided by
-// the presence of forwardingMessages at confirmation time.
-const cancelBulkForward = () => {
-  showCancelForwardConfirm.value = true;
-};
-
-const isCancellingBulkForward = computed(() => chatStore.forwardingMessages.length > 0);
+const isCancellingBulkForward = computed(() => bulkForwardCount.value > 0);
 
 const confirmCancelForward = () => {
   showCancelForwardConfirm.value = false;
-  if (isCancellingBulkForward.value) {
-    chatStore.cancelBulkForward();
-  } else {
-    chatStore.cancelForward();
-  }
+  if (chatStore.activeRoomId) chatStore.dropForwardDraft(chatStore.activeRoomId);
 };
 
 const dismissCancelForward = () => {
@@ -688,8 +616,15 @@ const dismissCancelForward = () => {
 const showForwardOptions = ref(false);
 
 const openForwardOptions = () => {
+  if (isForwardRunning.value) return; // sent as it was at the tap
   showForwardOptions.value = !showForwardOptions.value;
 };
+
+// Both are about the forward on screen: gone with it, or with its chat.
+watch([() => chatStore.activeRoomId, () => !!chatForward.value], () => {
+  showForwardOptions.value = false;
+  showCancelForwardConfirm.value = false;
+});
 
 // Close forward options on click outside
 const onDocumentClick = (e: MouseEvent) => {
@@ -702,45 +637,42 @@ watch(showForwardOptions, (v) => {
 });
 
 const toggleSenderInfo = () => {
-  // Route to whichever forward session is active. Popup is shared between
-  // singular and bulk preview bars, so the toggle must reflect the right mode.
-  if (showBulkForwardPreview.value) {
-    chatStore.bulkForwardWithSenderInfo = !chatStore.bulkForwardWithSenderInfo;
-    return;
-  }
-  if (chatStore.forwardingMessage) {
-    chatStore.forwardingMessage.withSenderInfo = !chatStore.forwardingMessage.withSenderInfo;
-  }
+  if (chatStore.activeRoomId) chatStore.toggleForwardSender(chatStore.activeRoomId);
 };
 
-/** True when sender-info attribution is currently ON for the active forward
- *  session (bulk takes precedence over singular, matching preview priority). */
-const forwardSenderInfoEnabled = computed(() => {
-  if (showBulkForwardPreview.value) return chatStore.bulkForwardWithSenderInfo;
-  return chatStore.forwardingMessage?.withSenderInfo ?? false;
-});
+const forwardSenderInfoEnabled = computed(() => chatForward.value?.withSenderInfo ?? false);
 
 const changeForwardTarget = () => {
   showForwardOptions.value = false;
-  chatStore.forwardPickerRequested = true;
+  if (chatStore.activeRoomId) chatStore.moveForwardDraft(chatStore.activeRoomId);
 };
 
+/** Who gets it, shown while another chat is open. */
+const recipientElsewhere = (roomId: string | null): string => (roomId === chatStore.activeRoomId ? "" : roomName(roomId));
+
 // --- Recording handlers ---
+/** The chat of the recording: the one where it was started. */
+const recordingRoomId = ref<string | null>(null);
+
 const handleVoiceSend = async () => {
+  const roomId = recordingRoomId.value ?? undefined;
   const result = await voiceRecorder.stopAndSend();
-  if (result) await sendAudio(result.file, { duration: result.duration, waveform: result.waveform });
+  if (result) await sendAudio(result.file, { roomId, duration: result.duration, waveform: result.waveform });
 };
 const handleVoicePreviewSend = async () => {
+  const roomId = recordingRoomId.value ?? undefined;
   const result = await voiceRecorder.sendPreview();
-  if (result) await sendAudio(result.file, { duration: result.duration, waveform: result.waveform });
+  if (result) await sendAudio(result.file, { roomId, duration: result.duration, waveform: result.waveform });
 };
 const handleVideoCircleSend = async () => {
+  const roomId = recordingRoomId.value ?? undefined;
   const result = await videoRecorder.stopAndSend();
-  if (result) await sendVideoCircle(result.file, { duration: result.duration });
+  if (result) await sendVideoCircle(result.file, { roomId, duration: result.duration });
 };
 const handleVideoCirclePreviewSend = async () => {
+  const roomId = recordingRoomId.value ?? undefined;
   const result = await videoRecorder.sendPreview();
-  if (result) await sendVideoCircle(result.file, { duration: result.duration });
+  if (result) await sendVideoCircle(result.file, { roomId, duration: result.duration });
 };
 
 // --- Unified record state ---
@@ -752,6 +684,12 @@ const recState = computed<RecState>(() => {
   if (vs === "locked" || vds === "locked") return "locked";
   if (vs === "preview" || vds === "preview") return "preview";
   return "idle";
+});
+
+// Behind the PIN lock no button could stop the microphone. What has been said waits in the preview.
+watch(appLocked, (locked) => {
+  if (!locked || (recState.value !== "recording" && recState.value !== "locked")) return;
+  void (isVideoMode.value ? videoRecorder : voiceRecorder).stopAndPreview();
 });
 
 const recDuration = computed(() =>
@@ -823,6 +761,7 @@ const showRecHint = () => {
 const clearHoldTimer = () => { if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; } };
 
 const startRec = () => {
+  recordingRoomId.value = chatStore.activeRoomId;
   if (isVideoMode.value) videoRecorder.startRecording();
   else voiceRecorder.startRecording();
 };
@@ -869,6 +808,16 @@ const handleRecordTouchEnd = () => {
   sendRec();
 };
 
+/** The system has taken the touch away, for a dialog or a call: no finger will end
+ *  the recording, so it goes on with its own Send and Cancel buttons. */
+const handleRecordTouchCancel = () => {
+  clearHoldTimer();
+  if (isHolding) lockRec();
+  isHolding = false;
+  isLocked = false;
+  isCancelling.value = false;
+};
+
 // Desktop: tap = toggle, hold = record, release = send, drag up = lock
 const mouseStartY = ref(0);
 const mouseStartX = ref(0);
@@ -909,20 +858,6 @@ const handleRecordMouseDown = (e: MouseEvent) => {
 // Root ref for overlay positioning
 const inputRootRef = ref<HTMLElement | null>(null);
 
-// Expose input bar height as a CSS custom property so the emoji picker can
-// dock above it on mobile instead of overlapping the textarea.
-let inputResizeObserver: ResizeObserver | null = null;
-onMounted(() => {
-  if (!inputRootRef.value) return;
-  const update = () => {
-    const h = inputRootRef.value?.getBoundingClientRect().height ?? 0;
-    document.documentElement.style.setProperty("--message-input-height", `${h}px`);
-  };
-  update();
-  inputResizeObserver = new ResizeObserver(update);
-  inputResizeObserver.observe(inputRootRef.value);
-});
-
 // Video circle overlay
 const overlayVideoRef = ref<HTMLVideoElement | null>(null);
 watch(() => videoRecorder.videoStream.value, (stream) => {
@@ -934,21 +869,10 @@ watch(overlayVideoRef, (el) => {
 
 // --- Misc ---
 const showEmojiPicker = ref(false);
+useInputBarHeight(inputRootRef, showEmojiPicker);
 const emojiPickerPos = ref({ x: 0, y: 0 });
 
-defineExpose({
-  addMediaFiles: (files: File[]) => {
-    const allowed = takeUploadableFiles(files);
-    if (allowed.length) mediaUpload.addFiles(allowed);
-  },
-  sendOtherFiles: async (files: File[]) => {
-    const allowed = takeUploadableFiles(files);
-    if (!allowed.length) return;
-    sending.value = true;
-    try { await Promise.allSettled(allowed.map((file) => sendFile(file))); }
-    finally { sending.value = false; }
-  },
-});
+defineExpose({ addMediaFiles, sendOtherFiles });
 
 // WEE-48 / forta-bugs#483, #489: emoji insert preserves cursor position AND
 // fires the same input-side-effects that a real keystroke would. Previously
@@ -990,17 +914,13 @@ const toggleEmojiPicker = (e: MouseEvent) => {
 
 const handleGifSelect = async (gif: { gifUrl: string; width: number; height: number; title: string }) => {
   showEmojiPicker.value = false;
+  if (mustWaitForForward()) return;
   await sendGif(gif.gifUrl, { w: gif.width, h: gif.height, title: gif.title });
 };
 
 const handleKitchenSelect = async (imageUrl: string) => {
-  try {
-    const response = await fetch(imageUrl);
-    if (!response.ok) return;
-    const blob = await response.blob();
-    const file = new File([blob], "emoji-kitchen.png", { type: blob.type || "image/png" });
-    await sendImage(file);
-  } catch (e) { console.error("Failed to send kitchen emoji:", e); }
+  if (mustWaitForForward()) return;
+  await sendRemoteImage(imageUrl, { name: "emoji-kitchen.png", type: "image/png" });
 };
 </script>
 
@@ -1009,6 +929,7 @@ const handleKitchenSelect = async (imageUrl: string) => {
     <!-- Send error banner (WEE-20): permission/upload/queue failures from
          sendFile/sendImage/sendAudio + voice recorder are routed here via
          the send-error bus so they stop disappearing silently. -->
+    <OutboxStuckBanner />
     <SendErrorBanner />
     <!-- Editing bar -->
     <div class="input-bar-grid" :class="{ 'input-bar-grid--open': isEditing }">
@@ -1024,7 +945,7 @@ const handleKitchenSelect = async (imageUrl: string) => {
             <div class="text-xs font-medium text-color-bg-ac">{{ t("message.editing") }}</div>
             <div class="truncate text-xs text-text-on-main-bg-color">{{ chatStore.editingMessage?.content }}</div>
           </div>
-          <button class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-text-on-main-bg-color hover:bg-neutral-grad-0" @click="cancelEdit">
+          <button class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-text-on-main-bg-color hover:bg-neutral-grad-0" @click="closeEdit">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18" /><path d="M6 6l12 12" /></svg>
           </button>
         </div>
@@ -1048,7 +969,7 @@ const handleKitchenSelect = async (imageUrl: string) => {
     </div>
 
     <!-- Forward preview bar -->
-    <div class="input-bar-grid" :class="{ 'input-bar-grid--open': !isEditing && !chatStore.replyingTo && showForwardPreview }">
+    <div class="input-bar-grid" :class="{ 'input-bar-grid--open': showForwardPreview }">
       <div class="input-bar-grid-inner">
         <div class="relative mx-auto flex max-w-6xl items-center gap-2 border-b border-neutral-grad-0 px-3 py-2">
           <button class="flex h-8 w-8 items-center justify-center text-color-bg-ac" @click="openForwardOptions">
@@ -1059,7 +980,7 @@ const handleKitchenSelect = async (imageUrl: string) => {
           <div class="h-8 w-0.5 shrink-0 rounded-full bg-color-bg-ac" />
           <div class="min-w-0 flex-1 cursor-pointer" @click="openForwardOptions">
             <div class="truncate text-xs font-medium text-color-bg-ac">
-              {{ chatStore.forwardingMessage?.withSenderInfo ? (chatStore.forwardingMessage?.senderName || t("forward.message")) : t("forward.message") }}
+              {{ forwardTitle }}
             </div>
             <div class="truncate text-xs text-text-on-main-bg-color">{{ forwardPreviewText }}</div>
           </div>
@@ -1072,7 +993,7 @@ const handleKitchenSelect = async (imageUrl: string) => {
     </div>
 
     <!-- Bulk forward preview bar (Telegram-style: N messages + senders) -->
-    <div class="input-bar-grid" :class="{ 'input-bar-grid--open': !isEditing && !chatStore.replyingTo && !showForwardPreview && showBulkForwardPreview }">
+    <div class="input-bar-grid" :class="{ 'input-bar-grid--open': showBulkForwardPreview }">
       <div class="input-bar-grid-inner">
         <div class="relative mx-auto flex max-w-6xl items-center gap-2 border-b border-neutral-grad-0 px-3 py-2">
           <button class="flex h-8 w-8 items-center justify-center text-color-bg-ac" @click="openForwardOptions">
@@ -1083,10 +1004,10 @@ const handleKitchenSelect = async (imageUrl: string) => {
           <div class="h-8 w-0.5 shrink-0 rounded-full bg-color-bg-ac" />
           <div class="min-w-0 flex-1 cursor-pointer" @click="openForwardOptions">
             <div class="truncate text-xs font-medium text-color-bg-ac">
-              {{ t("forward.bulkTitle", { count: bulkForwardCount }) }}
+              {{ forwardTitle }}
             </div>
             <div class="truncate text-xs text-text-on-main-bg-color">
-              <template v-if="chatStore.bulkForwardWithSenderInfo">
+              <template v-if="forwardSenderInfoEnabled">
                 {{ t("forward.bulkFrom", { names: bulkForwardSenderNames }) }} — {{ bulkForwardPreviewText }}
               </template>
               <template v-else>
@@ -1094,7 +1015,7 @@ const handleKitchenSelect = async (imageUrl: string) => {
               </template>
             </div>
           </div>
-          <button class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-text-on-main-bg-color hover:bg-neutral-grad-0" @click="cancelBulkForward">
+          <button class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-text-on-main-bg-color hover:bg-neutral-grad-0" @click="cancelForward">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18" /><path d="M6 6l12 12" /></svg>
           </button>
         </div>
@@ -1154,6 +1075,7 @@ const handleKitchenSelect = async (imageUrl: string) => {
             </div>
             <div class="flex flex-col gap-2">
               <button
+                v-if="!isForwardRunning"
                 class="w-full rounded-xl bg-neutral-grad-0 py-3 text-sm font-medium text-text-color transition-colors hover:bg-neutral-grad-1"
                 @click="dismissCancelForward(); openForwardOptions()"
               >
@@ -1199,6 +1121,12 @@ const handleKitchenSelect = async (imageUrl: string) => {
       </div>
     </div>
 
+    <!-- A recording goes to the chat where it was started, also from another one -->
+    <div v-if="recState !== 'idle' && recipientElsewhere(recordingRoomId)" data-testid="recording-recipient"
+      class="mx-auto max-w-6xl truncate px-3 pt-2 text-xs text-text-on-main-bg-color">
+      {{ t("composer.recipient", { name: recipientElsewhere(recordingRoomId) }) }}
+    </div>
+
     <!-- === MAIN INPUT ROW — always same height/width, content changes by state === -->
     <div class="relative mx-auto flex max-w-6xl items-center gap-1.5 px-2 py-2">
       <!-- Mention autocomplete -->
@@ -1233,7 +1161,7 @@ const handleKitchenSelect = async (imageUrl: string) => {
           class="flex-1 resize-none rounded-2xl bg-chat-input-bg px-4 py-2.5 text-base leading-[24px] text-text-color outline-none transition-shadow duration-200 placeholder:text-neutral-grad-2 focus:ring-2 focus:ring-color-bg-ac/30"
           :style="{ maxHeight: maxTextareaHeight + 'px', fontSize: '16px' }"
           :disabled="sending" data-keyboard-aware
-          @keydown="handleKeydown" @input="handleInput" @blur="saveDraftOnBlur"
+          @keydown="handleKeydown" @input="handleInput" @blur="keepDraft"
           @compositionupdate="handleInput" @compositionend="handleInput"
           @paste="pasteDrop.handlePaste" @click="mention.onCursorChange()"
         />
@@ -1265,7 +1193,7 @@ const handleKitchenSelect = async (imageUrl: string) => {
           <button v-if="sendButtonVisible" key="send" data-testid="send-button" :aria-label="t('message.sendButton')"
             class="send-btn flex h-10 w-10 min-h-tap min-w-tap shrink-0 items-center justify-center rounded-full bg-color-bg-ac text-white transition-all hover:bg-color-bg-ac-1 disabled:opacity-50"
             :disabled="sendButtonDisabled" @click="handleSend">
-            <svg v-if="sending" class="contain-strict h-5 w-5 animate-spin rounded-full border-2 border-white border-t-transparent" viewBox="0 0 24 24" />
+            <svg v-if="isSendBusy" class="contain-strict h-5 w-5 animate-spin rounded-full border-2 border-white border-t-transparent" viewBox="0 0 24 24" />
             <svg v-else-if="isEditing" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12" /></svg>
             <svg v-else width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" /></svg>
             <!-- Visually hidden name: the WebView passes neither aria-label nor data-testid to
@@ -1285,7 +1213,7 @@ const handleKitchenSelect = async (imageUrl: string) => {
             <button
               class="rec-btn flex h-10 w-10 min-h-tap min-w-tap items-center justify-center rounded-full text-text-on-main-bg-color/60 transition-colors hover:text-text-on-main-bg-color"
               @touchstart.prevent="handleRecordTouchStart" @touchmove="handleRecordTouchMove" @touchend="handleRecordTouchEnd"
-              @mousedown.prevent="handleRecordMouseDown">
+              @touchcancel="handleRecordTouchCancel" @mousedown.prevent="handleRecordMouseDown">
               <transition name="mode-icon" mode="out-in">
                 <svg v-if="isVideoMode" key="cam" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
                   <path d="M23 7l-7 5 7 5V7z" /><rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
@@ -1419,11 +1347,12 @@ const handleKitchenSelect = async (imageUrl: string) => {
 
     <AttachmentPanel :show="showAttachmentPanel" :x="attachmentPanelPos.x" :y="attachmentPanelPos.y" :show-donate="props.showDonate"
       @close="showAttachmentPanel = false" @select-photo="openPhotoPicker" @select-file="openFilePicker"
-      @select-poll="showPollCreator = true" @select-donate="emit('donate')" />
+      @select-poll="pollRoomId = chatStore.activeRoomId" @select-donate="emit('donate')" />
 
-    <PollCreator v-if="showPollCreator" @create="handleCreatePoll" @close="showPollCreator = false" />
+    <PollCreator v-if="pollRoomId" :recipient="recipientElsewhere(pollRoomId)" @create="handleCreatePoll" @close="pollRoomId = null" />
 
-    <MediaPreview :show="mediaUpload.files.value.length > 0" :files="mediaUpload.files.value" :active-index="mediaUpload.activeIndex.value"
+    <MediaPreview :show="mediaUpload.files.value.length > 0" :recipient="recipientElsewhere(mediaRoomId)"
+      :files="mediaUpload.files.value" :active-index="mediaUpload.activeIndex.value"
       :caption="mediaUpload.caption.value" :caption-above="mediaUpload.captionAbove.value" :sending="mediaUpload.sending.value"
       @close="mediaUpload.clear()" @send="handleMediaSend" @update:active-index="mediaUpload.activeIndex.value = $event"
       @update:caption="mediaUpload.caption.value = $event" @update:caption-above="mediaUpload.captionAbove.value = $event"

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { useChatStore } from "@/entities/chat";
+import { hiddenFolderOpen, isAbsentChat, isHiddenChat } from "@/shared/lib/hidden-chats";
 import { requestJoinRoom } from "@/shared/lib/join-room-request";
 
 interface Props {
@@ -15,7 +16,11 @@ const chatStore = useChatStore();
 // room is not peeked here — a matrix-js-sdk peek is one-at-a-time and keeps
 // polling /events, so several cards would cancel each other. The join modal
 // (opened by requestJoinRoom) peeks once, on demand.
-const knownRoom = computed(() => chatStore.rooms.find((r) => r.id === props.roomId) ?? null);
+// A hidden chat looks like an unknown one, unless the hidden chats are open.
+const isKept = computed(() =>
+  isAbsentChat(props.roomId) || (isHiddenChat(props.roomId) && !hiddenFolderOpen.value));
+const knownRoom = computed(() =>
+  (isKept.value ? null : chatStore.rooms.find((r) => r.id === props.roomId) ?? null));
 const avatarError = ref(false);
 
 const displayName = computed(() => knownRoom.value?.name || t("roomLink.unknown"));

@@ -10,6 +10,8 @@ import { checkOtherTabHasCall } from "./call-tab-lock";
 import { isNative } from "@/shared/lib/platform";
 import { consumePendingAnswerCallId, consumePendingRejectCallId, nativeCallBridge } from "@/shared/lib/native-calls";
 import { finalizeCall } from "./finalize-call";
+import { isAbsentChat } from "@/shared/lib/hidden-chats";
+import { nameToShow } from "@/shared/lib/notifications/chat-privacy";
 import { resolveIncomingCallsEnabled } from "@/shared/lib/push/incoming-calls-setting";
 import { clearIncomingCallSeen, isIncomingCallSeen, markIncomingCallSeen } from "./incoming-call-dedup";
 import { refreshPeerNameAsync, resolvePeerInfo } from "./call-peer-info";
@@ -131,6 +133,10 @@ export async function handleIncomingCall(matrixCall: MatrixCall) {
     console.info("[call-service] incoming call ignored, incoming calls are off:", matrixCall.callId);
     return;
   }
+
+  // Under the separate PIN a chat the main one has hidden does not exist. As with
+  // calls switched off, the caller and the other devices go on ringing.
+  if (isAbsentChat(matrixCall.roomId)) return;
 
   // C01 (calls review 2026-10-04): the setup below awaits pending native
   // decisions, the other-tab check and the peer lookup. A second invite that
@@ -338,7 +344,7 @@ async function setUpIncomingCall(matrixCall: MatrixCall) {
     // incoming-ring screen flash through before answerCall() sets
     // status=connecting a moment later.
     launchNativeCallScreen({
-      callerName: peerName,
+      callerName: nameToShow(matrixCall.roomId, peerName),
       callType: callInfo.type,
       callId: matrixCall.callId,
       direction: "incoming",
@@ -392,7 +398,7 @@ async function setUpIncomingCall(matrixCall: MatrixCall) {
     // that path needs a Kotlin-side updateCallerInfo bridge.
     void nativeCallBridge.ensureIncomingCallVisible({
       callId: matrixCall.callId,
-      callerName: peerName,
+      callerName: nameToShow(matrixCall.roomId, peerName),
       roomId: matrixCall.roomId ?? "",
       hasVideo: callInfo.type === "video",
     });

@@ -20,12 +20,12 @@
  *   - Call `setupDeepLinkHandler()` synchronously in `main.ts`, before any
  *     await. This wires up the Capacitor / Electron listener (and on iOS, also
  *     drains the cold-start launch URL).
- *   - Call `registerDeepLinkHandlers({ onInvite, onJoin })` once the router
+ *   - Call `registerDeepLinkHandlers({ onInvite, onJoin, … })` once the router
  *     (and, if needed, auth/Matrix) can act on a deep link. Any URLs that
  *     arrived while we were still booting are delivered immediately.
  */
 
-import { parseDeepLink, type InviteTarget, type JoinTarget } from "@/shared/lib/parse-invite-url";
+import { parseDeepLink, type InviteTarget, type JoinTarget, type PairingTarget } from "@/shared/lib/parse-invite-url";
 import { getElectronAPI, isElectron, isIOS, isNative } from "@/shared/lib/platform";
 
 /** A URL "looks like ours" if it targets a forta host or uses the custom
@@ -48,23 +48,21 @@ function looksLikeFortaUrl(raw: string): boolean {
  *  the App Group. The Capgo share-target plugin reads the payload natively
  *  on `appUrlOpen` — JS only needs to know not to toast "invalid link".
  *  Match on host, ignoring trailing slash / query: `forta://share`,
- *  `forta://share/`, `forta://share?foo=1` all qualify. */
+ *  `forta://share/`, `forta://share?foo=1` all qualify. Not with `URL`: an old
+ *  WebView finds no host in such a link (see parse-invite-url). */
 function isInternalSystemUrl(raw: string): boolean {
-  try {
-    const url = new URL(raw);
-    if (url.protocol !== "forta:") return false;
-    return url.hostname === "share";
-  } catch {
-    return false;
-  }
+  return /^forta:\/\/share(?=[/?#]|$)/i.test(raw);
 }
 
 export interface DeepLinkHandlers {
   onInvite: (target: InviteTarget) => void;
   onJoin: (target: JoinTarget) => void;
+  /** The code of Bastywin on a computer: a one-time secret, not to be logged. */
+  onPairing?: (target: PairingTarget) => void;
   /** Fires when a Forta-scheme URL arrived but couldn't be parsed — e.g. a
    *  malformed `?ref=` or a path claimed by the intent-filter but unknown to
-   *  the app. Optional: callers that don't care can leave it unset. */
+   *  the app. Optional: callers that don't care can leave it unset. Do not log
+   *  the URL: it can be a pairing link with a cut parameter. */
   onMalformed?: (rawUrl: string) => void;
 }
 
@@ -95,9 +93,12 @@ function dispatch(url: string, active: DeepLinkHandlers): void {
 
   const target = parseDeepLink(url);
   try {
-    if (target) {
-      if (target.kind === "invite") active.onInvite({ address: target.address });
-      else active.onJoin({ roomId: target.roomId });
+    if (target?.kind === "invite") {
+      active.onInvite({ address: target.address });
+    } else if (target?.kind === "pairing") {
+      active.onPairing?.({ address: target.address, code: target.code });
+    } else if (target) {
+      active.onJoin({ roomId: target.roomId });
     } else if (looksLikeFortaUrl(url)) {
       // Forta URL that our parsers couldn't decode — notify the UI so the
       // user sees "invalid invite link" instead of silent nothing.

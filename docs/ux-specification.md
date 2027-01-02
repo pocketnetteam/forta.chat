@@ -337,9 +337,9 @@ Each room item is a **72px tall** row:
 
 > **Implementation note:** swipe actions are not implemented. On mobile,
 > long-press enters multi-select mode (`SelectionBar` with Mark as Read,
-> Pin/Unpin, Mute/Unmute, Delete); on desktop, right-click opens a room context
-> menu with the same actions plus Rename/alias (DM rooms only). Archive and
-> Move to Folder do not exist.
+> Pin/Unpin, Mute/Unmute, Hide, Delete); on desktop, right-click opens a room context
+> menu with the same actions plus Rename/alias (DM rooms only). Move to Folder does
+> not exist; instead of an archive there are hidden chats (12.6).
 
 | Gesture | Action | Visual |
 |---------|--------|--------|
@@ -353,8 +353,8 @@ Each room item is a **72px tall** row:
 
 > **Implementation note:** the shipped room context menu (desktop right-click;
 > mobile uses long-press → selection instead) offers: Pin/Unpin, Mute/Unmute,
-> Mark as Read, Rename/alias (DM only), Delete (with confirmation). Archive and
-> Move to Folder are not implemented.
+> Mark as Read, Rename/alias (DM only), Hide, Delete (with confirmation). Archive and
+> Move to Folder are not implemented; hidden chats are described in 12.6.
 
 Floating popover, 14px radius, shadow, max 6 items:
 
@@ -1395,13 +1395,59 @@ Private-key auth also supports QR handoff between one's own devices
   `private:<key>` as a QR with an explicit "never share this QR" warning and
   auto-hides/clears the canvas when the tab loses visibility or the key
   changes (`use-qr-visibility.ts`).
-- **Share profile QR (public)** — separately, `ShareProfileQrButton` on the
-  Profile page and in Profile Edit opens `ProfileQrModal` with a QR of the
-  public invite URL (no private key) plus copy-link.
 
 The login QR contains the account private key (full account access), so the UI
 warns against sending it in chats or saving screenshots; it is meant to be
 shown only to the user's own other device.
+
+### 12.5 QR Codes for People and Bastywin (shipped 2026-12)
+
+`src/features/qr-connect/`: full-screen on a phone, a card in the middle of a
+bigger window. The cross, Escape and Android Back close one screen.
+
+- **My QR code** — one tap from the headers of the chat list, the contacts and
+  the settings (`QrCodeButton`), and from the profile (`ShareProfileQrButton`).
+  Avatar, name, the code of the public invite link, the address; Share (a
+  picture of the code with the link in its caption), Copy link, Scan QR code.
+  The code is black on white in both themes.
+- **Scanner** — the camera in full view with a frame, Gallery, Light where the
+  phone has one, My QR code. Without a permission or a camera it says so in
+  plain words and still reads pictures. During a call it leaves the camera alone.
+- **Person** — what a scan, the phone's own camera or a tapped invite link
+  opens: avatar, name, address and one button, "Message". Nothing reaches the
+  other person before that tap; a chat that is there already opens by itself,
+  unless it is hidden.
+  Not registered, deleted, blocked ("Unblock" instead) and offline are said on
+  the card.
+- **A code that is no contact** — one's own, a key or sign-in code (its content
+  is dropped and never shown), a damaged one, a website (the real host; opens
+  only on a tap), any other text. A link to a group asks before joining.
+- **Bastywin** — "Connect to Bastywin on this computer?" with both accounts,
+  then three steps and the answer of the computer.
+
+### 12.6 PIN Lock and Hidden Chats (shipped 2026-12)
+
+What they protect and how: [pin-lock.md](pin-lock.md).
+
+- **Setting a PIN** (Settings → PIN lock) — one step a screen: the end of the
+  private key of every account, as proof that it is saved; the PIN twice. Six
+  digits on a number pad, or a longer one with letters.
+- **Lock screen** — the logo, "Enter your PIN", the pad, "Forgot your PIN?".
+  Nothing of an account. A wrong PIN shakes the dots; after a few, a countdown.
+  The PIN of a single account is typed on the same screen.
+- **Settings of the PIN** — Lock now, Change, when to lock by itself, what
+  notifications say meanwhile, a separate PIN for one account, what is and is not
+  encrypted, Turn off. Under the separate PIN only what concerns that account.
+- **Hide chat** — in the selection bar and the menus of a chat. The first time
+  without a PIN it asks: set one, hide without protection, or cancel. A message
+  says how to find the chat again.
+- **The row "Hidden chats"** — above the list when it is pulled down at its top
+  (on a computer: scrolled up), with the number of unread chats. Pushing the list
+  up puts it away. It asks for the PIN and opens a list in place of the chats.
+- **Inside** — the usual list and selection bar, with "Unhide" for "Hide"; the
+  gear leads to the notifications of hidden chats and to the secret code, with
+  which there is no row any more. Without a PIN a yellow line says that everybody
+  can open this folder.
 
 ---
 

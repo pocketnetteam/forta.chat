@@ -1,3 +1,5 @@
+import { currentVault, isVaultOn } from "@/shared/lib/vault";
+
 const ACTIVE_ACCOUNT_KEY = "forta-chat:activeAccount";
 const LEGACY_AUTH_KEY = "forta-chat:auth";
 
@@ -15,6 +17,8 @@ const LEGACY_AUTH_KEY = "forta-chat:auth";
  * `migrate()`).
  */
 export function resolveCachedRoomsAddress(): string | null {
+  if (isVaultOn()) return currentVault()?.active() ?? null;
+
   try {
     const active = localStorage.getItem(ACTIVE_ACCOUNT_KEY);
     if (active) {

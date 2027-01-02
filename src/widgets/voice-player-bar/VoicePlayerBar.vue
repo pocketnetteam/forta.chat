@@ -13,6 +13,8 @@ import { UserAvatar } from "@/entities/user";
 import { visibleChatRoomId } from "@/features/messaging/model/visible-chat-room";
 import { getVoiceWaveform, waveformBars } from "@/features/messaging/model/voice-waveform";
 import { useSidebarTab } from "@/widgets/sidebar/model/use-sidebar-tab";
+import { hiddenFolderOpen, isHiddenChat } from "@/shared/lib/hidden-chats";
+import { chatPrivacy } from "@/shared/lib/notifications/chat-privacy";
 
 const { t } = useI18n();
 const router = useRouter();
@@ -30,6 +32,12 @@ const callStore = useCallStore();
 watch(() => callStore.isInCall, (inCall) => {
   if (inCall) interruptVoicePlayback();
 });
+
+// With the hidden chats closed, neither this bar nor the voice may go on telling about one.
+watch(
+  () => !!playback.current.value && isHiddenChat(playback.current.value.roomId) && !hiddenFolderOpen.value,
+  (isKept) => { if (isKept) playback.stop(); },
+);
 
 // Shown on every screen while a voice is loading, playing or paused — the
 // voice keeps playing after the user leaves its chat. "ended" is the gap while
@@ -81,6 +89,9 @@ const userStore = useUserStore();
 useVoiceMediaSession(computed(() => {
   const current = meta.value;
   if (!current) return null;
+  if (chatPrivacy(current.roomId) !== "full") {
+    return { title: t("message.voiceMessage"), artist: t("titleBar.appName") };
+  }
   return {
     title: senderName.value,
     artist: roomName.value || t("message.voiceMessage"),

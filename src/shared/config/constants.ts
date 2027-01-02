@@ -1,6 +1,18 @@
 export const APP_NAME = "forta-chat";
 
 /**
+ * IndexedDB of the PKOIN payments whose outcome is open (features/wallet).
+ * Not a cache: without it the app would let people pay a second time.
+ */
+export const PAYMENT_DB_NAME = "forta-payments";
+
+/**
+ * IndexedDB with a second copy of the encrypted keys while a PIN is set
+ * (shared/lib/vault/vault-disk.ts). Not a cache either.
+ */
+export const VAULT_DB_NAME = "forta-vault";
+
+/**
  * Public URL of the app for shareable links.
  * On Capacitor (Android/iOS) window.location.origin returns localhost,
  * so we always use this constant for links shared externally.

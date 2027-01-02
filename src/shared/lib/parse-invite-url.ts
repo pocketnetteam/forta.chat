@@ -16,10 +16,19 @@
  *
  *   forta://room/<matrixRoomId>
  *   https://forta.chat/room/<matrixRoomId>
+ *
+ * An invite link with `bw=1&pair=<code>` is the QR code of Bastywin on a computer:
+ * a kind of its own, never an ordinary invite (see bastywin-pair).
+ *
+ * The text may come from any QR code or app: only `https:` and `forta:` count, and
+ * nothing before the host (`https://forta.chat@evil.example`) or behind it (a port).
  */
 
+import { readPairingParams } from "./bastywin-pair";
+
+/** Longer than any link we make (a join link with an encoded room ID: ~150). */
+const MAX_URL_LENGTH = 1024;
 const INVITE_HOSTS = ["forta.chat", "www.forta.chat"];
-const CUSTOM_SCHEME = "forta:";
 
 /** Bastyon addresses are base58-flavoured strings of 25–40 alphanumerics.
  *  Anything wider invites injection into Dexie/Matrix call paths.
@@ -40,31 +49,43 @@ export interface JoinTarget {
   roomId: string;
 }
 
+export interface PairingTarget {
+  /** The account Bastywin uses on the computer. */
+  address: string;
+  /** One-time secret: straight to the pairing screen, no log and no storage. */
+  code: string;
+}
+
 export type DeepLinkTarget =
   | ({ kind: "invite" } & InviteTarget)
+  | ({ kind: "pairing" } & PairingTarget)
   | ({ kind: "join" } & JoinTarget);
 
 interface NormalizedUrl {
   /** Logical path (e.g. "invite", "join", "post"), independent of hash vs path. */
   path: string;
   params: URLSearchParams;
-  isForta: boolean;
-  isCustomScheme: boolean;
+}
+
+/** `forta://invite?ref=…` as `https://forta.chat/invite?ref=…`. Only a scheme that `URL`
+ *  knows is read alike everywhere: Chromium before version 130, which many phones have
+ *  in their WebView, finds no host in `forta://invite`, only the path `//invite`. */
+function fortaSchemeToHttps(raw: string): string {
+  return raw.trim().replace(/^forta:\/*/i, "https://forta.chat/");
 }
 
 function normalizeUrl(raw: string): NormalizedUrl | null {
-  if (!raw || typeof raw !== "string") return null;
+  if (!raw || typeof raw !== "string" || raw.length > MAX_URL_LENGTH) return null;
 
   let url: URL;
   try {
-    url = new URL(raw);
+    url = new URL(fortaSchemeToHttps(raw));
   } catch {
     return null;
   }
 
-  const isCustomScheme = url.protocol === CUSTOM_SCHEME;
-  const isForta = isCustomScheme || INVITE_HOSTS.includes(url.hostname);
-  if (!isForta) return null;
+  if (url.protocol !== "https:" || !INVITE_HOSTS.includes(url.hostname)) return null;
+  if (url.username || url.password || url.port) return null;
 
   // Hash-based routing: `https://forta.chat/#/invite?ref=X`
   // The URL constructor leaves everything after `#` in `hash`, so we need a
@@ -76,37 +97,15 @@ function normalizeUrl(raw: string): NormalizedUrl | null {
     const [pathPart, queryPart = ""] = withoutLeadingSlash.split("?");
     const cleanPath = pathPart.replace(/\/+$/, "");
     if (cleanPath) {
-      return {
-        path: cleanPath,
-        params: new URLSearchParams(queryPart),
-        isForta,
-        isCustomScheme,
-      };
+      return { path: cleanPath, params: new URLSearchParams(queryPart) };
     }
   }
 
-  // Path-based routing. For `forta://invite?ref=X` the URL API puts "invite"
-  // in `hostname` (no authority). Normalize that case first.
-  // `forta://room/!id:server` → hostname="room", pathname="/!id:server"
-  // — join host + path so room/<id> survives.
-  let path: string;
-  if (isCustomScheme) {
-    const hostPart = url.hostname || "";
-    const pathPart = url.pathname.replace(/^\//, "").replace(/\/+$/, "");
-    path = [hostPart, pathPart].filter(Boolean).join("/");
-  } else {
-    path = url.pathname.replace(/^\//, "").replace(/\/+$/, "");
-  }
-
-  return {
-    path,
-    params: url.searchParams,
-    isForta,
-    isCustomScheme,
-  };
+  // Path-based routing.
+  return { path: url.pathname.replace(/^\//, "").replace(/\/+$/, ""), params: url.searchParams };
 }
 
-export function parseInviteUrl(raw: string): InviteTarget | null {
+function parseInviteOrPairing(raw: string): DeepLinkTarget | null {
   const normalized = normalizeUrl(raw);
   if (!normalized) return null;
   if (normalized.path !== "invite") return null;
@@ -114,7 +113,14 @@ export function parseInviteUrl(raw: string): InviteTarget | null {
   const ref = normalized.params.get("ref");
   if (!ref || !BASTYON_ADDRESS_RE.test(ref)) return null;
 
-  return { address: ref };
+  const pairing = readPairingParams(normalized.params);
+  if (pairing === "damaged") return null;
+  return pairing ? { kind: "pairing", address: ref, code: pairing.code } : { kind: "invite", address: ref };
+}
+
+export function parseInviteUrl(raw: string): InviteTarget | null {
+  const target = parseInviteOrPairing(raw);
+  return target?.kind === "invite" ? { address: target.address } : null;
 }
 
 export function parseJoinUrl(raw: string): JoinTarget | null {
@@ -150,8 +156,8 @@ export function parseJoinUrl(raw: string): JoinTarget | null {
 }
 
 export function parseDeepLink(raw: string): DeepLinkTarget | null {
-  const invite = parseInviteUrl(raw);
-  if (invite) return { kind: "invite", ...invite };
+  const invite = parseInviteOrPairing(raw);
+  if (invite) return invite;
 
   const join = parseJoinUrl(raw);
   if (join) return { kind: "join", ...join };

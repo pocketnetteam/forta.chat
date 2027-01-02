@@ -41,6 +41,20 @@ describe("selectUtxos input cap (WEE-72)", () => {
   });
 });
 
+describe("selectUtxos with a coin that has to be spent", () => {
+  const small = makeUTXO({ txid: "small", amountSat: 1000 });
+  const big = makeUTXO({ txid: "big", amountSat: 9000 });
+
+  it("takes it first and once, although larger ones would do", () => {
+    expect(selectUtxos([big, small], 500, small)).toEqual([[small], 1000]);
+    expect(selectUtxos([big, small], 5000, small)).toEqual([[small, big], 10_000]);
+  });
+
+  it("takes it even when the node does not offer it any more", () => {
+    expect(selectUtxos([big], 9500, small)).toEqual([[small, big], 10_000]);
+  });
+});
+
 describe("isTimeoutError", () => {
   it("detects the 408 GetUnspents shape from the bug report", () => {
     expect(isTimeoutError({ code: 408, message: "GetUnspents: sql request timeout" })).toBe(true);

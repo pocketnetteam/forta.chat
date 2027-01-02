@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { afterEach, describe, it, expect, beforeEach, vi } from "vitest";
+import { OldChromiumUrl } from "@/test-utils/old-chromium-url";
 
 // Capacitor App plugin is only used on native; in happy-dom the listener is a
 // no-op. Mock it anyway so the module can safely import without pulling the
@@ -128,6 +129,35 @@ describe("deep-link-handler", () => {
     expect(onInvite2).not.toHaveBeenCalled();
   });
 
+  describe("the code of Bastywin on a computer", () => {
+    const CODE = "Ab3_-fGh1jKlMnOpQrStUw";
+    const query = `invite?ref=${VALID_ADDR}&bw=1&pair=${CODE}`;
+
+    it.each([`https://forta.chat/${query}`, `forta://${query}`])("is never an invite: %s", (url) => {
+      const onInvite = vi.fn();
+      const onPairing = vi.fn();
+      onDeepLinkOpen(url); // before the app is ready, as on a cold start
+      registerDeepLinkHandlers({ onInvite, onJoin: vi.fn(), onPairing });
+      expect(onPairing).toHaveBeenCalledTimes(1);
+      expect(onPairing).toHaveBeenCalledWith({ address: VALID_ADDR, code: CODE });
+      expect(onInvite).not.toHaveBeenCalled();
+    });
+
+    it("is reported when it is cut, and never logged", () => {
+      const logged: unknown[] = [];
+      const spies = (["log", "info", "warn", "error"] as const)
+        .map((level) => vi.spyOn(console, level).mockImplementation((...args) => { logged.push(...args); }));
+      const handlers = { onInvite: vi.fn(), onJoin: vi.fn(), onPairing: vi.fn(() => { throw new Error("no screen"); }), onMalformed: vi.fn() };
+      registerDeepLinkHandlers(handlers);
+      onDeepLinkOpen(`https://forta.chat/${query}`);
+      onDeepLinkOpen(`https://forta.chat/${query.slice(0, -1)}`);
+      expect(handlers.onMalformed).toHaveBeenCalledTimes(1);
+      expect(handlers.onInvite).not.toHaveBeenCalled();
+      expect(logged.map(String).join()).not.toContain(CODE.slice(0, -1));
+      spies.forEach((spy) => spy.mockRestore());
+    });
+  });
+
   it("fires onMalformed for a forta host URL with missing ref", () => {
     const onInvite = vi.fn();
     const onJoin = vi.fn();
@@ -159,6 +189,33 @@ describe("deep-link-handler", () => {
     onDeepLinkOpen("https://example.com/anything");
     onDeepLinkOpen("not a url");
     expect(onMalformed).not.toHaveBeenCalled();
+  });
+
+  // Its URL class finds no host in forta://…, so every such link was "Invalid invite link".
+  describe("in an older WebView", () => {
+    beforeEach(() => { vi.stubGlobal("URL", OldChromiumUrl); });
+    afterEach(() => { vi.unstubAllGlobals(); });
+
+    it("opens forta:// links to people, groups and Bastywin", () => {
+      const handlers = { onInvite: vi.fn(), onJoin: vi.fn(), onPairing: vi.fn(), onMalformed: vi.fn() };
+      onDeepLinkOpen(`forta://invite?ref=${VALID_ADDR}`); // a cold start
+      registerDeepLinkHandlers(handlers);
+      onDeepLinkOpen(`forta://join?room=${ROOM_ID}`);
+      onDeepLinkOpen(`forta://invite?ref=${VALID_ADDR}&bw=1&pair=Ab3_-fGh1jKlMnOpQrStUw`);
+      expect(handlers.onInvite).toHaveBeenCalledExactlyOnceWith({ address: VALID_ADDR });
+      expect(handlers.onJoin).toHaveBeenCalledExactlyOnceWith({ roomId: ROOM_ID });
+      expect(handlers.onPairing).toHaveBeenCalledExactlyOnceWith({ address: VALID_ADDR, code: "Ab3_-fGh1jKlMnOpQrStUw" });
+      expect(handlers.onMalformed).not.toHaveBeenCalled();
+    });
+
+    it("still tells a damaged link from the call of the share extension", () => {
+      const onMalformed = vi.fn();
+      registerDeepLinkHandlers({ onInvite: vi.fn(), onJoin: vi.fn(), onMalformed });
+      for (const url of ["forta://share", "forta://share/", "forta://share?from=ext"]) onDeepLinkOpen(url);
+      expect(onMalformed).not.toHaveBeenCalled();
+      onDeepLinkOpen("forta://shared");
+      expect(onMalformed).toHaveBeenCalledExactlyOnceWith("forta://shared");
+    });
   });
 
   describe("forta://share (iOS Share Extension callback)", () => {

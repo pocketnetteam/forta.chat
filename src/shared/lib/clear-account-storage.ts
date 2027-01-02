@@ -1,3 +1,6 @@
+import { PAIRING_ROOMS_KEY } from "./bastywin-pair/asked-rooms";
+import { REFERRAL_KEY } from "./open-link-request";
+
 /**
  * Remove all account-specific localStorage keys.
  * Preserves device settings: theme, locale, call device preferences.
@@ -15,12 +18,14 @@ export function clearAccountLocalStorage(address?: string): void {
 
   // Remove known account-specific keys
   localStorage.removeItem("bastyon-chat-join-room");
-  localStorage.removeItem("bastyon-chat-referral");
+  localStorage.removeItem(REFERRAL_KEY);
   localStorage.removeItem("bastyon-chat-deleted-rooms");
+  localStorage.removeItem(PAIRING_ROOMS_KEY);
 
   if (address) {
     localStorage.removeItem(`chat_pinned_rooms:${address}`);
     localStorage.removeItem(`chat_muted_rooms:${address}`);
     localStorage.removeItem(`dsname_${address}`);
+    localStorage.removeItem(`forta-chat:hidden-chats:${address}`);
   }
 }

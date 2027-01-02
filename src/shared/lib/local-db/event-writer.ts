@@ -1,5 +1,5 @@
 import { matrixSenderId, storedEventSender } from "@/shared/lib/matrix/event-sender";
-import type { ChatDatabase, LocalMessage } from "./schema";
+import { mayHaveArrived, type ChatDatabase, type LocalMessage, type LocalRoom } from "./schema";
 import type { MessageRepository } from "./message-repository";
 import type { RoomRepository } from "./room-repository";
 import type { UserRepository } from "./user-repository";
@@ -12,6 +12,10 @@ import {
   type CallLinkInfo,
 } from "@/entities/chat/model/types";
 import { WriteBuffer, type BufferedWrite } from "./write-buffer";
+import {
+  DELETED_PREVIEW, isSentHere, listDate, placeholderRoom, showMineSince, showNewestInList, showsMessage, syncRoomPreview,
+  writtenAt,
+} from "./room-preview";
 import { perfMark, perfMeasure } from "@/shared/lib/perf-markers";
 import { tRaw } from "@/shared/lib/i18n";
 import type { LinkPreview } from "@/entities/chat/model/types";
@@ -48,7 +52,7 @@ export interface ParsedMessage {
   /** Sender explicitly dismissed link preview — receiver should not generate one */
   noPreview?: boolean;
   deleted?: boolean;
-  systemMeta?: { template: string; senderAddr: string; targetAddr?: string };
+  systemMeta?: LocalMessage["systemMeta"];
   /** Raw encrypted event JSON — stored for decryption retry when content is "[encrypted]" */
   encryptedRaw?: Record<string, unknown>;
   /** Reactions parsed from timeline — written to Dexie during bulk load */
@@ -89,6 +93,11 @@ export interface ParsedReceipt {
 }
 
 type OnChangeCallback = (roomId: string) => void;
+
+/** Still ciphertext, kept on the row for DecryptionWorker. */
+function isEncryptedPending(row: LocalMessage): boolean {
+  return row.content === "[encrypted]" && !!row.encryptedBody;
+}
 
 /** Buffered poll responses + end waiting for their poll.start to land. */
 interface PendingPollEntry {
@@ -242,12 +251,12 @@ export class EventWriter {
     // the newest message per room (updateLastMessage's monotonic guard would
     // discard the rest anyway), and ensureRoomExists only needs to run once per
     // room — not once per message (N db.rooms.get() reads on a backlog batch).
-    const latestPerRoom = new Map<string, ParsedMessage>();
+    const latestPerRoom = new Map<string, LocalMessage>();
     // Newest NON-encrypted-pending message per room: when the batch's newest
     // message is "[encrypted]", writing the newest plaintext first preserves
     // the sequential behaviour of keeping meaningful preview text instead of
     // the "[encrypted]" placeholder.
-    const latestPlainPerRoom = new Map<string, ParsedMessage>();
+    const latestPlainPerRoom = new Map<string, LocalMessage>();
 
     await this.db.transaction("rw", [this.db.messages, this.db.rooms], async () => {
       for (const item of items) {
@@ -255,17 +264,17 @@ export class EventWriter {
           const result = await this.messageRepo.upsertFromServer(item.localMsg, this.clearedAtTsCache.get(item.roomId));
 
           if (result === "inserted" || result === "updated") {
-            const parsed = item.parsed;
+            const row = result === "inserted" ? item.localMsg : await this.storedRow(item.localMsg);
             const prev = latestPerRoom.get(item.roomId);
             // >= keeps the later batch item among equal timestamps — matches
             // sequential updateLastMessage semantics (its guard is strict <).
-            if (!prev || parsed.timestamp >= prev.timestamp) {
-              latestPerRoom.set(item.roomId, parsed);
+            if (!prev || writtenAt(row) >= writtenAt(prev)) {
+              latestPerRoom.set(item.roomId, row);
             }
-            if (!(parsed.content === "[encrypted]" && parsed.encryptedRaw)) {
+            if (!isEncryptedPending(row)) {
               const prevPlain = latestPlainPerRoom.get(item.roomId);
-              if (!prevPlain || parsed.timestamp >= prevPlain.timestamp) {
-                latestPlainPerRoom.set(item.roomId, parsed);
+              if (!prevPlain || writtenAt(row) >= writtenAt(prevPlain)) {
+                latestPlainPerRoom.set(item.roomId, row);
               }
             }
           }
@@ -283,15 +292,11 @@ export class EventWriter {
         }
       }
 
-      // One ensureRoomExists + (at most two) preview writes per unique room.
+      // One ensureRoomExists + (usually) one preview write per unique room.
+      const arrived = items.map((item) => item.localMsg);
       for (const [roomId, latest] of latestPerRoom) {
         try {
-          await this.ensureRoomExists(roomId);
-          const latestPlain = latestPlainPerRoom.get(roomId);
-          if (latestPlain && latestPlain.eventId !== latest.eventId) {
-            await this.updateRoomPreview(latestPlain);
-          }
-          await this.updateRoomPreview(latest);
+          await this.showArrived(await this.ensureRoomExists(roomId), arrived, latest, latestPlainPerRoom.get(roomId));
         } catch (err) {
           console.error("[EventWriter] flushBatch: failed to update room preview, skipping:", roomId, err);
         }
@@ -359,8 +364,8 @@ export class EventWriter {
 
       if (out.result === "inserted" || out.result === "updated") {
         // Ensure room exists in Dexie before updating preview
-        await this.ensureRoomExists(parsed.roomId);
-        await this.updateRoomPreview(parsed);
+        const room = await this.ensureRoomExists(parsed.roomId);
+        await this.showArrived(room, [localMsg], out.result === "inserted" ? localMsg : await this.storedRow(localMsg));
       }
 
       // NOTE: unreadCount is NOT incremented here. Matrix SDK's
@@ -400,12 +405,13 @@ export class EventWriter {
     const clearedAtTs = roomId ? this.clearedAtTsCache.get(roomId) : undefined;
     await this.messageRepo.bulkInsert(localMessages, clearedAtTs);
 
-    // Update room preview with the latest message (skip if all messages were before clear marker)
-    const sorted = [...messages].sort((a, b) => b.timestamp - a.timestamp);
-    const latest = sorted[0];
-    if (latest && !(clearedAtTs && latest.timestamp <= clearedAtTs)) {
-      await this.updateRoomPreview(latest);
-    }
+    // Update room preview with the latest message. In one transaction: a newer
+    // message that comes in between would be overwritten.
+    await this.db.transaction("rw", [this.db.messages, this.db.rooms], async () => {
+      const latest = await this.latestOf(localMessages);
+      const room = latest && await this.db.rooms.get(latest.roomId);
+      if (room) await this.showArrived(room, localMessages, latest);
+    });
 
     // Apply any stashed edits for messages that just landed
     for (const m of messages) {
@@ -768,10 +774,7 @@ export class EventWriter {
         version: target.version + 1,
         ...(edit.editTs !== undefined ? { lastEditTs: edit.editTs } : {}),
       });
-      const room = await this.roomRepo.getRoom(roomId);
-      if (room?.lastMessageEventId === edit.targetEventId) {
-        await this.db.rooms.update(roomId, { lastMessagePreview: edit.newContent });
-      }
+      await syncRoomPreview(this.db, target.localId);
       return true;
     });
     if (result === true) this.onChange?.(roomId);
@@ -807,7 +810,7 @@ export class EventWriter {
   async writeRedaction(redaction: ParsedRedaction): Promise<void> {
     // Wrap soft-delete + preview rollback in a single transaction so a
     // concurrent inbound message can't overwrite lastMessage* between our
-    // `getRoom` read and the `clearLastMessage`/`updateLastMessage` write,
+    // `getRoom` read and the `markLastMessageDeleted` write,
     // which would otherwise either revive a deleted preview or wipe a freshly
     // arrived one.
     await this.db.transaction("rw", [this.db.messages, this.db.rooms], async () => {
@@ -838,48 +841,79 @@ export class EventWriter {
   }
 
   /** Discard an own message whose send failed («Отменить» on the failed
-   *  bubble). The server never saw it, so it is removed outright: no
-   *  redaction, no «Сообщение удалено» placeholder. Its queued send ops go
-   *  too, and a chat-list preview that still shows it rolls back to the
-   *  newest remaining message (a local send never sets lastMessageEventId,
-   *  so writeRedaction's rollback can't find it).
+   *  bubble): no «Сообщение удалено» placeholder, see discardUnsent.
    *  Returns false, touching nothing, unless the message is failed and local-only
    *  with no op mid-send. */
   async discardFailedMessage(clientId: string): Promise<boolean> {
+    const inFlight = await this.db.pendingOps.where("clientId").equals(clientId)
+      .filter((op) => op.status === "syncing").count();
+    return inFlight === 0 && this.discardUnsent(clientId, ["failed"], true);
+  }
+
+  /** Delete an own message the server has not confirmed yet, see discardUnsent.
+   *  Returns false when `clientId` is not such a message (any more). */
+  async deleteUnsentMessage(clientId: string, forEveryone: boolean): Promise<boolean> {
+    return this.discardUnsent(clientId, ["failed", "pending", "syncing", "cancelled"], forEveryone);
+  }
+
+  /** Edit an own message the server has not confirmed yet. If it never left the
+   *  device, the outbox gets the new text and the recipient does not see the old
+   *  one. Otherwise SyncEngine sends an edit once the event ID is known.
+   *  Returns false when `clientId` is not such a message (any more). */
+  async editUnsentMessage(clientId: string, newContent: string): Promise<boolean> {
+    const roomId = await this.db.transaction(
+      "rw",
+      [this.db.messages, this.db.rooms, this.db.pendingOps],
+      async () => {
+        const msg = await this.messageRepo.getByClientId(clientId);
+        if (!msg?.localId || msg.eventId || msg.softDeleted) return null;
+        const ops = await this.db.pendingOps.where("clientId").equals(clientId).toArray();
+        // A call link or a file is sent with another body than the bubble shows.
+        const canReplace = ops.every((op) => op.type === "send_message" && !mayHaveArrived(op)
+          && op.payload.content === msg.content);
+        if (canReplace) {
+          for (const op of ops) await this.db.pendingOps.update(op.id!, { payload: { ...op.payload, content: newContent } });
+        }
+        await this.db.messages.update(msg.localId, {
+          content: newContent, version: msg.version + 1,
+          ...(canReplace ? {} : { edited: true, editWhenConfirmed: true }),
+        });
+        await syncRoomPreview(this.db, msg.localId);
+        return msg.roomId;
+      },
+    );
+    if (roomId) this.onChange?.(roomId);
+    return roomId !== null;
+  }
+
+  /** Take an own message without a server ID out of the chat and the outbox: it
+   *  is not sent (again). If the server may have it although no answer came, the
+   *  row stays, hidden, to recognise the echo: the bubble does not come back, and
+   *  SyncEngine deletes the event there (`forEveryone`). The chat-list preview
+   *  that still shows the message rolls back to the newest remaining one. */
+  private async discardUnsent(
+    clientId: string, statuses: LocalMessage["status"][], forEveryone: boolean,
+  ): Promise<boolean> {
     let roomId: string | undefined;
     const discarded = await this.db.transaction(
       "rw",
       [this.db.messages, this.db.rooms, this.db.pendingOps],
       async () => {
         const msg = await this.messageRepo.getByClientId(clientId);
-        if (!msg || msg.status !== "failed" || msg.eventId || msg.localId == null) return false;
+        if (!msg || !statuses.includes(msg.status) || msg.eventId || msg.localId == null) return false;
         const ops = await this.db.pendingOps.where("clientId").equals(clientId).toArray();
-        if (ops.some((op) => op.status === "syncing")) return false;
 
         roomId = msg.roomId;
-        await this.db.messages.delete(msg.localId);
+        if (msg.redactWhenConfirmed || ops.some(mayHaveArrived)) {
+          await this.messageRepo.softDelete(clientId);
+          await this.messageRepo.markReplyDeleted(clientId);
+          await this.db.messages.update(msg.localId, { status: "failed", redactWhenConfirmed: forEveryone || undefined });
+        } else {
+          await this.db.messages.delete(msg.localId);
+        }
         await this.db.pendingOps.bulkDelete(ops.map((op) => op.id!));
 
-        const room = await this.roomRepo.getRoom(msg.roomId);
-        if (room?.lastMessageTimestamp !== msg.timestamp) return true;
-
-        const prev = await this.messageRepo.getLastVisible(msg.roomId, room.clearedAtTs);
-        if (!prev) {
-          await this.roomRepo.clearLastMessage(msg.roomId);
-          return true;
-        }
-        await this.roomRepo.updateLastMessage(
-          msg.roomId,
-          this.getPreviewText(prev.type, prev.content, prev.fileInfo) || "[message]",
-          prev.timestamp,
-          prev.senderId,
-          prev.type,
-          prev.eventId ?? undefined,
-          prev.callInfo,
-          prev.systemMeta,
-          true,
-        );
-        await this.db.rooms.update(msg.roomId, { lastMessageLocalStatus: prev.status });
+        if (showsMessage(await this.roomRepo.getRoom(msg.roomId), msg)) await showNewestInList(this.db, msg.roomId);
         return true;
       },
     );
@@ -1016,88 +1050,100 @@ export class EventWriter {
     return content;
   }
 
+  /** Show the latest of the messages that came in, unless the list has a later one.
+   *
+   *  A push shows a message before it is here, with the time at which the phone got
+   *  it. What was written since looks older than that, and the list would stay at
+   *  "New message": so when the message comes, its own time is set first. */
+  private async showArrived(
+    room: LocalRoom, arrived: LocalMessage[], latest: LocalMessage, latestPlain?: LocalMessage,
+  ): Promise<void> {
+    const shownId = room.lastMessageEventId;
+    const shown = shownId ? arrived.find((message) => message.eventId === shownId) : undefined;
+    if (shown && shownId !== latest.eventId) await this.updateRoomPreview(await this.storedRow(shown));
+    if (latestPlain && latestPlain.eventId !== latest.eventId) await this.updateRoomPreview(latestPlain);
+    await this.updateRoomPreview(latest);
+    if (shown) await showMineSince(this.db, room, writtenAt(latest));
+  }
+
+  /** The message of a page that was written last. The server's order is another
+   *  one if a message of mine had to wait for the network. */
+  private async latestOf(messages: LocalMessage[]): Promise<LocalMessage | undefined> {
+    let latest: LocalMessage | undefined;
+    for (const message of [...messages].sort((a, b) => b.timestamp - a.timestamp)) {
+      if (latest && message.timestamp <= writtenAt(latest)) break;
+      const row = await this.storedRow(message);
+      if (!latest || writtenAt(row) > writtenAt(latest)) latest = row;
+    }
+    return latest;
+  }
+
+  /** A message that was here before this write: its row can know more than the
+   *  event — sent from here, edited, deleted, decrypted. */
+  private async storedRow(written: LocalMessage): Promise<LocalMessage> {
+    return (written.eventId && await this.messageRepo.getByEventId(written.eventId)) || written;
+  }
+
   /** Update room metadata after a new message.
    *  Fault-tolerant: if preview generation fails for any reason (corrupt content,
    *  missing fields), falls back to a safe placeholder so the sidebar never shows
    *  an empty grey strip. */
-  private async updateRoomPreview(parsed: ParsedMessage): Promise<void> {
+  private async updateRoomPreview(row: LocalMessage): Promise<void> {
+    const show = (preview: string) => this.roomRepo.updateLastMessage(
+      row.roomId,
+      preview,
+      listDate(row),
+      row.senderId,
+      row.type,
+      row.eventId ?? undefined,
+      row.callInfo,
+      row.systemMeta,
+      isSentHere(row) ? row : undefined,
+    );
     // Redacted message re-synced from the server (content stripped). Show the
     // deletion in the preview instead of its now-empty body — matches
     // writeRedaction's sentinel so a reload/sync can't blank a deleted last
     // message. updateLastMessage's monotonic guard still prevents an older
     // redacted event from overwriting a newer preview.
-    if (parsed.deleted) {
-      await this.roomRepo.updateLastMessage(
-        parsed.roomId,
-        "🚫 Message deleted",
-        parsed.timestamp,
-        parsed.senderId,
-        parsed.type,
-        parsed.eventId,
-        parsed.callInfo,
-        parsed.systemMeta,
-      );
+    if (row.deleted || row.softDeleted) {
+      await show(DELETED_PREVIEW);
       return;
     }
 
     let preview: string;
     try {
-      preview = this.getPreviewText(
-        parsed.type,
-        parsed.content,
-        parsed.fileInfo,
-      );
+      preview = this.getPreviewText(row.type, row.content, row.fileInfo);
     } catch (err) {
-      console.error("[EventWriter] getPreviewText failed, using fallback:", parsed.eventId, err);
+      console.error("[EventWriter] getPreviewText failed, using fallback:", row.eventId, err);
       preview = "[message]";
     }
 
     // Encrypted message awaiting decryption: keep the old sidebar preview text
     // (or show a placeholder) instead of blanking it. DecryptionWorker will
     // call updateRoomPreview again once decrypted with the real content.
-    const isEncryptedPending = parsed.content === "[encrypted]" && parsed.encryptedRaw;
+    const isPending = isEncryptedPending(row);
 
     // Guard: never store an empty/whitespace-only preview.
     if (!preview || !preview.trim()) {
-      preview = isEncryptedPending ? "[encrypted]" : "[message]";
+      preview = isPending ? "[encrypted]" : "[message]";
     }
 
     // For encrypted pending: update room metadata (timestamp, sender, etc.)
     // but preserve the existing preview text if it was meaningful.
-    if (isEncryptedPending) {
-      const existingRoom = await this.db.rooms.get(parsed.roomId);
+    if (isPending) {
+      const existingRoom = await this.db.rooms.get(row.roomId);
       const hasGoodPreview = existingRoom?.lastMessagePreview
         && existingRoom.lastMessagePreview.trim()
         && existingRoom.lastMessagePreview !== "[encrypted]";
 
       // Keep the old preview text if it exists, otherwise use placeholder
-      const finalPreview = hasGoodPreview ? existingRoom!.lastMessagePreview! : preview;
+      await show(hasGoodPreview ? existingRoom!.lastMessagePreview! : preview);
 
-      await this.roomRepo.updateLastMessage(
-        parsed.roomId,
-        finalPreview,
-        parsed.timestamp,
-        parsed.senderId,
-        parsed.type,
-        parsed.eventId,
-        parsed.callInfo,
-        parsed.systemMeta,
-      );
-
-      await this.db.rooms.update(parsed.roomId, {
+      await this.db.rooms.update(row.roomId, {
         lastMessageDecryptionStatus: "pending",
       });
     } else {
-      await this.roomRepo.updateLastMessage(
-        parsed.roomId,
-        preview,
-        parsed.timestamp,
-        parsed.senderId,
-        parsed.type,
-        parsed.eventId,
-        parsed.callInfo,
-        parsed.systemMeta,
-      );
+      await show(preview);
     }
   }
 
@@ -1117,28 +1163,12 @@ export class EventWriter {
    *  updateLastMessage / setUnreadCount would silently no-op. This creates
    *  a placeholder row so those writes succeed. refreshRoomsImmediate will
    *  later fill in metadata (name, avatar, members) via updateRoom. */
-  private async ensureRoomExists(roomId: string): Promise<void> {
+  private async ensureRoomExists(roomId: string): Promise<LocalRoom> {
     const existing = await this.db.rooms.get(roomId);
-    if (existing) return;
-    await this.db.rooms.put({
-      id: roomId,
-      name: roomId,
-      avatar: "",
-      isGroup: false,
-      members: [],
-      membership: "join",
-      unreadCount: 0,
-      topic: "",
-      updatedAt: Date.now(),
-      syncedAt: 0,
-      hasMoreHistory: true,
-      lastReadInboundTs: 0,
-      lastReadOutboundTs: 0,
-      lastMessageReaction: null,
-      isDeleted: false,
-      deletedAt: null,
-      deleteReason: null,
-    });
+    if (existing) return existing;
+    const room = placeholderRoom(roomId);
+    await this.db.rooms.put(room);
+    return room;
   }
 
   /** Pick the most recent reaction from remaining reactions map */

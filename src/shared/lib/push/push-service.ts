@@ -20,6 +20,8 @@ import {
   findCallSelectAnswerPushRule,
 } from './call-select-answer-push-rule';
 import { tRaw } from '@/shared/lib/i18n';
+import { isAppLocked } from '@/shared/lib/app-lock';
+import { chatPrivacy, nameToShow } from '@/shared/lib/notifications/chat-privacy';
 import { buildMessageNotificationContent } from '@/shared/lib/notifications/message-notification-content';
 import { interopLog } from '@/shared/lib/interop';
 
@@ -238,7 +240,7 @@ class PushService {
   private getRoomInfo: ((roomId: string) => { roomName: string; isGroup?: boolean } | null) | null = null;
   private getActiveRoomId: (() => string | null) | null = null;
   private getAllRoomNames: (() => Record<string, string>) | null = null;
-  private getAllSenderNames: (() => Record<string, string>) | null = null;
+  private getAllSenderNames: (() => Record<string, string> | Promise<Record<string, string>>) | null = null;
   /** Profile name for a Matrix user id when the room has no member for
    *  them (lazy-loaded members); null when unknown. */
   private getSenderName: ((matrixUserId: string) => string | null) | null = null;
@@ -266,7 +268,7 @@ class PushService {
     this.getAllRoomNames = getter;
   }
 
-  setAllSenderNamesGetter(getter: () => Record<string, string>) {
+  setAllSenderNamesGetter(getter: NonNullable<typeof this.getAllSenderNames>) {
     this.getAllSenderNames = getter;
   }
 
@@ -284,13 +286,49 @@ class PushService {
     this.optimisticRoomUpdate = updater;
   }
 
+  /** What native already got in this session. It merges and keeps the entries. */
+  private sentToNative = {
+    roomNames: new Map<string, string>(),
+    groupRooms: new Map<string, boolean>(),
+    senderNames: new Map<string, string>(),
+  };
+  private senderNamesSync: Promise<void> | null = null;
+  private senderNamesStale = false;
+
+  /**
+   * Hand native the entries it does not have yet. A start syncs these maps up
+   * to three times within seconds (Matrix client ready, chats loaded, FCM
+   * token); with thousands of chats each full copy is close to a megabyte.
+   * An entry that is gone, as with a hidden chat, is sent anew when it is back:
+   * native has been told to forget it.
+   */
+  private async sendNews<T>(
+    known: Record<string, T>,
+    sent: Map<string, T>,
+    send: (news: Record<string, T>) => Promise<void>,
+  ): Promise<void> {
+    const news: Record<string, T> = {};
+    for (const key of [...sent.keys()]) if (!(key in known)) sent.delete(key);
+    for (const key of Object.keys(known)) {
+      if (sent.get(key) !== known[key]) news[key] = known[key];
+    }
+    const keys = Object.keys(news);
+    if (keys.length === 0) return;
+    // Noted before the call returns: the next sync may start meanwhile.
+    for (const key of keys) sent.set(key, news[key]);
+    try {
+      await send(news);
+    } catch (e) {
+      for (const key of keys) sent.delete(key);
+      throw e;
+    }
+  }
+
   /** Push all known room names to native SharedPreferences for offline display */
   async syncRoomNamesToNative(): Promise<void> {
     try {
-      const rooms = this.getAllRoomNames?.() ?? {};
-      if (Object.keys(rooms).length > 0) {
-        await PushData.cacheRoomNames({ rooms });
-      }
+      await this.sendNews(this.getAllRoomNames?.() ?? {}, this.sentToNative.roomNames, (rooms) =>
+        PushData.cacheRoomNames({ rooms }));
     } catch (e) {
       console.warn('[PushService] Failed to sync room names to native:', e);
     }
@@ -315,26 +353,34 @@ class PushService {
   async syncGroupRoomsToNative(): Promise<void> {
     if (!this.getAllGroupRooms) return;
     try {
-      const rooms = this.getAllGroupRooms();
-      if (Object.keys(rooms).length > 0) {
-        await PushData.cacheGroupRooms({ rooms });
-      }
+      await this.sendNews(this.getAllGroupRooms(), this.sentToNative.groupRooms, (rooms) =>
+        PushData.cacheGroupRooms({ rooms }));
     } catch (e) {
       console.warn('[PushService] Failed to sync group rooms to native:', e);
     }
   }
 
-  /** Push all known sender display names to native SharedPreferences */
-  async syncSenderNamesToNative(): Promise<void> {
-    if (!this.getAllSenderNames) return;
-    try {
-      const senders = this.getAllSenderNames();
-      if (Object.keys(senders).length > 0) {
-        await PushData.cacheSenderNames({ senders });
+  /**
+   * Push the known sender display names to native SharedPreferences. They are
+   * collected in portions, so calls that meet share one more pass.
+   */
+  syncSenderNamesToNative(): Promise<void> {
+    this.senderNamesStale = true;
+    this.senderNamesSync ??= this.sendSenderNames();
+    return this.senderNamesSync;
+  }
+
+  private async sendSenderNames(): Promise<void> {
+    while (this.senderNamesStale) {
+      this.senderNamesStale = false;
+      try {
+        await this.sendNews(await this.getAllSenderNames?.() ?? {}, this.sentToNative.senderNames, (senders) =>
+          PushData.cacheSenderNames({ senders }));
+      } catch (e) {
+        console.warn('[PushService] Failed to sync sender names to native:', e);
       }
-    } catch (e) {
-      console.warn('[PushService] Failed to sync sender names to native:', e);
     }
+    this.senderNamesSync = null;
   }
 
   /** Retry budget for setPusher. With 3 attempts and exponential backoff
@@ -683,6 +729,8 @@ class PushService {
     eventId: string | undefined,
     result: { senderName: string; body: string },
   ): Promise<void> {
+    // The native notification already says as much as may be said.
+    if (chatPrivacy(roomId) !== 'full') return;
     // Group chats get the room name as the title and the author folded into
     // the body — without it a group push is indistinguishable from a DM.
     const room = this.getRoomInfo?.(roomId) ?? null;
@@ -837,7 +885,7 @@ class PushService {
 
       this.onCallPush?.({
         callId,
-        callerName: data.sender_display_name || tRaw('push.unknownSender'),
+        callerName: nameToShow(roomId, data.sender_display_name || tRaw('push.unknownSender')),
         roomId,
         hasVideo: false,
       });
@@ -853,7 +901,7 @@ class PushService {
     }
 
     // Suppress notification if user is actively viewing this chat (app in foreground + room open)
-    if (!document.hidden && this.getActiveRoomId?.() === roomId) {
+    if (!document.hidden && !isAppLocked() && this.getActiveRoomId?.() === roomId) {
       PushData.cancelNotification({ roomId }).catch(() => {});
       return;
     }
@@ -939,7 +987,7 @@ class PushService {
       if (pending.roomId) {
         console.log('[PushService] Found pending push intent from cold start:', pending.roomId);
         window.dispatchEvent(new CustomEvent('push:openRoom', {
-          detail: { roomId: pending.roomId, eventId: pending.eventId },
+          detail: { roomId: pending.roomId, eventId: pending.eventId, isFromStart: true },
         }));
       }
     } catch (e) {

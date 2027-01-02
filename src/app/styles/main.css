@@ -58,6 +58,20 @@
   }
 }
 
+/*
+ * The PIN lock (features/app-lock) hides the app, dialogs on <body> included,
+ * instead of only lying over it. `app-locked`: the lock screen is up.
+ * `app-covered`: the app was left; a picture of it in the overview of recent
+ * apps must show nothing. What stays visible is marked with data-lock-layer.
+ */
+html.app-locked body > :not([data-lock-layer]),
+html.app-locked body > :not([data-lock-layer]) *,
+html.app-covered body > :not([data-lock-layer]),
+html.app-covered body > :not([data-lock-layer]) * {
+  visibility: hidden !important;
+  transition: none !important;
+}
+
 /* vue-virtual-scroller item-view: isolate layout+paint so mutating one row
    doesn't invalidate siblings. `size` containment was dropped on purpose:
    it required an explicit --recycle-item-size, which only ContactList set,

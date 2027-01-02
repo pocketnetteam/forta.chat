@@ -1,7 +1,7 @@
 /**
  * Crypto Web Worker — handles all heavy E2EE computations off the main thread.
  *
- * Moved here: pbkdf2, secp256k1 point operations, BN arithmetic, AES-SIV decrypt/encrypt.
+ * Moved here: the key derivation (shared-keys.ts), AES-SIV decrypt/encrypt, file decrypt.
  * The main thread sends serialized crypto parameters; this worker returns results.
  *
  * No DOM, no Vue, no Matrix SDK — pure computation only.
@@ -11,174 +11,10 @@
 // ES modules evaluate side-effect imports in declaration order.
 import "./worker-polyfills";
 
-import { ProjectivePoint } from "@noble/secp256k1";
 import * as miscreant from "miscreant";
-// @ts-expect-error — no types for pbkdf2
-import pbkdf2 from "pbkdf2";
-// @ts-expect-error — no types for bn.js default export
-import BN from "bn.js";
 
 import { decryptFileBuffer } from "./file-cipher";
-
-// ---------------------------------------------------------------------------
-// Constants (must match matrix-crypto.ts)
-// ---------------------------------------------------------------------------
-
-const salt = "PR7srzZt4EfcNb3s27grgmiG8aB9vYNV82";
-const m = 12;
-const secp256k1CurveN = new BN(
-  "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
-  16,
-);
-
-// ---------------------------------------------------------------------------
-// Helpers — pure implementations without Node.js deps
-// ---------------------------------------------------------------------------
-
-// @ts-expect-error — no types for create-hash
-import createHash from "create-hash";
-
-function sha224(text: string): Uint8Array {
-  return createHash("sha224").update(text).digest();
-}
-
-function hexFromBytes(bytes: Uint8Array): string {
-  let hex = "";
-  for (const b of bytes) {
-    hex += b.toString(16).padStart(2, "0");
-  }
-  return hex;
-}
-
-function bytesFromHex(hex: string): Uint8Array {
-  const bytes = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < hex.length; i += 2) {
-    bytes[i / 2] = parseInt(hex.substring(i, i + 2), 16);
-  }
-  return bytes;
-}
-
-function pointMultiply(
-  point: Uint8Array,
-  scalar: Uint8Array,
-): Uint8Array {
-  const p = ProjectivePoint.fromHex(point);
-  const s = BigInt("0x" + hexFromBytes(scalar));
-  return p.multiply(s).toRawBytes(true);
-}
-
-function pointAdd(a: Uint8Array, b: Uint8Array): Uint8Array {
-  const pa = ProjectivePoint.fromHex(a);
-  const pb = ProjectivePoint.fromHex(b);
-  return pa.add(pb).toRawBytes(true);
-}
-
-// ---------------------------------------------------------------------------
-// Core crypto functions (ported from matrix-crypto.ts eaa object)
-// ---------------------------------------------------------------------------
-
-interface CryptoUser {
-  id: string;
-  keys: string[]; // hex public keys
-}
-
-function cuhash(users: CryptoUser[], num: number, block: number): Uint8Array {
-  // block is always > 0 in normal flows (currentblock.height or 10 for groups).
-  // Fallback must NOT use a hardcoded constant — the main-thread version uses
-  // pcrypto.currentblock.height, but the worker has no access to it.
-  // Since block is always provided by the caller and is never 0, just use it directly.
-  const input =
-    users.map((u) => u.keys[num]).join("") + block;
-  return pbkdf2.pbkdf2Sync(
-    hexFromBytes(sha224(input)),
-    salt,
-    1,
-    32,
-    "sha256",
-  );
-}
-
-function doScalars(
-  users: CryptoUser[],
-  privateKeys: string[],
-  block: number,
-): Uint8Array {
-  let sum: InstanceType<typeof BN> | null = null;
-
-  for (let i = 0; i < m; i++) {
-    const ch = new BN(cuhash(users, i, block));
-    const a = new BN(privateKeys[i], 16);
-    const mul = a.mul(ch).umod(secp256k1CurveN);
-
-    if (!i) {
-      sum = mul;
-    } else {
-      sum = sum!.add(mul).umod(secp256k1CurveN);
-    }
-  }
-
-  return new Uint8Array(sum!.toArrayLike(Uint8Array, "be", 32));
-}
-
-function doPoints(
-  users: CryptoUser[],
-  pointsList: Uint8Array[],
-  block: number,
-): Uint8Array {
-  let sum: Uint8Array | null = null;
-
-  for (let i = 0; i < m; i++) {
-    const ch = cuhash(users, i, block);
-    const mul = pointMultiply(pointsList[i], ch);
-
-    if (!i) {
-      sum = mul;
-    } else {
-      sum = pointAdd(sum!, mul);
-    }
-  }
-
-  return sum!;
-}
-
-function userspublics(
-  users: CryptoUser[],
-  myId: string,
-  block: number,
-): Record<string, Uint8Array> {
-  const result: Record<string, Uint8Array> = {};
-
-  for (const user of users) {
-    if (user.id === myId && users.length > 1) continue;
-
-    const publics = user.keys.map((key) => bytesFromHex(key));
-    result[user.id] = doPoints(users, publics, block);
-  }
-
-  return result;
-}
-
-function computeAesKeys(
-  users: CryptoUser[],
-  myId: string,
-  privateKeys: string[],
-  block: number,
-): Record<string, Uint8Array> {
-  const us = userspublics(users, myId, block);
-  const c = doScalars(users, privateKeys, block);
-
-  const result: Record<string, Uint8Array> = {};
-
-  for (const [id, s] of Object.entries(us)) {
-    if (id !== myId) {
-      const shared = pointMultiply(s, c);
-      const safeHex = hexFromBytes(shared);
-      result[id] = pbkdf2.pbkdf2Sync(safeHex, salt, 64, 32, "sha512");
-    }
-  }
-
-  return result;
-}
+import { hexFromBytes, SharedKeys, type CryptoUser } from "./shared-keys";
 
 // ---------------------------------------------------------------------------
 // AES-SIV helpers (ported from matrix-crypto.ts)
@@ -201,12 +37,60 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+/** Computes the MAC of an empty message only once.
+ *
+ *  Pcrypto passes its 32-byte nonce where AES-SIV expects a LIST of byte
+ *  strings, so each of the 32 bytes counts as one empty string. Every client
+ *  does this, so it is the wire format. All 32 MACs are equal, and each one
+ *  costs a native crypto call: 11 calls per message are left instead of 42. */
+class EmptyMacOnce implements miscreant.IMACLike {
+  private fed = false;
+  private emptyMac: Uint8Array | null = null;
+
+  constructor(private readonly mac: miscreant.IMACLike) {}
+
+  reset(): this {
+    this.fed = false;
+    this.mac.reset();
+    return this;
+  }
+
+  clear(): void {
+    this.mac.clear();
+    this.emptyMac = null;
+  }
+
+  async update(data: Uint8Array): Promise<this> {
+    // `!length`: also true for a nonce byte, which is a number.
+    if (!data.length) return this;
+    this.fed = true;
+    await this.mac.update(data);
+    return this;
+  }
+
+  async finish(): Promise<Uint8Array> {
+    if (this.fed) return this.mac.finish();
+    return (this.emptyMac ??= await this.mac.finish());
+  }
+}
+
+/** SIV.importKey(keyData, "AES-SIV") with the MAC wrapped. */
+async function importSivKey(keyData: Uint8Array): Promise<miscreant.SIV> {
+  const provider = new miscreant.WebCryptoProvider();
+  const half = keyData.length / 2;
+  const [mac, ctr] = await Promise.all([
+    miscreant.CMAC.importKey(provider, keyData.subarray(0, half)),
+    provider.importCTRKey(keyData.subarray(half)),
+  ]);
+  return new miscreant.SIV(new EmptyMacOnce(mac), ctr);
+}
+
 async function aesSivDecrypt(
   keyData: Uint8Array,
   encrypted: string,
   nonce: string,
 ): Promise<string> {
-  const key = await miscreant.SIV.importKey(keyData, "AES-SIV");
+  const key = await importSivKey(keyData);
   const enc = base64ToUint8(encrypted);
   const n = base64ToUint8(nonce);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -218,7 +102,7 @@ async function aesSivEncrypt(
   keyData: Uint8Array,
   text: string,
 ): Promise<{ encrypted: string; nonce: string }> {
-  const key = await miscreant.SIV.importKey(keyData, "AES-SIV");
+  const key = await importSivKey(keyData);
   const plaintext = new TextEncoder().encode(text);
   const nonce = new Uint8Array(32);
   crypto.getRandomValues(nonce);
@@ -234,7 +118,7 @@ async function aesSivEncrypt(
 // Key cache (same as matrix-crypto.ts but worker-local)
 // ---------------------------------------------------------------------------
 
-const keyCache = new Map<string, Record<string, Uint8Array>>();
+const keyCache = new Map<string, SharedKeys>();
 const KEY_CACHE_MAX = 128;
 
 /** The derived keys depend on WHO derives them (myId → our private keys) and
@@ -252,12 +136,12 @@ function getCachedKeys(
   myId: string,
   privateKeys: string[],
   block: number,
-): Record<string, Uint8Array> {
+): SharedKeys {
   const cacheKey = cacheKeyFor(users, myId, block);
   const cached = keyCache.get(cacheKey);
   if (cached) return cached;
 
-  const keys = computeAesKeys(users, myId, privateKeys, block);
+  const keys = new SharedKeys(users, myId, privateKeys, block);
 
   if (keyCache.size >= KEY_CACHE_MAX) {
     const firstKey = keyCache.keys().next().value;
@@ -286,6 +170,8 @@ function evictCachedKeys(users: CryptoUser[], myId: string, block: number): void
 export interface DecryptRequest {
   id: number;
   type: "decrypt";
+  /** The chat the message belongs to, see FocusRequest. */
+  room: string;
   users: CryptoUser[];
   myId: string;
   privateKeys: string[];
@@ -332,19 +218,74 @@ export type WorkerRequest =
   | ComputeKeysRequest
   | DecryptFileRequest;
 
+/** The chat on screen changed (null: none is open). Its messages are read
+ *  before those of other chats, also the ones that wait already. No answer. */
+export interface FocusRequest {
+  type: "focus";
+  room: string | null;
+}
+
 export interface WorkerResponse {
   id: number;
   result?: unknown;
   error?: string;
 }
 
-self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
+interface Waiting {
+  msg: WorkerRequest;
+  done: () => void;
+}
+
+/** Text requests wait here and are answered one at a time: sends first, then
+ *  the chat on screen, then the rest in the order they came.
+ *
+ *  Each request hands the thread back at every native crypto call. Run side by
+ *  side, a page of 50 messages would finish all at once, the newest no earlier
+ *  than the oldest — and a message being sent would wait behind the whole page.
+ *  After hours offline hundreds of messages of other chats wait here. */
+const waiting: Waiting[] = [];
+let answering = false;
+let focus: string | null = null;
+
+const isSend = ({ msg }: Waiting) => msg.type === "encrypt";
+const isOnScreen = ({ msg }: Waiting) => msg.type === "decrypt" && msg.room === focus;
+
+function takeNext(): Waiting | undefined {
+  let next = waiting.findIndex(isSend);
+  if (next < 0) next = waiting.findIndex(isOnScreen);
+  return waiting.splice(Math.max(next, 0), 1)[0];
+}
+
+async function answerAll(): Promise<void> {
+  answering = true;
+  for (let next; (next = takeNext()); ) {
+    await handle(next.msg);
+    next.done();
+  }
+  answering = false;
+}
+
+self.onmessage = (e: MessageEvent<WorkerRequest | FocusRequest>) => {
   const msg = e.data;
+  if (msg.type === "focus") {
+    focus = msg.room;
+    return;
+  }
+  // Files are decrypted natively, off this thread: they need no turn.
+  if (msg.type === "decryptFile") return handle(msg);
+  return new Promise<void>((done) => {
+    waiting.push({ msg, done });
+    if (!answering) void answerAll();
+  });
+};
+
+/** Never rejects: every outcome is posted back. */
+async function handle(msg: WorkerRequest): Promise<void> {
   try {
     switch (msg.type) {
       case "decrypt": {
         const keys = getCachedKeys(msg.users, msg.myId, msg.privateKeys, msg.block);
-        const key = keys[msg.targetUserId];
+        const key = await keys.keyFor(msg.targetUserId);
         if (!key) {
           (self as unknown as Worker).postMessage({
             id: msg.id,
@@ -369,7 +310,7 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
       }
       case "encrypt": {
         const keys = getCachedKeys(msg.users, msg.myId, msg.privateKeys, msg.block);
-        const key = keys[msg.targetUserId];
+        const key = await keys.keyFor(msg.targetUserId);
         if (!key) {
           (self as unknown as Worker).postMessage({
             id: msg.id,
@@ -388,8 +329,9 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
         const keys = getCachedKeys(msg.users, msg.myId, msg.privateKeys, msg.block);
         // Convert Uint8Array values to hex for serialization
         const serialized: Record<string, string> = {};
-        for (const [id, buf] of Object.entries(keys)) {
-          serialized[id] = hexFromBytes(buf);
+        for (const { id } of msg.users) {
+          const key = await keys.keyFor(id);
+          if (key) serialized[id] = hexFromBytes(key);
         }
         (self as unknown as Worker).postMessage({
           id: msg.id,
@@ -421,4 +363,4 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
       error: message,
     } satisfies WorkerResponse);
   }
-};
+}

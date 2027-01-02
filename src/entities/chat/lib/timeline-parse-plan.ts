@@ -11,11 +11,15 @@ import type { LocalMessage } from "@/shared/lib/local-db";
 type RawEvent = Record<string, unknown>;
 type StoredRow = Pick<LocalMessage, "content" | "decryptionStatus" | "callInfo" | "lastEditTs">;
 
-export type TimelineEventKind = "reaction" | "poll-response" | "poll-end" | "edit" | "message";
+export type TimelineEventKind = "reaction" | "poll-response" | "poll-end" | "edit" | "local-echo" | "message";
 
 /** How parseTimelineEvents treats an event: a relation applied to another
  *  message, or a message event handed to parseSingleEvent. The one
- *  classification both the parser and the parse plan use. */
+ *  classification both the parser and the parse plan use.
+ *
+ *  A local echo is the SDK's own copy of a message it is still sending. Dexie
+ *  has the row of that message; stored under the echo's provisional ID it would
+ *  be a second one, which nothing ever joins with the message the server has. */
 export function classifyTimelineEvent(raw: RawEvent): TimelineEventKind {
   const type = raw.type;
   const content = raw.content as Record<string, unknown> | undefined;
@@ -29,7 +33,7 @@ export function classifyTimelineEvent(raw: RawEvent): TimelineEventKind {
     const rel = content["m.relates_to"] as Record<string, unknown> | undefined;
     if (!isRedacted && rel?.rel_type === "m.replace" && rel.event_id) return "edit";
   }
-  return "message";
+  return String(raw.event_id).startsWith("~") ? "local-echo" : "message";
 }
 
 export interface TimelineDescription {
@@ -66,6 +70,40 @@ export function pageEventIds(raws: ReadonlyArray<RawEvent | null>, count: number
     if (id) ids.add(id);
   }
   return ids;
+}
+
+/** Of events newer than what the SDK knows (newest first), those it can read. A
+ *  message to a group needs a key that comes as room state, one in a private chat
+ *  its members: both may be news too, and come with the next sync. */
+export function readableBeforeSync(newestFirst: RawEvent[], hasGroupKey: (message: RawEvent) => boolean): RawEvent[] {
+  let membersChanged = false;
+  for (let i = newestFirst.length - 1; i >= 0; i--) {
+    const { type, content } = newestFirst[i];
+    const { msgtype, hash } = (content ?? {}) as RawEvent;
+    if (type === "m.room.member") membersChanged = true;
+    if (msgtype === "m.encrypted" && (hash ? !hasGroupKey(newestFirst[i]) : membersChanged)) return newestFirst.slice(i + 1);
+  }
+  return newestFirst;
+}
+
+/** Rows that fill the screen under the messages already shown. */
+export const FIRST_SCREEN_ROWS = 12;
+
+/** Splits the ids to parse into the ones to show first — the newest — and the
+ *  rest. Decrypting a page of 50 takes a second or more on a phone, and nothing
+ *  used to appear before its last message was through. */
+export function newestFirst(
+  raws: ReadonlyArray<RawEvent | null>,
+  parseOnly: ReadonlySet<string>,
+  count = FIRST_SCREEN_ROWS,
+): ReadonlySet<string>[] {
+  if (parseOnly.size <= count) return [parseOnly];
+  const newest = new Set<string>();
+  for (let i = raws.length - 1; i >= 0 && newest.size < count; i--) {
+    const id = raws[i]?.event_id as string | undefined;
+    if (id && parseOnly.has(id)) newest.add(id);
+  }
+  return [newest, new Set([...parseOnly].filter((id) => !newest.has(id)))];
 }
 
 /** Would parsing this stored row again change it? Mirrors the repairs
